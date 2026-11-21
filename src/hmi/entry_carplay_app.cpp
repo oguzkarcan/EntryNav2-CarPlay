@@ -124,6 +124,7 @@ long g_stop_giveup_ms = kDefaultStopGiveupMs;
 long g_launch_debounce_ms = kDefaultLaunchDebounceMs;
 
 bool g_stop_pending = false;
+bool g_restart_after_stop = false;
 int64_t g_stop_start_ms = 0;
 int g_stop_stage = 0;
 #ifndef _WIN32
@@ -200,6 +201,7 @@ void clearPendingStop() {
 
 void resetSessionRuntimeState() {
     clearPendingStop();
+    g_restart_after_stop = false;
     g_last_launch_ms = -1;
     g_init_time = 0;
     g_stable_marked = false;
@@ -541,6 +543,7 @@ void launchDaemonProcess() {
         unlink(g_stop_file);
     }
     clearPendingStop();
+    g_restart_after_stop = false;
 
     static const char* const kEnv[] = {
         "PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin",
@@ -634,6 +637,7 @@ void driveDaemonStop() {
         } else if (g_stop_stage == 2 && elapsed >= g_stop_giveup_ms) {
             appLog("stop: daemon pid %d survived SIGKILL; clearing pending stop",
                    static_cast<int>(target));
+            g_restart_after_stop = false;
             clearPendingStop();
         }
         return;
@@ -667,6 +671,7 @@ void driveDaemonStop() {
         if (elapsed >= g_stop_giveup_ms) {
             appLog("stop: giving up after %ld ms (sup_alive=%d)",
                    static_cast<long>(elapsed), sup_alive ? 1 : 0);
+            g_restart_after_stop = false;
             clearPendingStop();
         }
         return;
@@ -689,6 +694,7 @@ void driveDaemonStop() {
     } else if (g_stop_stage == 2 && elapsed >= g_stop_giveup_ms) {
         appLog("stop: verified daemon pid %d survived SIGKILL; clearing pending stop",
                static_cast<int>(state_pid));
+        g_restart_after_stop = false;
         clearPendingStop();
     }
 #endif
@@ -741,14 +747,60 @@ bool callActive() {
 
 // ---- RHMI Action & State Handlers ----
 
+void beginDaemonStop(const char* reason_tag) {
+#ifndef _WIN32
+    createStopFile(g_stop_file);
+#endif
+    sendControl(g_control_name, "quit");
+#ifndef _WIN32
+    if (!g_stop_pending) {
+        pthread_mutex_lock(&g_child_mu);
+        const pid_t cur_child = g_child_pid;
+        const bool cur_is_sup = g_child_is_supervisor;
+        const uint64_t cur_gen = g_child_gen;
+        pthread_mutex_unlock(&g_child_mu);
+
+        const ServiceState d = readServiceStateFile(g_state_file, NULL);
+        if (cur_child > 1 && !cur_is_sup) {
+            g_stop_pid = cur_child;
+            g_stop_from_child = true;
+            g_stop_child_gen = cur_gen;
+        } else if (d.pid > 1) {
+            g_stop_pid = static_cast<pid_t>(d.pid);
+            g_stop_from_child = false;
+            g_stop_child_gen = 0ULL;
+        } else {
+            g_stop_pid = 0;
+            g_stop_from_child = false;
+            g_stop_child_gen = 0ULL;
+        }
+        g_stop_pending = true;
+        g_stop_start_ms = monotonicMillis();
+        g_stop_stage = 0;
+        appLog("%s: requested (stop_file=%s, child=%d sup=%d state_pid=%d)",
+               reason_tag ? reason_tag : "stop",
+               g_stop_file ? g_stop_file : "(null)",
+               static_cast<int>(cur_child),
+               cur_is_sup ? 1 : 0,
+               d.pid);
+    }
+#else
+    (void)reason_tag;
+#endif
+}
+
 bool onStartRow(void*, const BmwParcelStorage&) {
     try {
         const ServiceState d = readCurrentServiceState();
         if (d.is("connected")) {
             g_hold.showAndHold("menu Open row", monoSeconds());
         } else if (d.pid == 0) {
+            g_restart_after_stop = false;
             removeFile(std::string(g_data_dir) + "/bootguard");
             launchDaemonProcess();
+        } else if (d.is("usb_error")) {
+            g_restart_after_stop = true;
+            beginDaemonStop("usb_error restart");
         }
         return true;
     } catch (...) {
@@ -759,42 +811,8 @@ bool onStartRow(void*, const BmwParcelStorage&) {
 
 bool onStopRow(void*, const BmwParcelStorage&) {
     try {
-#ifndef _WIN32
-        createStopFile(g_stop_file);
-#endif
-        sendControl(g_control_name, "quit");
-#ifndef _WIN32
-        if (!g_stop_pending) {
-            pthread_mutex_lock(&g_child_mu);
-            const pid_t cur_child = g_child_pid;
-            const bool cur_is_sup = g_child_is_supervisor;
-            const uint64_t cur_gen = g_child_gen;
-            pthread_mutex_unlock(&g_child_mu);
-
-            const ServiceState d = readServiceStateFile(g_state_file, NULL);
-            if (cur_child > 1 && !cur_is_sup) {
-                g_stop_pid = cur_child;
-                g_stop_from_child = true;
-                g_stop_child_gen = cur_gen;
-            } else if (d.pid > 1) {
-                g_stop_pid = static_cast<pid_t>(d.pid);
-                g_stop_from_child = false;
-                g_stop_child_gen = 0ULL;
-            } else {
-                g_stop_pid = 0;
-                g_stop_from_child = false;
-                g_stop_child_gen = 0ULL;
-            }
-            g_stop_pending = true;
-            g_stop_start_ms = monotonicMillis();
-            g_stop_stage = 0;
-            appLog("stop: requested (stop_file=%s, child=%d sup=%d state_pid=%d)",
-                   g_stop_file ? g_stop_file : "(null)",
-                   static_cast<int>(cur_child),
-                   cur_is_sup ? 1 : 0,
-                   d.pid);
-        }
-#endif
+        g_restart_after_stop = false;
+        beginDaemonStop("stop");
         return true;
     } catch (...) {
         appLog("onStopRow: caught unexpected exception");
@@ -1043,6 +1061,17 @@ void statusRun(void*) {
         resetGuardsWhenStableInDir(g_data_dir, g_init_time, up_sec, g_stable_marked);
 
         driveDaemonStop();
+
+        if (g_restart_after_stop && !g_stop_pending) {
+            const ServiceState d_restart = readCurrentServiceState();
+            const int64_t now_ms = monotonicMillis();
+            if (d_restart.pid == 0 &&
+                (g_last_launch_ms < 0 || now_ms - g_last_launch_ms >= g_launch_debounce_ms)) {
+                g_restart_after_stop = false;
+                removeFile(std::string(g_data_dir) + "/bootguard");
+                launchDaemonProcess();
+            }
+        }
 
         if (!g_autostart_done && g_init_time > 0 && up_sec - g_init_time >= 30) {
             g_autostart_done = true;

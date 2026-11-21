@@ -249,7 +249,14 @@ public:
           switch_zero_response(false),
           reset_ok(true),
           get_driver_fail(false),
-          submit_fail_errno(0) {
+          submit_fail_errno(0),
+          override_get_config(-1),
+          get_config_fail_errno(0),
+          set_config_fail_errno(0),
+          detach_fail_errno(0),
+          reap_fail_status(kUsbReapEmpty),
+          reap_fail_errno(0),
+          get_config_calls(0) {
         std::memset(&last_switch_req, 0, sizeof(last_switch_req));
         apple_usb_mode_bytes.push_back(0x01U);
         apple_usb_mode_bytes.push_back(0x02U);
@@ -331,8 +338,16 @@ public:
             }
         }
         if (request_type == kUsbStandardDeviceIn && request == kUsbReqGetConfiguration) {
+            ++get_config_calls;
+            if (get_config_fail_errno != 0) {
+                last_err = get_config_fail_errno;
+                transferred_out = 0;
+                return false;
+            }
             if (data != NULL && length >= 1U) {
-                data[0] = present_info.configuration_value;
+                data[0] = (override_get_config >= 0)
+                              ? static_cast<uint8_t>(override_get_config)
+                              : present_info.configuration_value;
                 transferred_out = 1;
                 return true;
             }
@@ -370,6 +385,24 @@ public:
             transferred_out = static_cast<int>(n);
             return true;
         }
+        if (request_type == ncm::kReqTypeClassIn && request == ncm::kReqGetNtbParameters) {
+            std::vector<uint8_t> enc;
+            ncm::NtbParameters p;
+            p.ntb_in_max_size = 16384U;
+            p.ntb_out_max_size = 16384U;
+            p.ndp_in_divisor = 4U;
+            p.ndp_in_alignment = 4U;
+            p.ndp_out_divisor = 4U;
+            p.ndp_out_alignment = 4U;
+            ncm::encodeNtbParameters(p, enc);
+            if (data != NULL && length >= enc.size()) {
+                std::memcpy(data, &enc[0], enc.size());
+                transferred_out = static_cast<int>(enc.size());
+                return true;
+            }
+            transferred_out = 0;
+            return false;
+        }
         if (request_type == 0x40U) {
             ++switch_calls;
             last_switch_req = cc;
@@ -381,6 +414,10 @@ public:
     virtual bool setConfiguration(SocketHandle, uint8_t cfg) {
         last_err = 0;
         ++set_config_calls;
+        if (set_config_fail_errno != 0) {
+            last_err = set_config_fail_errno;
+            return false;
+        }
         if (set_config_ebusy_left > 0) {
             --set_config_ebusy_left;
             last_err = EBUSY;
@@ -392,6 +429,10 @@ public:
 
     virtual bool detachKernelDriver(SocketHandle, uint8_t iface) {
         last_err = 0;
+        if (detach_fail_errno != 0) {
+            last_err = detach_fail_errno;
+            return false;
+        }
         detached_ifaces.push_back(iface);
         for (size_t i = 0; i < bound_drivers.size();) {
             if (bound_drivers[i].first == iface) {
@@ -480,6 +521,10 @@ public:
 
     virtual UsbReapStatus reapUrb(SocketHandle, UsbUrbCompletion& out) {
         last_err = 0;
+        if (reap_fail_status != kUsbReapEmpty) {
+            last_err = reap_fail_errno;
+            return reap_fail_status;
+        }
         if (completions.empty()) {
             return kUsbReapEmpty;
         }
@@ -537,6 +582,13 @@ public:
     bool reset_ok;
     bool get_driver_fail;
     int submit_fail_errno;
+    int override_get_config;
+    int get_config_fail_errno;
+    int set_config_fail_errno;
+    int detach_fail_errno;
+    UsbReapStatus reap_fail_status;
+    int reap_fail_errno;
+    int get_config_calls;
     std::vector<uint8_t> apple_usb_mode_bytes;
     ControlCall last_switch_req;
     std::vector<ControlCall> control_calls;
@@ -2078,6 +2130,156 @@ TEST_CASE(usbHostSwitchConfigurationDetachActiveDriversAndEbusyRetry) {
         CHECK(fake_devfs.detached_ifaces.empty());
         CHECK_EQ(3, fake_devfs.set_config_calls);  // bounded: 1 + 2 retries
         host.stop();
+    }
+
+    // 4. GET_CONFIGURATION returning 0 or wrong config must NOT falsely succeed; ENODEV mid-switch disconnects cleanly.
+    {
+        FakeUsbDevfs fake_devfs;
+        REQUIRE(fake_devfs.initWakeFd());
+        fake_devfs.present_info.sysfs_name = "3-1";
+        fake_devfs.present_info.vendor_id = usb::kAppleVendorId;
+        fake_devfs.present_info.product_id = 0x12a8U;
+        fake_devfs.present_info.bus_num = 3U;
+        fake_devfs.present_info.dev_num = 3U;
+        fake_devfs.present_info.configuration_value = 2U;
+        fake_devfs.raw_descriptors = blob;
+        fake_devfs.override_get_config = 0;  // unconfigured after SET_CONFIGURATION
+        fake_devfs.device_present = true;
+
+        UsbHostConfig cfg;
+        cfg.hotplug_poll_ms = 0;
+        cfg.detach_kernel_driver = true;
+        cfg.set_config_max_retries = 2U;
+        cfg.set_config_retry_delay_ms = 0U;
+        UsbHost host(cfg, &fake_devfs);
+        RecordingHostListener hl;
+        REQUIRE(host.start(reactor, &hl));
+        host.pollHotplug();
+        REQUIRE(host.isDeviceOpen());
+
+        UsbClaimStatus st = kUsbClaimOk;
+        std::string drv;
+        CHECK(!host.switchConfiguration(6U, 2U, true, false, st, drv));
+        CHECK_EQ(kUsbClaimError, st);
+        CHECK_EQ(3, fake_devfs.set_config_calls);
+        host.stop();
+    }
+
+    // 5. GET_CONFIGURATION failing with ENODEV triggers unexpected disconnect.
+    {
+        FakeUsbDevfs fake_devfs;
+        REQUIRE(fake_devfs.initWakeFd());
+        fake_devfs.present_info.sysfs_name = "3-1";
+        fake_devfs.present_info.vendor_id = usb::kAppleVendorId;
+        fake_devfs.present_info.product_id = 0x12a8U;
+        fake_devfs.present_info.bus_num = 3U;
+        fake_devfs.present_info.dev_num = 3U;
+        fake_devfs.present_info.configuration_value = 2U;
+        fake_devfs.raw_descriptors = blob;
+        fake_devfs.get_config_fail_errno = ENODEV;
+        fake_devfs.device_present = true;
+
+        UsbHostConfig cfg;
+        cfg.hotplug_poll_ms = 0;
+        cfg.detach_kernel_driver = true;
+        cfg.set_config_max_retries = 2U;
+        cfg.set_config_retry_delay_ms = 0U;
+        UsbHost host(cfg, &fake_devfs);
+        RecordingHostListener hl;
+        REQUIRE(host.start(reactor, &hl));
+        host.pollHotplug();
+        REQUIRE(host.isDeviceOpen());
+
+        UsbClaimStatus st = kUsbClaimOk;
+        std::string drv;
+        CHECK(!host.switchConfiguration(6U, 2U, true, false, st, drv));
+        CHECK(!host.isDeviceOpen());
+        CHECK_EQ(1, hl.removed);
+        host.stop();
+    }
+
+    // 6. End-to-end UsbCarPlayBridge + real UsbHost: cfg 2 -> cfg 6 with kernel driver detach & EBUSY retry,
+    //    and mid-switch ENODEV unplug emits onDeviceRemoved without a duplicate onBridgeError.
+    {
+        FakeUsbDevfs fake_devfs;
+        REQUIRE(fake_devfs.initWakeFd());
+        fake_devfs.present_info.sysfs_name = "3-1";
+        fake_devfs.present_info.vendor_id = usb::kAppleVendorId;
+        fake_devfs.present_info.product_id = 0x12a8U;
+        fake_devfs.present_info.bus_num = 3U;
+        fake_devfs.present_info.dev_num = 3U;
+        fake_devfs.present_info.configuration_value = 2U;
+        fake_devfs.raw_descriptors = blob;
+        fake_devfs.bound_drivers.push_back(std::make_pair(static_cast<uint8_t>(0U), std::string("snd-usb-audio")));
+        fake_devfs.bound_drivers.push_back(std::make_pair(static_cast<uint8_t>(2U), std::string("usbhid")));
+        fake_devfs.set_config_ebusy_left = 1;
+        fake_devfs.device_present = true;
+
+        UsbHostConfig hcfg;
+        hcfg.hotplug_poll_ms = 0;
+        hcfg.detach_kernel_driver = true;
+        hcfg.detach_usbfs_driver = false;
+        hcfg.set_config_max_retries = 3U;
+        hcfg.set_config_retry_delay_ms = 0U;
+        UsbHost host(hcfg, &fake_devfs);
+        FakeTapPort fake_tap;
+        UsbCarPlayBridgeConfig bcfg;
+        bcfg.detach_kernel_driver = true;
+        bcfg.detach_usbfs_driver = false;
+        bcfg.auto_request_carplay_switch = true;
+        UsbCarPlayBridge bridge(host, fake_tap, bcfg);
+        RecordingBridgeListener bl;
+        REQUIRE(bridge.start(reactor, &bl));
+        host.pollHotplug();
+
+        CHECK_EQ(kBridgeActive, bridge.state());
+        CHECK_EQ(6U, host.currentDevice().configuration_value);
+        CHECK_EQ(2, fake_devfs.set_config_calls);
+        CHECK_EQ(1, bl.ncm_ready_count);
+        CHECK(bl.errors.empty());
+
+        // Trigger kUsbReapError (e.g. ENOENT from reapUrb) -> disconnects cleanly.
+        fake_devfs.reap_fail_status = kUsbReapError;
+        fake_devfs.reap_fail_errno = ENOENT;
+        host.onWritable();
+        CHECK(!host.isDeviceOpen());
+        CHECK_EQ(kBridgeWaiting, bridge.state());
+        CHECK_EQ(1, bl.removed_count);
+        bridge.stop();
+    }
+    {
+        FakeUsbDevfs fake_devfs;
+        REQUIRE(fake_devfs.initWakeFd());
+        fake_devfs.present_info.sysfs_name = "3-1";
+        fake_devfs.present_info.vendor_id = usb::kAppleVendorId;
+        fake_devfs.present_info.product_id = 0x12a8U;
+        fake_devfs.present_info.bus_num = 3U;
+        fake_devfs.present_info.dev_num = 3U;
+        fake_devfs.present_info.configuration_value = 2U;
+        fake_devfs.raw_descriptors = blob;
+        fake_devfs.bound_drivers.push_back(std::make_pair(static_cast<uint8_t>(0U), std::string("snd-usb-audio")));
+        fake_devfs.detach_fail_errno = ENODEV;
+        fake_devfs.device_present = true;
+
+        UsbHostConfig hcfg;
+        hcfg.hotplug_poll_ms = 0;
+        hcfg.detach_kernel_driver = true;
+        hcfg.set_config_max_retries = 3U;
+        hcfg.set_config_retry_delay_ms = 0U;
+        UsbHost host(hcfg, &fake_devfs);
+        FakeTapPort fake_tap;
+        UsbCarPlayBridgeConfig bcfg;
+        bcfg.detach_kernel_driver = true;
+        UsbCarPlayBridge bridge(host, fake_tap, bcfg);
+        RecordingBridgeListener bl;
+        REQUIRE(bridge.start(reactor, &bl));
+        host.pollHotplug();
+
+        CHECK(!host.isDeviceOpen());
+        CHECK_EQ(0, fake_devfs.set_config_calls);  // bailed immediately on ENODEV in detachKernelDriver
+        CHECK_EQ(1, bl.removed_count);
+        CHECK(bl.errors.empty());
+        bridge.stop();
     }
 }
 

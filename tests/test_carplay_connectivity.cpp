@@ -1327,6 +1327,76 @@ TEST_CASE(wiredRetryBackoffScheduleAndConnectivityGiveUp) {
     reactor.runOnce(0);
     CHECK_EQ(4, fail_usb.start_calls);
 
+    // Restarting connectivity (stop -> start) clears wiredGaveUp and resets backoff.
+    conn.stop();
+    CHECK(!conn.wiredGaveUp());
+    CHECK_EQ(0U, conn.wiredRetryAttempts());
+    REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+    CHECK(!conn.wiredGaveUp());
+    CHECK_EQ(5, fail_usb.start_calls);
+
+    // Trigger 1 failure, then stop() mid-backoff to verify timer cleanup (advancing time must not fire).
+    fail_usb.triggerFakeNcmArrival();
+    CHECK_EQ(1U, conn.wiredRetryAttempts());
+    conn.stop();
+    g_fake_now_ns += 10000LL * 1000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(5, fail_usb.start_calls);
+
+    server.stop();
+}
+
+TEST_CASE(wiredUsbErrorsDoNotClobberActiveWirelessSession) {
+    g_fake_now_ns = 100000000000LL;
+    plat::Reactor reactor(&fakeClockNs);
+    REQUIRE(reactor.init());
+    plat::OsRandomSource rng;
+    pairing::Identity id;
+    REQUIRE(pairing::generateIdentity(rng, id));
+    pairing::InMemoryPairingStore store;
+    info::AirPlayConfig ap_cfg = info::bmwEntryNav2_800x480(false);
+    NoopSessionListener sl;
+    NoopMediaHandler mh;
+    plat::SessionServerConfig scfg;
+    scfg.control_port = 0U;
+    plat::SessionServer server(reactor, ap_cfg, id, store, rng, sl, mh, NULL, scfg);
+    REQUIRE(server.start(plat::Address::ipv4Loopback(0U)));
+
+    plat::CarPlayConnectivity conn(reactor, rng);
+    RecordingConnListener cl;
+    MockBtTransport mock_bt;
+    AlwaysFailControlUsbHost fail_usb;
+    FakeGateTapPort fake_tap;
+    conn.setListener(&cl);
+    conn.setBtTransportForTest(&mock_bt);
+    conn.setUsbHostForTest(&fail_usb);
+    conn.setTapPortForTest(&fake_tap);
+
+    plat::CarPlayConnectivityConfig ccfg;
+    ccfg.enable_wireless = true;
+    ccfg.enable_wired = true;
+    ccfg.iap2_tick_interval_ms = 0;
+    ccfg.wired_failure_retry_ms = 1000;
+    ccfg.wired_failure_retry_max_ms = 4000;
+    ccfg.wired_failure_max_attempts = 4U;
+    REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+
+    // Bring connectivity into an active wireless AirPlay session.
+    plat::BtAddr peer;
+    REQUIRE(plat::BtAddr::parse("AA:BB:CC:DD:EE:09", peer));
+    mock_bt.connectPeer(peer);
+    CHECK_EQ(plat::kConnWirelessIap2, conn.state());
+    CHECK_EQ(plat::kActiveWireless, conn.activeTransport());
+    conn.onAirPlaySessionStarted();
+    CHECK_EQ(plat::kConnActiveSession, conn.state());
+    CHECK_EQ(plat::kActiveWireless, conn.activeTransport());
+
+    // A wired USB error arriving during an active wireless session must NOT drop wireless state.
+    fail_usb.triggerFakeNcmArrival();
+    CHECK_EQ(plat::kConnActiveSession, conn.state());
+    CHECK_EQ(plat::kActiveWireless, conn.activeTransport());
+    CHECK_EQ(1U, conn.wiredRetryAttempts());
+
     conn.stop();
     server.stop();
 }

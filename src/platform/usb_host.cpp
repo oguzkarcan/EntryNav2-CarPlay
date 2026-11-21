@@ -987,6 +987,15 @@ bool UsbHost::tryOpenCandidate(const UsbDeviceInfo& candidate) {
         backend_->closeDevice(fd);
         return false;
     }
+    if (dev_desc.id_vendor != config_.target_vendor_id) {
+        CARPLAY_LOG_WARN("usb", "skipping USB device %04x:%04x at %s (expected VID %04x)",
+                         static_cast<unsigned>(dev_desc.id_vendor),
+                         static_cast<unsigned>(dev_desc.id_product),
+                         info.dev_path.c_str(),
+                         static_cast<unsigned>(config_.target_vendor_id));
+        backend_->closeDevice(fd);
+        return false;
+    }
 
     // Linux usbfs signals POLLOUT when an async URB completes, POLLERR|POLLHUP on unplug.
     bool registered = false;
@@ -1111,6 +1120,9 @@ bool UsbHost::switchConfiguration(uint8_t target_config_value,
     uint8_t queried_cfg = 0U;
     if (queryActiveConfiguration(queried_cfg)) {
         active_cfg = queried_cfg;
+    } else if (isDisconnectErrno(backend_->lastErrno())) {
+        handleUnexpectedDisconnect();
+        return false;
     }
 
     if (active_cfg == target_config_value) {
@@ -1127,28 +1139,39 @@ bool UsbHost::switchConfiguration(uint8_t target_config_value,
 
     // Collect distinct interfaces on the currently active config (only on Apple iPhone devices).
     std::vector<uint8_t> active_ifaces;
+    std::vector<uint8_t> all_ifaces;
     const bool is_apple_device = (dev_desc_.id_vendor == usb::kAppleVendorId);
-    if (is_apple_device && active_cfg != 0U) {
+    if (is_apple_device) {
         for (size_t c = 0; c < configs_.size(); ++c) {
-            if (configs_[c].configuration_value != active_cfg) {
-                continue;
-            }
+            const bool is_active_cfg = (active_cfg != 0U && configs_[c].configuration_value == active_cfg);
             for (size_t k = 0; k < configs_[c].interfaces.size(); ++k) {
                 const uint8_t ifno = configs_[c].interfaces[k].number;
-                bool seen = false;
-                for (size_t u = 0; u < active_ifaces.size(); ++u) {
-                    if (active_ifaces[u] == ifno) {
-                        seen = true;
+                if (is_active_cfg) {
+                    bool seen_active = false;
+                    for (size_t u = 0; u < active_ifaces.size(); ++u) {
+                        if (active_ifaces[u] == ifno) {
+                            seen_active = true;
+                            break;
+                        }
+                    }
+                    if (!seen_active) {
+                        active_ifaces.push_back(ifno);
+                    }
+                }
+                bool seen_all = false;
+                for (size_t u = 0; u < all_ifaces.size(); ++u) {
+                    if (all_ifaces[u] == ifno) {
+                        seen_all = true;
                         break;
                     }
                 }
-                if (!seen) {
-                    active_ifaces.push_back(ifno);
+                if (!seen_all) {
+                    all_ifaces.push_back(ifno);
                 }
             }
-            break;
         }
     }
+    const std::vector<uint8_t>& probe_ifaces = active_ifaces.empty() ? all_ifaces : active_ifaces;
 
     const size_t max_attempts = 1U + config_.set_config_max_retries;
     for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
@@ -1157,10 +1180,17 @@ bool UsbHost::switchConfiguration(uint8_t target_config_value,
         }
 
         if (is_apple_device) {
-            for (size_t i = 0; i < active_ifaces.size(); ++i) {
-                const uint8_t ifno = active_ifaces[i];
+            for (size_t i = 0; i < probe_ifaces.size(); ++i) {
+                const uint8_t ifno = probe_ifaces[i];
                 std::string drv;
-                if (!backend_->getInterfaceDriver(fd_, ifno, drv) || drv.empty()) {
+                if (!backend_->getInterfaceDriver(fd_, ifno, drv)) {
+                    if (isDisconnectErrno(backend_->lastErrno())) {
+                        handleUnexpectedDisconnect();
+                        return false;
+                    }
+                    continue;
+                }
+                if (drv.empty()) {
                     continue;
                 }
                 if (drv == "usbfs") {
@@ -1181,7 +1211,11 @@ bool UsbHost::switchConfiguration(uint8_t target_config_value,
                                      "detaching '%s' on active config %u interface %u (explicit)",
                                      drv.c_str(), static_cast<unsigned>(active_cfg),
                                      static_cast<unsigned>(ifno));
-                    backend_->detachKernelDriver(fd_, ifno);
+                    if (!backend_->detachKernelDriver(fd_, ifno) &&
+                        isDisconnectErrno(backend_->lastErrno())) {
+                        handleUnexpectedDisconnect();
+                        return false;
+                    }
                 } else {
                     if (!(detach_kernel_driver && config_.detach_kernel_driver)) {
                         status_out = kUsbClaimBusyKernel;
@@ -1201,15 +1235,36 @@ bool UsbHost::switchConfiguration(uint8_t target_config_value,
                         "SET_CONFIGURATION(%u)",
                         drv.c_str(), static_cast<unsigned>(active_cfg),
                         static_cast<unsigned>(ifno), static_cast<unsigned>(target_config_value));
-                    backend_->detachKernelDriver(fd_, ifno);
+                    if (!backend_->detachKernelDriver(fd_, ifno) &&
+                        isDisconnectErrno(backend_->lastErrno())) {
+                        handleUnexpectedDisconnect();
+                        return false;
+                    }
                 }
             }
         }
 
         if (backend_->setConfiguration(fd_, target_config_value)) {
             uint8_t verified_cfg = 0U;
-            if (queryActiveConfiguration(verified_cfg) && verified_cfg != 0U &&
-                verified_cfg != target_config_value) {
+            if (!queryActiveConfiguration(verified_cfg)) {
+                if (isDisconnectErrno(backend_->lastErrno())) {
+                    handleUnexpectedDisconnect();
+                    return false;
+                }
+                if (attempt + 1U < max_attempts) {
+                    CARPLAY_LOG_WARN(
+                        "usb",
+                        "USBDEVFS_SETCONFIGURATION(%u) succeeded but GET_CONFIGURATION failed "
+                        "(attempt %zu/%zu); retrying",
+                        static_cast<unsigned>(target_config_value),
+                        attempt + 1U, max_attempts);
+                    continue;
+                }
+                status_out = kUsbClaimError;
+                last_claim_status_ = kUsbClaimError;
+                return false;
+            }
+            if (verified_cfg != target_config_value) {
                 CARPLAY_LOG_WARN(
                     "usb",
                     "USBDEVFS_SETCONFIGURATION(%u) succeeded but GET_CONFIGURATION returned %u "
@@ -1217,7 +1272,9 @@ bool UsbHost::switchConfiguration(uint8_t target_config_value,
                     static_cast<unsigned>(target_config_value),
                     static_cast<unsigned>(verified_cfg),
                     attempt + 1U, max_attempts);
-                active_cfg = verified_cfg;
+                if (verified_cfg != 0U) {
+                    active_cfg = verified_cfg;
+                }
                 continue;
             }
             current_info_.configuration_value = target_config_value;
@@ -1232,11 +1289,24 @@ bool UsbHost::switchConfiguration(uint8_t target_config_value,
         const int err = backend_->lastErrno();
         if (err == EBUSY) {
             std::string busy_drv;
-            for (size_t i = 0; i < active_ifaces.size(); ++i) {
+            for (size_t i = 0; i < probe_ifaces.size(); ++i) {
                 std::string drv;
-                if (backend_->getInterfaceDriver(fd_, active_ifaces[i], drv) && !drv.empty()) {
+                if (!backend_->getInterfaceDriver(fd_, probe_ifaces[i], drv)) {
+                    if (isDisconnectErrno(backend_->lastErrno())) {
+                        handleUnexpectedDisconnect();
+                        return false;
+                    }
+                    continue;
+                }
+                if (drv.empty()) {
+                    continue;
+                }
+                if (drv == "usbfs") {
                     busy_drv = drv;
                     break;
+                }
+                if (busy_drv.empty()) {
+                    busy_drv = drv;
                 }
             }
             if (busy_drv == "usbfs" && !detach_usbfs_driver) {
@@ -1308,6 +1378,10 @@ bool UsbHost::claimInterfaceWithStatus(uint8_t interface_number,
         }
         driver_out.clear();
         const bool got_driver = backend_->getInterfaceDriver(fd_, interface_number, driver_out);
+        if (!got_driver && isDisconnectErrno(backend_->lastErrno())) {
+            handleUnexpectedDisconnect();
+            return false;
+        }
         bool should_detach = false;
         if (got_driver && !driver_out.empty()) {
             if (driver_out == "usbfs") {
@@ -1349,9 +1423,18 @@ bool UsbHost::claimInterfaceWithStatus(uint8_t interface_number,
         }
 
         const int err = backend_->lastErrno();
+        if (isDisconnectErrno(err)) {
+            handleUnexpectedDisconnect();
+            return false;
+        }
         if (err == EBUSY) {
             std::string now_drv;
-            if (backend_->getInterfaceDriver(fd_, interface_number, now_drv) && !now_drv.empty()) {
+            if (!backend_->getInterfaceDriver(fd_, interface_number, now_drv)) {
+                if (isDisconnectErrno(backend_->lastErrno())) {
+                    handleUnexpectedDisconnect();
+                    return false;
+                }
+            } else if (!now_drv.empty()) {
                 driver_out = now_drv;
             }
             if (driver_out == "usbfs" && !detach_usbfs_driver) {

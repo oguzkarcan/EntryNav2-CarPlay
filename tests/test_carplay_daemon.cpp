@@ -2428,6 +2428,66 @@ TEST_CASE(pluginShowsDdpRebootPromptWhenMarkerPresent) {
     CHECK(saw_entry_usb_err);
     CHECK(saw_row_usb_err);
 
+    // Pressing the Start/Error row while in "usb_error" must stop and relaunch CarPlay.
+    {
+        const std::string self_exe = g_argv0_exe;
+        plat::EntryCarPlayTestOptions restart_opts = opts;
+        restart_opts.service_bin = self_exe.c_str();
+        restart_opts.stop_term_ms = 40L;
+        restart_opts.stop_kill_ms = 120L;
+        restart_opts.stop_giveup_ms = 500L;
+        restart_opts.launch_debounce_ms = 0L;
+
+        // Cleanly tear down previous app before re-configuring with mock service_bin
+        void (*on_fin_prev)(void*) = NULL;
+        memcpy(&on_fin_prev, &vtbl[23], sizeof(on_fin_prev));
+        if (on_fin_prev != NULL) {
+            on_fin_prev(app);
+        }
+        info->destroy(app);
+
+        mock_env = MockBmwEnv();
+        plat::removeFile(state_file);
+        plat::removeFile(stop_file);
+        plat::removeFile(service_log);
+        set_api(&api, dir.c_str(), ctrl_name, state_file.c_str(), &restart_opts);
+
+        app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+        REQUIRE(app != NULL);
+        vtbl = *reinterpret_cast<void***>(app);
+        memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+        REQUIRE(on_init_hook(app));
+        REQUIRE(mock_env.posted_runnables.size() == 2U);
+        void* status_run = mock_env.posted_runnables[1];
+
+        // 1. Start mock daemon (--service), then write "usb_error <pid> 0"
+        CHECK(mock_env.invokeAction(plat::rhmi::kActStart));
+        const pid_t pid1 = waitForMockPidInLog(service_log, 0, 2000);
+        REQUIRE(pid1 > 1);
+        snprintf(usb_err_state, sizeof(usb_err_state), "usb_error %d 0\n",
+                 static_cast<int>(pid1));
+        REQUIRE(plat::writeFileAtomic(
+            state_file, reinterpret_cast<const uint8_t*>(usb_err_state), strlen(usb_err_state)));
+
+        // 2. Click Start row while in usb_error -> initiates stop, then relaunches once stopped.
+        CHECK(mock_env.invokeAction(plat::rhmi::kActStart));
+        CHECK(plat::pathExists(stop_file));
+        sleepMs(55);
+        invokeRunnableObj(status_run);
+        sleepMs(85);
+        invokeRunnableObj(status_run);
+        CHECK(waitForPidReaped(pid1, dir + "/app.log", 2000));
+        plat::removeFile(state_file);
+        invokeRunnableObj(status_run);
+        const pid_t pid2 = waitForMockPidInLog(service_log, pid1, 2000);
+        CHECK(pid2 > 1);
+        CHECK(pid2 != pid1);
+        if (pid2 > 1) {
+            kill(pid2, SIGKILL);
+            CHECK(waitForPidReaped(pid2, dir + "/app.log", 2000));
+        }
+    }
+
     void (*on_fin_hook)(void*) = NULL;
     memcpy(&on_fin_hook, &vtbl[23], sizeof(on_fin_hook));
     if (on_fin_hook != NULL) {

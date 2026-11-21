@@ -1400,6 +1400,7 @@ void CarPlayConnectivity::teardownWiredSession(const std::string& reason,
         return;
     }
     in_teardown_ = true;
+    const bool preserve_other_mode = (active_mode_ != kActiveNone && active_mode_ != kActiveWired);
     if (is_failure) {
         ++failure_teardowns_;
         reportError(reason);
@@ -1411,16 +1412,18 @@ void CarPlayConnectivity::teardownWiredSession(const std::string& reason,
         CARPLAY_LOG_INFO(kTag, "tearing down wired session: %s", reason.c_str());
     }
 
-    if (server_ != NULL && server_->hasActiveSession()) {
-        server_->closeActiveSession();
-    }
-    if (server_ != NULL) {
-        server_->setWifiVideoQos(false);
-    }
+    if (!preserve_other_mode) {
+        if (server_ != NULL && server_->hasActiveSession()) {
+            server_->closeActiveSession();
+        }
+        if (server_ != NULL) {
+            server_->setWifiVideoQos(false);
+        }
 
-    if (wired_iap2_session_ != NULL &&
-        wired_iap2_session_->state() != iap2::kSessionIdle) {
-        wired_iap2_session_->reset(false);
+        if (wired_iap2_session_ != NULL &&
+            wired_iap2_session_->state() != iap2::kSessionIdle) {
+            wired_iap2_session_->reset(false);
+        }
     }
 
     if (usb_bridge_ != NULL && usb_bridge_->state() != kBridgeStopped) {
@@ -1454,13 +1457,17 @@ void CarPlayConnectivity::teardownWiredSession(const std::string& reason,
     wired_ncm_ready_ = false;
     pending_wired_start_session_ = false;
     wired_bridge_busy_ = false;
-    active_mode_ = kActiveNone;
+    if (!preserve_other_mode) {
+        active_mode_ = kActiveNone;
+    }
 
     in_teardown_ = false;
     if (!started_ || stopping_) {
         return;
     }
-    setState(kConnWaiting, reason.c_str());
+    if (!preserve_other_mode) {
+        setState(kConnWaiting, reason.c_str());
+    }
 }
 
 // ------------------------------------------------------------------------------------------------

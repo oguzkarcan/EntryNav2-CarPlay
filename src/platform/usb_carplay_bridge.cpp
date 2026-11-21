@@ -217,8 +217,14 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
             CARPLAY_LOG_INFO("usb-bridge",
                              "no iAP2/NCM interface in current descriptors; sending CarPlay mode switch");
             if (sendCarPlayModeSwitch()) {
+                if (session_gen_ != my_gen || state_ == kBridgeStopped || state_ == kBridgeWaiting) {
+                    return;
+                }
                 awaiting_reenum_from_switch_ = true;
                 teardownDevice(false, true);
+                return;
+            }
+            if (session_gen_ != my_gen || state_ == kBridgeStopped || state_ == kBridgeWaiting) {
                 return;
             }
             {
@@ -295,6 +301,9 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
                                        config_.detach_usbfs_driver,
                                        cfg_status,
                                        cfg_driver)) {
+            if (session_gen_ != my_gen || state_ == kBridgeStopped || state_ == kBridgeWaiting) {
+                return;
+            }
             std::ostringstream oss;
             if (cfg_status == kUsbClaimBusyUserspace) {
                 ++stats_.ownership_conflicts;
@@ -332,6 +341,10 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
         if (selection_.iap2.alternate_setting != 0U) {
             if (!usb_->setInterface(selection_.iap2.interface_number,
                                     selection_.iap2.alternate_setting)) {
+                if (session_gen_ != my_gen || state_ == kBridgeStopped ||
+                    state_ == kBridgeWaiting) {
+                    return;
+                }
                 reportError("failed to set alternate setting on USB iAP2 interface");
                 teardownDevice(false, true);
                 return;
@@ -349,6 +362,10 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
         if (selection_.usbmux.alternate_setting != 0U) {
             if (!usb_->setInterface(selection_.usbmux.interface_number,
                                     selection_.usbmux.alternate_setting)) {
+                if (session_gen_ != my_gen || state_ == kBridgeStopped ||
+                    state_ == kBridgeWaiting) {
+                    return;
+                }
                 reportError("failed to set alternate setting on USB USBMUX interface");
                 teardownDevice(false, true);
                 return;
