@@ -154,6 +154,14 @@ bool isDisconnectErrno(int err) {
     return false;
 }
 
+void sleepMs(int ms) {
+    if (ms <= 0) {
+        return;
+    }
+    PollSet sleeper;
+    (void)sleeper.wait(NULL, 0, ms);
+}
+
 }  // namespace
 
 // Derived from EntryNav2-Android-Auto 0.12.0 platform/usb_accessory.cpp (validUsbPort).
@@ -499,6 +507,42 @@ bool PosixUsbDevfs::getInterfaceDriver(SocketHandle fd,
 #endif
 }
 
+bool PosixUsbDevfs::detachKernelDriver(SocketHandle fd, uint8_t interface_number) {
+    impl_->last_errno = 0;
+#ifndef __linux__
+    (void)fd;
+    (void)interface_number;
+    return false;
+#else
+    if (fd < 0) {
+        impl_->last_errno = EBADF;
+        return false;
+    }
+    // Use USBDEVFS_IOCTL + USBDEVFS_DISCONNECT (supported on kernel 2.6+ / wheezy headers,
+    // unlike USBDEVFS_DISCONNECT_CLAIM which requires Linux 3.6+ headers).
+    struct usbdevfs_ioctl cmd;
+    std::memset(&cmd, 0, sizeof(cmd));
+    cmd.ifno = static_cast<int>(interface_number);
+    cmd.ioctl_code = USBDEVFS_DISCONNECT;
+    cmd.data = NULL;
+    int d_rc;
+    do {
+        d_rc = ioctl(fd, USBDEVFS_IOCTL, &cmd);
+    } while (d_rc < 0 && errno == EINTR);
+    if (d_rc < 0) {
+        const int d_err = errno;
+        if (d_err == ENODATA || d_err == ENOENT) {
+            return true;
+        }
+        impl_->last_errno = d_err;
+        CARPLAY_LOG_DEBUG("usb", "USBDEVFS_DISCONNECT(if=%u) returned %s (%d)",
+                          static_cast<unsigned>(interface_number), strerror(d_err), d_err);
+        return false;
+    }
+    return true;
+#endif
+}
+
 bool PosixUsbDevfs::claimInterface(SocketHandle fd, uint8_t interface_number, bool detach_driver) {
     impl_->last_errno = 0;
 #ifndef __linux__
@@ -512,22 +556,8 @@ bool PosixUsbDevfs::claimInterface(SocketHandle fd, uint8_t interface_number, bo
         return false;
     }
     if (detach_driver) {
-        // Use USBDEVFS_IOCTL + USBDEVFS_DISCONNECT (supported on kernel 2.6+ / wheezy headers,
-        // unlike USBDEVFS_DISCONNECT_CLAIM which requires Linux 3.6+ headers).
-        struct usbdevfs_ioctl cmd;
-        std::memset(&cmd, 0, sizeof(cmd));
-        cmd.ifno = static_cast<int>(interface_number);
-        cmd.ioctl_code = USBDEVFS_DISCONNECT;
-        cmd.data = NULL;
-        int d_rc;
-        do {
-            d_rc = ioctl(fd, USBDEVFS_IOCTL, &cmd);
-        } while (d_rc < 0 && errno == EINTR);
-        if (d_rc < 0 && errno != ENODATA && errno != ENOENT) {
-            const int d_err = errno;
-            CARPLAY_LOG_DEBUG("usb", "USBDEVFS_DISCONNECT(if=%u) returned %s (%d)",
-                              static_cast<unsigned>(interface_number), strerror(d_err), d_err);
-        }
+        (void)detachKernelDriver(fd, interface_number);
+        impl_->last_errno = 0;
     }
     unsigned int ifno = interface_number;
     int rc;
@@ -713,7 +743,7 @@ UsbReapStatus PosixUsbDevfs::reapUrb(SocketHandle fd, UsbUrbCompletion& out) {
         if (err == EAGAIN) {
             return kUsbReapEmpty;
         }
-        if (isDisconnectErrno(err) || err == ENOENT) {
+        if (isDisconnectErrno(err)) {
             return kUsbReapDisconnected;
         }
         return kUsbReapError;
@@ -1055,7 +1085,192 @@ bool UsbHost::setConfiguration(uint8_t config_value) {
     if (!device_open_) {
         return false;
     }
-    return backend_->setConfiguration(fd_, config_value);
+    if (!backend_->setConfiguration(fd_, config_value)) {
+        return false;
+    }
+    current_info_.configuration_value = config_value;
+    return true;
+}
+
+bool UsbHost::switchConfiguration(uint8_t target_config_value,
+                                  uint8_t hint_active_config_value,
+                                  bool detach_kernel_driver,
+                                  bool detach_usbfs_driver,
+                                  UsbClaimStatus& status_out,
+                                  std::string& driver_out) {
+    status_out = kUsbClaimError;
+    driver_out.clear();
+    last_claim_status_ = kUsbClaimError;
+    last_claim_driver_.clear();
+
+    if (!device_open_ || target_config_value == 0U) {
+        return false;
+    }
+
+    uint8_t active_cfg = hint_active_config_value;
+    uint8_t queried_cfg = 0U;
+    if (queryActiveConfiguration(queried_cfg)) {
+        active_cfg = queried_cfg;
+    }
+
+    if (active_cfg == target_config_value) {
+        current_info_.configuration_value = target_config_value;
+        status_out = kUsbClaimOk;
+        last_claim_status_ = kUsbClaimOk;
+        return true;
+    }
+
+    for (size_t i = 0; i < claimed_interfaces_.size(); ++i) {
+        backend_->releaseInterface(fd_, claimed_interfaces_[i]);
+    }
+    claimed_interfaces_.clear();
+
+    // Collect distinct interfaces on the currently active config (only on Apple iPhone devices).
+    std::vector<uint8_t> active_ifaces;
+    const bool is_apple_device = (dev_desc_.id_vendor == usb::kAppleVendorId);
+    if (is_apple_device && active_cfg != 0U) {
+        for (size_t c = 0; c < configs_.size(); ++c) {
+            if (configs_[c].configuration_value != active_cfg) {
+                continue;
+            }
+            for (size_t k = 0; k < configs_[c].interfaces.size(); ++k) {
+                const uint8_t ifno = configs_[c].interfaces[k].number;
+                bool seen = false;
+                for (size_t u = 0; u < active_ifaces.size(); ++u) {
+                    if (active_ifaces[u] == ifno) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    active_ifaces.push_back(ifno);
+                }
+            }
+            break;
+        }
+    }
+
+    const size_t max_attempts = 1U + config_.set_config_max_retries;
+    for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
+        if (attempt > 0U && config_.set_config_retry_delay_ms > 0U) {
+            sleepMs(static_cast<int>(config_.set_config_retry_delay_ms));
+        }
+
+        if (is_apple_device) {
+            for (size_t i = 0; i < active_ifaces.size(); ++i) {
+                const uint8_t ifno = active_ifaces[i];
+                std::string drv;
+                if (!backend_->getInterfaceDriver(fd_, ifno, drv) || drv.empty()) {
+                    continue;
+                }
+                if (drv == "usbfs") {
+                    if (!detach_usbfs_driver) {
+                        status_out = kUsbClaimBusyUserspace;
+                        driver_out = drv;
+                        last_claim_status_ = status_out;
+                        last_claim_driver_ = drv;
+                        CARPLAY_LOG_WARN(
+                            "usb",
+                            "active config %u interface %u is held by '%s'; refusing to detach "
+                            "before SET_CONFIGURATION(%u)",
+                            static_cast<unsigned>(active_cfg), static_cast<unsigned>(ifno),
+                            drv.c_str(), static_cast<unsigned>(target_config_value));
+                        return false;
+                    }
+                    CARPLAY_LOG_WARN("usb",
+                                     "detaching '%s' on active config %u interface %u (explicit)",
+                                     drv.c_str(), static_cast<unsigned>(active_cfg),
+                                     static_cast<unsigned>(ifno));
+                    backend_->detachKernelDriver(fd_, ifno);
+                } else {
+                    if (!(detach_kernel_driver && config_.detach_kernel_driver)) {
+                        status_out = kUsbClaimBusyKernel;
+                        driver_out = drv;
+                        last_claim_status_ = status_out;
+                        last_claim_driver_ = drv;
+                        CARPLAY_LOG_WARN(
+                            "usb",
+                            "active config %u interface %u bound to kernel driver '%s' and detach disabled",
+                            static_cast<unsigned>(active_cfg), static_cast<unsigned>(ifno),
+                            drv.c_str());
+                        return false;
+                    }
+                    CARPLAY_LOG_INFO(
+                        "usb",
+                        "detaching kernel driver '%s' on active config %u interface %u before "
+                        "SET_CONFIGURATION(%u)",
+                        drv.c_str(), static_cast<unsigned>(active_cfg),
+                        static_cast<unsigned>(ifno), static_cast<unsigned>(target_config_value));
+                    backend_->detachKernelDriver(fd_, ifno);
+                }
+            }
+        }
+
+        if (backend_->setConfiguration(fd_, target_config_value)) {
+            uint8_t verified_cfg = 0U;
+            if (queryActiveConfiguration(verified_cfg) && verified_cfg != 0U &&
+                verified_cfg != target_config_value) {
+                CARPLAY_LOG_WARN(
+                    "usb",
+                    "USBDEVFS_SETCONFIGURATION(%u) succeeded but GET_CONFIGURATION returned %u "
+                    "(attempt %zu/%zu)",
+                    static_cast<unsigned>(target_config_value),
+                    static_cast<unsigned>(verified_cfg),
+                    attempt + 1U, max_attempts);
+                active_cfg = verified_cfg;
+                continue;
+            }
+            current_info_.configuration_value = target_config_value;
+            status_out = kUsbClaimOk;
+            last_claim_status_ = kUsbClaimOk;
+            CARPLAY_LOG_INFO("usb", "switched Apple USB configuration %u -> %u",
+                             static_cast<unsigned>(active_cfg),
+                             static_cast<unsigned>(target_config_value));
+            return true;
+        }
+
+        const int err = backend_->lastErrno();
+        if (err == EBUSY) {
+            std::string busy_drv;
+            for (size_t i = 0; i < active_ifaces.size(); ++i) {
+                std::string drv;
+                if (backend_->getInterfaceDriver(fd_, active_ifaces[i], drv) && !drv.empty()) {
+                    busy_drv = drv;
+                    break;
+                }
+            }
+            if (busy_drv == "usbfs" && !detach_usbfs_driver) {
+                status_out = kUsbClaimBusyUserspace;
+                driver_out = busy_drv;
+                last_claim_status_ = status_out;
+                last_claim_driver_ = driver_out;
+                return false;
+            }
+            if (attempt + 1U < max_attempts) {
+                CARPLAY_LOG_WARN("usb",
+                                 "USBDEVFS_SETCONFIGURATION(%u) returned EBUSY (attempt %zu/%zu); retrying",
+                                 static_cast<unsigned>(target_config_value),
+                                 attempt + 1U, max_attempts);
+                continue;
+            }
+            driver_out = busy_drv.empty() ? std::string("usbfs") : busy_drv;
+            status_out = (driver_out == "usbfs") ? kUsbClaimBusyUserspace : kUsbClaimBusyKernel;
+            last_claim_status_ = status_out;
+            last_claim_driver_ = driver_out;
+            return false;
+        }
+
+        if (isDisconnectErrno(err)) {
+            handleUnexpectedDisconnect();
+        }
+        status_out = kUsbClaimError;
+        last_claim_status_ = kUsbClaimError;
+        return false;
+    }
+
+    status_out = kUsbClaimError;
+    last_claim_status_ = kUsbClaimError;
+    return false;
 }
 
 bool UsbHost::claimInterface(uint8_t interface_number, bool detach_kernel_driver) {
@@ -1086,54 +1301,78 @@ bool UsbHost::claimInterfaceWithStatus(uint8_t interface_number,
         }
     }
 
-    const bool got_driver = backend_->getInterfaceDriver(fd_, interface_number, driver_out);
-    bool should_detach = false;
-    if (got_driver && !driver_out.empty()) {
-        if (driver_out == "usbfs") {
-            if (!detach_usbfs_driver) {
-                status_out = kUsbClaimBusyUserspace;
-                last_claim_status_ = status_out;
-                last_claim_driver_ = driver_out;
-                CARPLAY_LOG_WARN(
-                    "usb",
-                    "interface %u is held by userspace driver '%s' (e.g. MediaPlayer/CARPLAY); "
-                    "refusing to detach without explicit detach_usbfs_driver",
-                    static_cast<unsigned>(interface_number), driver_out.c_str());
-                return false;
-            }
-            CARPLAY_LOG_WARN("usb",
-                             "detaching userspace driver '%s' on interface %u (explicitly enabled)",
-                             driver_out.c_str(), static_cast<unsigned>(interface_number));
-            should_detach = true;
-        } else {
-            if (!(detach_kernel_driver && config_.detach_kernel_driver)) {
-                status_out = kUsbClaimBusyKernel;
-                last_claim_status_ = status_out;
-                last_claim_driver_ = driver_out;
-                CARPLAY_LOG_WARN("usb",
-                                 "interface %u bound to kernel driver '%s' and detach disabled",
-                                 static_cast<unsigned>(interface_number), driver_out.c_str());
-                return false;
-            }
-            should_detach = true;
+    const size_t max_attempts = 1U + config_.claim_max_retries;
+    for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
+        if (attempt > 0U && config_.claim_retry_delay_ms > 0U) {
+            sleepMs(static_cast<int>(config_.claim_retry_delay_ms));
         }
-    }
+        driver_out.clear();
+        const bool got_driver = backend_->getInterfaceDriver(fd_, interface_number, driver_out);
+        bool should_detach = false;
+        if (got_driver && !driver_out.empty()) {
+            if (driver_out == "usbfs") {
+                if (!detach_usbfs_driver) {
+                    status_out = kUsbClaimBusyUserspace;
+                    last_claim_status_ = status_out;
+                    last_claim_driver_ = driver_out;
+                    CARPLAY_LOG_WARN(
+                        "usb",
+                        "interface %u is held by userspace driver '%s' (e.g. MediaPlayer/CARPLAY); "
+                        "refusing to detach without explicit detach_usbfs_driver",
+                        static_cast<unsigned>(interface_number), driver_out.c_str());
+                    return false;
+                }
+                CARPLAY_LOG_WARN("usb",
+                                 "detaching userspace driver '%s' on interface %u (explicitly enabled)",
+                                 driver_out.c_str(), static_cast<unsigned>(interface_number));
+                should_detach = true;
+            } else {
+                if (!(detach_kernel_driver && config_.detach_kernel_driver)) {
+                    status_out = kUsbClaimBusyKernel;
+                    last_claim_status_ = status_out;
+                    last_claim_driver_ = driver_out;
+                    CARPLAY_LOG_WARN("usb",
+                                     "interface %u bound to kernel driver '%s' and detach disabled",
+                                     static_cast<unsigned>(interface_number), driver_out.c_str());
+                    return false;
+                }
+                should_detach = true;
+            }
+        }
 
-    if (!backend_->claimInterface(fd_, interface_number, should_detach)) {
+        if (backend_->claimInterface(fd_, interface_number, should_detach)) {
+            claimed_interfaces_.push_back(interface_number);
+            status_out = kUsbClaimOk;
+            last_claim_status_ = kUsbClaimOk;
+            last_claim_driver_ = driver_out;
+            return true;
+        }
+
         const int err = backend_->lastErrno();
         if (err == EBUSY) {
             std::string now_drv;
             if (backend_->getInterfaceDriver(fd_, interface_number, now_drv) && !now_drv.empty()) {
                 driver_out = now_drv;
             }
-            if (driver_out.empty() || driver_out == "usbfs") {
-                if (driver_out.empty()) {
-                    driver_out = "usbfs";
-                }
+            if (driver_out == "usbfs" && !detach_usbfs_driver) {
                 status_out = kUsbClaimBusyUserspace;
-            } else {
-                status_out = kUsbClaimBusyKernel;
+                last_claim_status_ = status_out;
+                last_claim_driver_ = driver_out;
+                return false;
             }
+            if (!driver_out.empty() && driver_out != "usbfs" &&
+                detach_kernel_driver && config_.detach_kernel_driver &&
+                attempt + 1U < max_attempts) {
+                CARPLAY_LOG_WARN("usb",
+                                 "USBDEVFS_CLAIMINTERFACE(%u) EBUSY (driver '%s', attempt %zu/%zu); retrying",
+                                 static_cast<unsigned>(interface_number), driver_out.c_str(),
+                                 attempt + 1U, max_attempts);
+                continue;
+            }
+            if (driver_out.empty()) {
+                driver_out = "usbfs";
+            }
+            status_out = (driver_out == "usbfs") ? kUsbClaimBusyUserspace : kUsbClaimBusyKernel;
         } else {
             status_out = kUsbClaimError;
         }
@@ -1142,11 +1381,9 @@ bool UsbHost::claimInterfaceWithStatus(uint8_t interface_number,
         return false;
     }
 
-    claimed_interfaces_.push_back(interface_number);
-    status_out = kUsbClaimOk;
-    last_claim_status_ = kUsbClaimOk;
-    last_claim_driver_ = driver_out;
-    return true;
+    status_out = kUsbClaimError;
+    last_claim_status_ = kUsbClaimError;
+    return false;
 }
 
 bool UsbHost::releaseInterface(uint8_t interface_number) {

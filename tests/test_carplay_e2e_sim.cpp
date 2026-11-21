@@ -669,6 +669,20 @@ public:
         info_.configuration_value = config_value;
         return true;
     }
+    virtual bool switchConfiguration(uint8_t target_config_value,
+                                     uint8_t /*hint_active_config_value*/,
+                                     bool /*detach_kernel_driver*/,
+                                     bool detach_usbfs_driver,
+                                     plat::UsbClaimStatus& status_out,
+                                     std::string& driver_out) {
+        if (detach_usbfs_driver) {
+            saw_detach_usbfs_true = true;
+        }
+        info_.configuration_value = target_config_value;
+        status_out = plat::kUsbClaimOk;
+        driver_out.clear();
+        return true;
+    }
     virtual bool claimInterface(uint8_t iface, bool /*detach*/) {
         claimed_interfaces.push_back(iface);
         return true;

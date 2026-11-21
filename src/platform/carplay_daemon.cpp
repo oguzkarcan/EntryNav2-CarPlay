@@ -293,6 +293,7 @@ bool CarPlayDaemon::startMfiAndConnectivity() {
     if (config_.enable_wired) {
         conn_cfg.enable_wired = true;
     }
+    connectivity_.setListener(this);
     if (!connectivity_.start(*server_, airplay_config_, identity_, conn_cfg)) {
         CARPLAY_LOG_ERROR("daemon", "CarPlayDaemon: CarPlayConnectivity failed to start");
         startup_failure_ = true;
@@ -362,6 +363,7 @@ void CarPlayDaemon::onProbeComplete(bool ok, const MfiChipInfo& info) {
     CARPLAY_LOG_ERROR("daemon",
                       "CarPlayDaemon: MFi coprocessor probe failed (%s); closing I2C bus cleanly and aborting",
                       err.empty() ? "unknown error" : err.c_str());
+    connectivity_.setListener(NULL);
     connectivity_.stop();
     connectivity_.setIap2AuthProvider(NULL);
     if (server_ != NULL) {
@@ -413,6 +415,7 @@ void CarPlayDaemon::stop() {
         input_bridge_ = NULL;
     }
 
+    connectivity_.setListener(NULL);
     connectivity_.stop();
     connectivity_.setIap2AuthProvider(NULL);
 
@@ -523,7 +526,10 @@ void CarPlayDaemon::stepVisibility() {
 
     if (config_.enable_control && control_.running()) {
         const int overlay = on_screen ? 1 : (asks ? 2 : 0);
-        control_.writeState(active ? "connected" : "connecting", overlay);
+        const char* state_str = active
+                                    ? "connected"
+                                    : (connectivity_.wiredGaveUp() ? "usb_error" : "connecting");
+        control_.writeState(state_str, overlay);
     }
 }
 
@@ -798,6 +804,20 @@ void CarPlayDaemon::onVolumeStep(unsigned /*steps*/, uint8_t /*direction*/) {
 
 void CarPlayDaemon::onVolumeLevel(const VolumeLevel& /*level*/) {
     peek_.volumeLevel(false);
+}
+
+void CarPlayDaemon::onConnectivityStateChanged(ConnectivityState /*old_state*/,
+                                               ConnectivityState /*new_state*/,
+                                               ActiveTransportMode /*mode*/) {
+    if (started_ && !stopping_) {
+        stepVisibility();
+    }
+}
+
+void CarPlayDaemon::onConnectivityError(const std::string& /*reason*/) {
+    if (started_ && !stopping_) {
+        stepVisibility();
+    }
 }
 
 }  // namespace platform

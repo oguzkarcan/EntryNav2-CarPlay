@@ -140,7 +140,8 @@ class CarPlayDaemon : public session::SessionListener,
                       public EvoInputListener,
                       public TimerHandler,
                       public DdpHandoff::Callback,
-                      public I2cMfiAuthProvider::ProbeCallback {
+                      public I2cMfiAuthProvider::ProbeCallback,
+                      public CarPlayConnectivityListener {
 public:
     explicit CarPlayDaemon(const CarPlayDaemonConfig& config = CarPlayDaemonConfig());
     virtual ~CarPlayDaemon();
@@ -245,6 +246,12 @@ public:
     virtual void onUiKey(CcsKey key, bool pressed, const char* name);
     virtual void onVolumeStep(unsigned steps, uint8_t direction);
     virtual void onVolumeLevel(const VolumeLevel& level);
+
+    // ---- CarPlayConnectivityListener (Reactor thread) ----
+    virtual void onConnectivityStateChanged(ConnectivityState old_state,
+                                            ConnectivityState new_state,
+                                            ActiveTransportMode mode);
+    virtual void onConnectivityError(const std::string& reason);
 
 private:
     CarPlayDaemon(const CarPlayDaemon&) = delete;

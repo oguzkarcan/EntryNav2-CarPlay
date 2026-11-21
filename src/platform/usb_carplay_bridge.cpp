@@ -286,9 +286,39 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
         }
     }
 
-    if (info.configuration_value != selection_.configuration_value) {
-        if (!usb_->setConfiguration(selection_.configuration_value)) {
-            reportError("USB SET_CONFIGURATION failed");
+    {
+        UsbClaimStatus cfg_status = kUsbClaimError;
+        std::string cfg_driver;
+        if (!usb_->switchConfiguration(selection_.configuration_value,
+                                       info.configuration_value,
+                                       config_.detach_kernel_driver,
+                                       config_.detach_usbfs_driver,
+                                       cfg_status,
+                                       cfg_driver)) {
+            std::ostringstream oss;
+            if (cfg_status == kUsbClaimBusyUserspace) {
+                ++stats_.ownership_conflicts;
+                oss << "USB SET_CONFIGURATION("
+                    << static_cast<unsigned>(selection_.configuration_value)
+                    << ") blocked by userspace driver '"
+                    << (cfg_driver.empty() ? "usbfs" : cfg_driver)
+                    << "' (likely BMW MediaPlayer/CARPLAY); leaving device alone";
+                reportError(oss.str());
+                usb_->ignoreCurrentDevice();
+            } else if (cfg_status == kUsbClaimBusyKernel) {
+                ++stats_.ownership_conflicts;
+                oss << "USB SET_CONFIGURATION("
+                    << static_cast<unsigned>(selection_.configuration_value)
+                    << ") blocked by kernel driver '"
+                    << (cfg_driver.empty() ? "kernel" : cfg_driver)
+                    << "' and kernel detach is disabled; leaving device alone";
+                reportError(oss.str());
+                usb_->ignoreCurrentDevice();
+            } else {
+                oss << "USB SET_CONFIGURATION("
+                    << static_cast<unsigned>(selection_.configuration_value) << ") failed";
+                reportError(oss.str());
+            }
             teardownDevice(false, true);
             return;
         }
@@ -303,6 +333,23 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
             if (!usb_->setInterface(selection_.iap2.interface_number,
                                     selection_.iap2.alternate_setting)) {
                 reportError("failed to set alternate setting on USB iAP2 interface");
+                teardownDevice(false, true);
+                return;
+            }
+        }
+    }
+
+    if (selection_.usbmux.found &&
+        (!selection_.iap2.found ||
+         selection_.usbmux.interface_number != selection_.iap2.interface_number)) {
+        if (!claimBridgeInterface(selection_.usbmux.interface_number, "USBMUX")) {
+            teardownDevice(false, true);
+            return;
+        }
+        if (selection_.usbmux.alternate_setting != 0U) {
+            if (!usb_->setInterface(selection_.usbmux.interface_number,
+                                    selection_.usbmux.alternate_setting)) {
+                reportError("failed to set alternate setting on USB USBMUX interface");
                 teardownDevice(false, true);
                 return;
             }

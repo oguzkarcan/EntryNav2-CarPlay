@@ -87,10 +87,10 @@ UsbmuxInterfaceSelection findUsbmuxInConfig(const ConfigurationDescriptor& cfg) 
     for (size_t i = 0; i < cfg.interfaces.size(); ++i) {
         const InterfaceDescriptor& iface = cfg.interfaces[i];
         if (iface.interface_class != kAppleUsbmuxClass ||
-            iface.interface_subclass != kAppleUsbmuxSubClass ||
-            iface.interface_protocol != kAppleUsbmuxProtocol) {
+            iface.interface_subclass != kAppleUsbmuxSubClass) {
             continue;
         }
+        const bool exact_proto = (iface.interface_protocol == kAppleUsbmuxProtocol);
 
         const EndpointDescriptor* pref_out = NULL;
         const EndpointDescriptor* unique_out = NULL;
@@ -127,7 +127,8 @@ UsbmuxInterfaceSelection findUsbmuxInConfig(const ConfigurationDescriptor& cfg) 
             continue;
         }
 
-        const int rank = (pref_out != NULL && pref_in != NULL ? 2 : 0) +
+        const int rank = (exact_proto ? 4 : 0) +
+                         (pref_out != NULL && pref_in != NULL ? 2 : 0) +
                          (iface.alternate_setting == 0 ? 1 : 0);
         if (rank > best_rank) {
             best_rank = rank;

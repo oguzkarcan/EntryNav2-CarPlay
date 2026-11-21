@@ -2407,6 +2407,27 @@ TEST_CASE(pluginShowsDdpRebootPromptWhenMarkerPresent) {
     CHECK(saw_entry_reboot);
     CHECK(saw_row_reboot);
 
+    // Verify "usb_error" state updates entry text and start row to clear USB error status.
+    char usb_err_state[64];
+    snprintf(usb_err_state, sizeof(usb_err_state), "usb_error %d 0\n",
+             static_cast<int>(getpid()));
+    REQUIRE(plat::writeFileAtomic(
+        state_file, reinterpret_cast<const uint8_t*>(usb_err_state), strlen(usb_err_state)));
+    mock_env.updated_text_models.clear();
+    invokeRunnableObj(mock_env.posted_runnables[1]);
+    bool saw_entry_usb_err = false;
+    bool saw_row_usb_err = false;
+    for (size_t i = 0U; i < mock_env.updated_text_models.size(); ++i) {
+        if (mock_env.updated_text_models[i] == plat::rhmi::kTextUsbError) {
+            saw_entry_usb_err = true;
+        }
+        if (mock_env.updated_text_models[i] == plat::rhmi::kTextRowUsbError) {
+            saw_row_usb_err = true;
+        }
+    }
+    CHECK(saw_entry_usb_err);
+    CHECK(saw_row_usb_err);
+
     void (*on_fin_hook)(void*) = NULL;
     memcpy(&on_fin_hook, &vtbl[23], sizeof(on_fin_hook));
     if (on_fin_hook != NULL) {

@@ -647,6 +647,13 @@ public:
         return configs_;
     }
     virtual bool setConfiguration(uint8_t) { return true; }
+    virtual bool switchConfiguration(uint8_t, uint8_t, bool, bool,
+                                     plat::UsbClaimStatus& status_out,
+                                     std::string& driver_out) {
+        status_out = plat::kUsbClaimOk;
+        driver_out.clear();
+        return true;
+    }
     virtual bool claimInterface(uint8_t, bool) { return true; }
     virtual bool claimInterfaceWithStatus(uint8_t, bool, bool,
                                           plat::UsbClaimStatus& status_out,
@@ -1124,6 +1131,203 @@ TEST_CASE(waveCReviewRegressionGuards) {
         conn.stop();
     }
 
+    server.stop();
+}
+
+class AlwaysFailControlUsbHost : public FakeGateUsbHost {
+public:
+    AlwaysFailControlUsbHost() : start_calls(0), stop_calls(0) {}
+    virtual bool start(plat::Reactor& r, plat::UsbHostListener* l) {
+        ++start_calls;
+        listener_ = l;
+        return FakeGateUsbHost::start(r, l);
+    }
+    virtual void stop() {
+        ++stop_calls;
+        FakeGateUsbHost::stop();
+    }
+    virtual bool controlTransfer(uint8_t, uint8_t, uint16_t, uint16_t, Bytes&, uint32_t, int*) {
+        return false;  // force CDC-NCM GET_NTB_PARAMETERS failure on every attempt
+    }
+    void triggerFakeNcmArrival() {
+        if (listener_ == NULL) {
+            return;
+        }
+        carplay::usb::ConfigurationDescriptor cfg;
+        cfg.configuration_value = 6U;
+        // Interface 1: USBMUX (ff/fe/02)
+        carplay::usb::InterfaceDescriptor mux;
+        mux.number = 1U;
+        mux.interface_class = carplay::usb::kAppleUsbmuxClass;
+        mux.interface_subclass = carplay::usb::kAppleUsbmuxSubClass;
+        mux.interface_protocol = carplay::usb::kAppleUsbmuxProtocol;
+        carplay::usb::EndpointDescriptor mux_in, mux_out;
+        mux_in.address = 0x85U; mux_in.attributes = carplay::usb::kEpTypeBulk; mux_in.max_packet_size = 512U;
+        mux_out.address = 0x04U; mux_out.attributes = carplay::usb::kEpTypeBulk; mux_out.max_packet_size = 512U;
+        mux.endpoints.push_back(mux_in);
+        mux.endpoints.push_back(mux_out);
+        cfg.interfaces.push_back(mux);
+        // Interface 2: Apple Ethernet (ff/fd/01)
+        carplay::usb::InterfaceDescriptor eth;
+        eth.number = 2U;
+        eth.interface_class = carplay::usb::kAppleEthernetClass;
+        eth.interface_subclass = carplay::usb::kAppleEthernetSubClass;
+        eth.interface_protocol = carplay::usb::kAppleEthernetProtocol;
+        cfg.interfaces.push_back(eth);
+        // Interface 3 & 4: CDC-NCM
+        carplay::usb::InterfaceDescriptor ncm_ctrl;
+        ncm_ctrl.number = 3U;
+        ncm_ctrl.interface_class = carplay::usb::kClassCommunications;
+        ncm_ctrl.interface_subclass = carplay::usb::kSubClassCdcNcm;
+        ncm_ctrl.cdc_union.present = true;
+        ncm_ctrl.cdc_union.control_interface = 3U;
+        ncm_ctrl.cdc_union.subordinate_interfaces.push_back(4U);
+        cfg.interfaces.push_back(ncm_ctrl);
+        carplay::usb::InterfaceDescriptor ncm_data;
+        ncm_data.number = 4U;
+        ncm_data.alternate_setting = 1U;
+        ncm_data.interface_class = carplay::usb::kClassCdcData;
+        ncm_data.interface_protocol = carplay::usb::kProtocolCdcNcmData;
+        carplay::usb::EndpointDescriptor ncm_in, ncm_out;
+        ncm_in.address = 0x88U; ncm_in.attributes = carplay::usb::kEpTypeBulk; ncm_in.max_packet_size = 512U;
+        ncm_out.address = 0x06U; ncm_out.attributes = carplay::usb::kEpTypeBulk; ncm_out.max_packet_size = 512U;
+        ncm_data.endpoints.push_back(ncm_in);
+        ncm_data.endpoints.push_back(ncm_out);
+        cfg.interfaces.push_back(ncm_data);
+
+        plat::UsbDeviceInfo uinfo;
+        uinfo.vendor_id = carplay::usb::kAppleVendorId;
+        uinfo.product_id = 0x12a8U;
+        uinfo.configuration_value = 2U;
+        carplay::usb::DeviceDescriptor ddesc;
+        ddesc.id_vendor = carplay::usb::kAppleVendorId;
+        ddesc.id_product = 0x12a8U;
+        std::vector<carplay::usb::ConfigurationDescriptor> cfgs(1U, cfg);
+        listener_->onUsbDeviceArrived(uinfo, ddesc, cfgs);
+    }
+
+    plat::UsbHostListener* listener_;
+    int start_calls;
+    int stop_calls;
+};
+
+TEST_CASE(wiredRetryBackoffScheduleAndConnectivityGiveUp) {
+    // 1. Pure WiredRetryBackoff schedule: 1s -> 2s -> 4s -> 8s -> 16s -> 30s -> 30s -> give up
+    {
+        plat::WiredRetryBackoffConfig bcfg;
+        bcfg.initial_ms = 1000;
+        bcfg.max_ms = 30000;
+        bcfg.max_attempts = 8U;
+        plat::WiredRetryBackoff backoff(bcfg);
+
+        const int64_t expected[7] = {1000, 2000, 4000, 8000, 16000, 30000, 30000};
+        for (int i = 0; i < 7; ++i) {
+            int64_t delay = -1;
+            CHECK(backoff.onFailure(delay));
+            CHECK_EQ(expected[i], delay);
+            CHECK(!backoff.exhausted());
+            CHECK_EQ(static_cast<unsigned>(i + 1), backoff.attempts());
+        }
+        int64_t final_delay = -1;
+        CHECK(!backoff.onFailure(final_delay));
+        CHECK(backoff.exhausted());
+        CHECK_EQ(8U, backoff.attempts());
+
+        backoff.reset();
+        CHECK(!backoff.exhausted());
+        CHECK_EQ(0U, backoff.attempts());
+        int64_t first_again = 0;
+        CHECK(backoff.onFailure(first_again));
+        CHECK_EQ(1000, first_again);
+    }
+
+    // 2. CarPlayConnectivity stops bridge during exponential backoff and gives up after N attempts
+    g_fake_now_ns = 100000000000LL;
+    plat::Reactor reactor(&fakeClockNs);
+    REQUIRE(reactor.init());
+    plat::OsRandomSource rng;
+    pairing::Identity id;
+    REQUIRE(pairing::generateIdentity(rng, id));
+    pairing::InMemoryPairingStore store;
+    info::AirPlayConfig ap_cfg = info::bmwEntryNav2_800x480(false);
+    NoopSessionListener sl;
+    NoopMediaHandler mh;
+    plat::SessionServerConfig scfg;
+    scfg.control_port = 0U;
+    plat::SessionServer server(reactor, ap_cfg, id, store, rng, sl, mh, NULL, scfg);
+    REQUIRE(server.start(plat::Address::ipv4Loopback(0U)));
+
+    plat::CarPlayConnectivity conn(reactor, rng);
+    RecordingConnListener cl;
+    AlwaysFailControlUsbHost fail_usb;
+    FakeGateTapPort fake_tap;
+    conn.setListener(&cl);
+    conn.setUsbHostForTest(&fail_usb);
+    conn.setTapPortForTest(&fake_tap);
+
+    plat::CarPlayConnectivityConfig ccfg;
+    ccfg.enable_wired = true;
+    ccfg.iap2_tick_interval_ms = 0;
+    ccfg.wired_failure_retry_ms = 1000;
+    ccfg.wired_failure_retry_max_ms = 4000;
+    ccfg.wired_failure_max_attempts = 4U;
+    // Defaults in CarPlayConnectivityConfig must enable kernel driver detach (not usbfs!)
+    CHECK(ccfg.usb_host_config.detach_kernel_driver);
+    CHECK(ccfg.usb_bridge_config.detach_kernel_driver);
+    CHECK(!ccfg.usb_host_config.detach_usbfs_driver);
+    CHECK(!ccfg.usb_bridge_config.detach_usbfs_driver);
+
+    REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+    CHECK_EQ(1, fail_usb.start_calls);
+
+    // Attempt 1 fails -> stops bridge and schedules 1000 ms timer
+    fail_usb.triggerFakeNcmArrival();
+    CHECK(!conn.wiredTransportReady());
+    CHECK(!conn.wiredGaveUp());
+    CHECK_EQ(1U, conn.wiredRetryAttempts());
+    CHECK_EQ(1, fail_usb.stop_calls);
+
+    // Before 1000 ms elapses, no restart occurs (no tight loop!)
+    g_fake_now_ns += 500LL * 1000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(1, fail_usb.start_calls);
+
+    // At 1000 ms -> restarts bridge (attempt 2), fails -> schedules 2000 ms
+    g_fake_now_ns += 500LL * 1000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(2, fail_usb.start_calls);
+    fail_usb.triggerFakeNcmArrival();
+    CHECK_EQ(2U, conn.wiredRetryAttempts());
+    CHECK(!conn.wiredGaveUp());
+
+    // Before 2000 ms -> still stopped
+    g_fake_now_ns += 1500LL * 1000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(2, fail_usb.start_calls);
+
+    // At 2000 ms -> restarts bridge (attempt 3), fails -> schedules 4000 ms (capped)
+    g_fake_now_ns += 500LL * 1000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(3, fail_usb.start_calls);
+    fail_usb.triggerFakeNcmArrival();
+    CHECK_EQ(3U, conn.wiredRetryAttempts());
+    CHECK(!conn.wiredGaveUp());
+
+    // At 4000 ms -> restarts bridge (attempt 4), fails -> gives up!
+    g_fake_now_ns += 4000LL * 1000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(4, fail_usb.start_calls);
+    fail_usb.triggerFakeNcmArrival();
+    CHECK_EQ(4U, conn.wiredRetryAttempts());
+    CHECK(conn.wiredGaveUp());
+    CHECK(!conn.wiredTransportReady());
+
+    // Advancing time further must NOT restart again
+    g_fake_now_ns += 60000LL * 1000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(4, fail_usb.start_calls);
+
+    conn.stop();
     server.stop();
 }
 

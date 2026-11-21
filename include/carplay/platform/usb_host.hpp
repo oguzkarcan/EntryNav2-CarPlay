@@ -182,6 +182,10 @@ public:
                                     uint8_t interface_number,
                                     std::string& driver_out) = 0;
 
+    /// Detaches the kernel driver bound to `interface_number` via USBDEVFS_DISCONNECT.
+    /// Returns true when detached or when no driver was bound (ENODATA / ENOENT).
+    virtual bool detachKernelDriver(SocketHandle fd, uint8_t interface_number) = 0;
+
     virtual bool claimInterface(SocketHandle fd, uint8_t interface_number, bool detach_driver) = 0;
     virtual bool releaseInterface(SocketHandle fd, uint8_t interface_number) = 0;
     virtual bool setInterface(SocketHandle fd, uint8_t interface_number, uint8_t alt_setting) = 0;
@@ -228,6 +232,7 @@ public:
     virtual bool getInterfaceDriver(SocketHandle fd,
                                     uint8_t interface_number,
                                     std::string& driver_out);
+    virtual bool detachKernelDriver(SocketHandle fd, uint8_t interface_number);
     virtual bool claimInterface(SocketHandle fd, uint8_t interface_number, bool detach_driver);
     virtual bool releaseInterface(SocketHandle fd, uint8_t interface_number);
     virtual bool setInterface(SocketHandle fd, uint8_t interface_number, uint8_t alt_setting);
@@ -279,6 +284,15 @@ public:
     virtual const std::vector<usb::ConfigurationDescriptor>& configurations() const = 0;
 
     virtual bool setConfiguration(uint8_t config_value) = 0;
+    /// Switches configuration safely: on Apple iPhone devices (0x05ac), detaches kernel drivers
+    /// (never "usbfs" unless `detach_usbfs_driver` is true) on the currently active config's
+    /// interfaces before calling USBDEVFS_SETCONFIGURATION, and retries EBUSY with a bounded loop.
+    virtual bool switchConfiguration(uint8_t target_config_value,
+                                     uint8_t hint_active_config_value,
+                                     bool detach_kernel_driver,
+                                     bool detach_usbfs_driver,
+                                     UsbClaimStatus& status_out,
+                                     std::string& driver_out) = 0;
     virtual bool claimInterface(uint8_t interface_number, bool detach_kernel_driver) = 0;
     virtual bool claimInterfaceWithStatus(uint8_t interface_number,
                                           bool detach_kernel_driver,
@@ -322,6 +336,10 @@ struct UsbHostConfig {
     bool detach_kernel_driver;
     bool detach_usbfs_driver;   // MUST stay false by default so MediaPlayer/CARPLAY is not disrupted
     bool ignore_fixed_devices;  // skip sysfs removable=="fixed" devices (soldered chips)
+    size_t set_config_max_retries;
+    uint32_t set_config_retry_delay_ms;
+    size_t claim_max_retries;
+    uint32_t claim_retry_delay_ms;
 
     UsbHostConfig()
         : sysfs_devices_root("/sys/bus/usb/devices"),
@@ -330,7 +348,11 @@ struct UsbHostConfig {
           hotplug_poll_ms(500),
           detach_kernel_driver(false),
           detach_usbfs_driver(false),
-          ignore_fixed_devices(true) {}
+          ignore_fixed_devices(true),
+          set_config_max_retries(5U),
+          set_config_retry_delay_ms(50U),
+          claim_max_retries(3U),
+          claim_retry_delay_ms(20U) {}
 };
 
 class UsbHost : public UsbHostInterface, public IoHandler, public TimerHandler {
@@ -357,6 +379,12 @@ public:
     }
 
     virtual bool setConfiguration(uint8_t config_value);
+    virtual bool switchConfiguration(uint8_t target_config_value,
+                                     uint8_t hint_active_config_value,
+                                     bool detach_kernel_driver,
+                                     bool detach_usbfs_driver,
+                                     UsbClaimStatus& status_out,
+                                     std::string& driver_out);
     virtual bool claimInterface(uint8_t interface_number, bool detach_kernel_driver);
     virtual bool claimInterfaceWithStatus(uint8_t interface_number,
                                           bool detach_kernel_driver,

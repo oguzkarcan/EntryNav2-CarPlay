@@ -803,4 +803,131 @@ TEST_CASE(ntb16StreamDecoderSplitCoalescedPadAndResync) {
     CHECK_BYTES_EQ(f1[0], out[0].datagrams[0]);
 }
 
+TEST_CASE(syntheticSixConfigCarPlaySelectionAndNoCountShortcut) {
+    // Synthetic 6-configuration descriptor blob modelled on an iPhone after CarPlay mode switch:
+    //   cfg 1: PTP (06/01/01)
+    //   cfg 2: Audio Control (01/01/00) + Audio Streaming (01/02/00) + HID (03/00/00) [kernel quirk]
+    //   cfg 3: PTP + USBMUX (ff/fe/02)
+    //   cfg 4: PTP + USBMUX (ff/fe/02) + Apple Ethernet (ff/fd/01)
+    //   cfg 5: PTP + USBMUX (ff/fe/02) + 2x CDC-NCM (no ff/fd/01)
+    //   cfg 6: PTP + USBMUX (ff/fe/02) + Apple Ethernet (ff/fd/01) + 2x CDC-NCM (no ff/f0/00)
+    auto makePtp = [](std::vector<uint8_t>& b) {
+        appendIface(b, 0U, 0U, 3U, 0x06U, 0x01U, 0x01U);
+        appendEndpoint(b, 0x02U, usb::kEpTypeBulk, 512U);
+        appendEndpoint(b, 0x81U, usb::kEpTypeBulk, 512U);
+        appendEndpoint(b, 0x83U, usb::kEpTypeInterrupt, 64U, 10U);
+    };
+    auto makeUsbmux = [](std::vector<uint8_t>& b, uint8_t ifno) {
+        appendIface(b, ifno, 0U, 2U, usb::kAppleUsbmuxClass, usb::kAppleUsbmuxSubClass,
+                    usb::kAppleUsbmuxProtocol);
+        appendEndpoint(b, 0x04U, usb::kEpTypeBulk, 512U);
+        appendEndpoint(b, 0x85U, usb::kEpTypeBulk, 512U);
+    };
+    auto makeAppleEth = [](std::vector<uint8_t>& b, uint8_t ifno) {
+        appendIface(b, ifno, 0U, 0U, usb::kAppleEthernetClass, usb::kAppleEthernetSubClass,
+                    usb::kAppleEthernetProtocol);
+        appendIface(b, ifno, 1U, 2U, usb::kAppleEthernetClass, usb::kAppleEthernetSubClass,
+                    usb::kAppleEthernetProtocol);
+        appendEndpoint(b, 0x86U, usb::kEpTypeBulk, 512U);
+        appendEndpoint(b, 0x05U, usb::kEpTypeBulk, 512U);
+    };
+    auto makeNcmPair = [](std::vector<uint8_t>& b, uint8_t ctrl_if, uint8_t data_if,
+                          uint8_t intr_ep, uint8_t in_ep, uint8_t out_ep) {
+        appendIface(b, ctrl_if, 0U, intr_ep != 0U ? 1U : 0U,
+                    usb::kClassCommunications, usb::kSubClassCdcNcm, 0x00U);
+        appendCdcUnion(b, ctrl_if, data_if);
+        appendCdcHeader(b, 0x0110U);
+        appendCdcEthernet(b, 0U, 1514U);
+        appendCdcNcm(b, 0x0100U, 0x3bU);
+        if (intr_ep != 0U) {
+            appendEndpoint(b, intr_ep, usb::kEpTypeInterrupt, 16U, 11U);
+        }
+        appendIface(b, data_if, 0U, 0U, usb::kClassCdcData, 0x00U, usb::kProtocolCdcNcmData);
+        appendIface(b, data_if, 1U, 2U, usb::kClassCdcData, 0x00U, usb::kProtocolCdcNcmData);
+        appendEndpoint(b, in_ep, usb::kEpTypeBulk, 512U);
+        appendEndpoint(b, out_ep, usb::kEpTypeBulk, 512U);
+    };
+
+    std::vector<uint8_t> b1, b2, b3, b4, b5, b6;
+    makePtp(b1);
+
+    appendIface(b2, 0U, 0U, 0U, 0x01U, 0x01U, 0x00U);
+    appendIface(b2, 1U, 0U, 0U, 0x01U, 0x02U, 0x00U);
+    appendIface(b2, 1U, 1U, 1U, 0x01U, 0x02U, 0x00U);
+    appendEndpoint(b2, 0x81U, usb::kEpTypeIsochronous, 192U, 4U);
+    appendIface(b2, 2U, 0U, 1U, 0x03U, 0x00U, 0x00U);
+    appendEndpoint(b2, 0x83U, usb::kEpTypeInterrupt, 64U, 1U);
+
+    makePtp(b3);
+    makeUsbmux(b3, 1U);
+
+    makePtp(b4);
+    makeUsbmux(b4, 1U);
+    makeAppleEth(b4, 2U);
+
+    makePtp(b5);
+    makeUsbmux(b5, 1U);
+    makeNcmPair(b5, 2U, 3U, 0x86U, 0x87U, 0x05U);
+    makeNcmPair(b5, 4U, 5U, 0x00U, 0x88U, 0x06U);
+
+    makePtp(b6);
+    makeUsbmux(b6, 1U);
+    makeAppleEth(b6, 2U);
+    makeNcmPair(b6, 3U, 4U, 0x87U, 0x88U, 0x06U);
+    makeNcmPair(b6, 5U, 6U, 0x00U, 0x89U, 0x07U);
+
+    const std::vector<uint8_t> c1 = wrapConfig(1U, 1U, b1);
+    const std::vector<uint8_t> c2 = wrapConfig(2U, 3U, b2);
+    const std::vector<uint8_t> c3 = wrapConfig(3U, 2U, b3);
+    const std::vector<uint8_t> c4 = wrapConfig(4U, 3U, b4);
+    const std::vector<uint8_t> c5 = wrapConfig(5U, 6U, b5);
+    const std::vector<uint8_t> c6 = wrapConfig(6U, 7U, b6);
+
+    std::vector<uint8_t> blob = makeDeviceDesc(usb::kAppleVendorId, 0x12a8U, 6U);
+    blob.insert(blob.end(), c1.begin(), c1.end());
+    blob.insert(blob.end(), c2.begin(), c2.end());
+    blob.insert(blob.end(), c3.begin(), c3.end());
+    blob.insert(blob.end(), c4.begin(), c4.end());
+    blob.insert(blob.end(), c5.begin(), c5.end());
+    blob.insert(blob.end(), c6.begin(), c6.end());
+
+    usb::DeviceDescriptor dev;
+    std::vector<usb::ConfigurationDescriptor> configs;
+    std::string err;
+    REQUIRE(usb::parseUsbfsDescriptors(&blob[0], blob.size(), dev, configs, &err));
+    CHECK_EQ(6U, configs.size());
+
+    const usb::CarPlayUsbSelection sel = usb::selectCarPlayInterfaces(configs);
+    CHECK(sel.found_config);
+    CHECK_EQ(6U, sel.configuration_value);
+    CHECK(sel.is_carplay_mode);
+    CHECK(sel.has_usbmux);
+    CHECK(sel.usbmux.found);
+    CHECK_EQ(1U, sel.usbmux.interface_number);
+    CHECK_EQ(0x04U, sel.usbmux.bulk_out_ep);
+    CHECK_EQ(0x85U, sel.usbmux.bulk_in_ep);
+    CHECK(sel.has_apple_ethernet);
+    CHECK(sel.ncm.found);
+    CHECK_EQ(3U, sel.ncm.control_interface);
+    CHECK_EQ(4U, sel.ncm.data_interface);
+    CHECK_EQ(1U, sel.ncm.data_alt_setting);
+    CHECK_EQ(0x88U, sel.ncm.bulk_in_ep);
+    CHECK_EQ(0x06U, sel.ncm.bulk_out_ep);
+
+    // Having 6 configurations WITHOUT CDC-NCM or iAP2 must NOT falsely report NCM/CarPlay.
+    std::vector<uint8_t> no_ncm_blob = makeDeviceDesc(usb::kAppleVendorId, 0x12a8U, 6U);
+    for (int k = 0; k < 2; ++k) {
+        no_ncm_blob.insert(no_ncm_blob.end(), c1.begin(), c1.end());
+        no_ncm_blob.insert(no_ncm_blob.end(), c2.begin(), c2.end());
+        no_ncm_blob.insert(no_ncm_blob.end(), c3.begin(), c3.end());
+    }
+    std::vector<usb::ConfigurationDescriptor> no_ncm_configs;
+    REQUIRE(usb::parseUsbfsDescriptors(&no_ncm_blob[0], no_ncm_blob.size(), dev, no_ncm_configs, &err));
+    CHECK_EQ(6U, no_ncm_configs.size());
+    const usb::CarPlayUsbSelection sel_none = usb::selectCarPlayInterfaces(no_ncm_configs);
+    CHECK(!sel_none.found_config);
+    CHECK(!sel_none.ncm.found);
+    CHECK(!sel_none.is_carplay_mode);
+}
+
 int main() { return test_support::runAll("test_usb_ncm"); }

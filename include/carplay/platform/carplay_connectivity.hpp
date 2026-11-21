@@ -67,6 +67,41 @@ enum ActiveTransportMode {
 const char* connectivityStateName(ConnectivityState state);
 const char* activeTransportModeName(ActiveTransportMode mode);
 
+/// Exponential backoff + cap + bounded retry limit for wired USB bridge retries.
+struct WiredRetryBackoffConfig {
+    int64_t initial_ms;
+    int64_t max_ms;
+    unsigned max_attempts;  // 0 = unlimited retries
+
+    WiredRetryBackoffConfig()
+        : initial_ms(1000), max_ms(30000), max_attempts(8U) {}
+};
+
+class WiredRetryBackoff {
+public:
+    explicit WiredRetryBackoff(const WiredRetryBackoffConfig& cfg = WiredRetryBackoffConfig());
+
+    void configure(const WiredRetryBackoffConfig& cfg);
+    void reset();
+
+    /// Records one failure. Returns true and outputs the delay (ms) if another retry should be
+    /// scheduled; returns false if retries are disabled (initial_ms <= 0) or max_attempts is
+    /// exhausted (sets exhausted() == true when max_attempts > 0 and initial_ms > 0).
+    bool onFailure(int64_t& delay_ms_out);
+
+    unsigned attempts() const { return attempts_; }
+    bool exhausted() const { return exhausted_; }
+    int64_t lastDelayMs() const { return last_delay_ms_; }
+    const WiredRetryBackoffConfig& config() const { return config_; }
+
+private:
+    WiredRetryBackoffConfig config_;
+    unsigned attempts_;
+    int64_t next_delay_ms_;
+    int64_t last_delay_ms_;
+    bool exhausted_;
+};
+
 class CarPlayConnectivityListener {
 public:
     virtual ~CarPlayConnectivityListener() {}
@@ -101,8 +136,12 @@ struct CarPlayConnectivityConfig {
     int64_t iap2_tick_interval_ms;
     /// Timeout (ms) while waiting for AP startup or AirPlay TCP connect after 0x4301 (0 = off).
     int64_t handoff_timeout_ms;
-    /// Delay (ms) before restarting UsbCarPlayBridge after a wired failure (0 = no auto-restart).
+    /// Initial delay (ms) before restarting UsbCarPlayBridge after a wired failure (0 = no auto-restart).
     int64_t wired_failure_retry_ms;
+    /// Maximum backoff cap (ms) for wired failure retries (e.g. 30000 ms).
+    int64_t wired_failure_retry_max_ms;
+    /// Maximum consecutive wired failure attempts before giving up (0 = unlimited).
+    unsigned wired_failure_max_attempts;
     bool start_mdns_on_wireless;
 
     /// Optional 6-byte local Bluetooth MAC for iAP2 identification (empty = omit).
@@ -180,6 +219,8 @@ public:
 
     uint64_t rejectedConcurrentAttempts() const { return rejected_concurrent_attempts_; }
     uint64_t failureTeardowns() const { return failure_teardowns_; }
+    bool wiredGaveUp() const { return wired_gave_up_; }
+    unsigned wiredRetryAttempts() const { return wired_backoff_.attempts(); }
     const std::string& lastError() const { return last_error_; }
 
 private:
@@ -460,6 +501,9 @@ private:
 
     bool wired_ncm_ready_;
     bool pending_wired_start_session_;
+    bool wired_bridge_busy_;
+    bool wired_gave_up_;
+    WiredRetryBackoff wired_backoff_;
     std::string wired_tap_ifname_;
     uint32_t wired_tap_ifindex_;
     uint8_t wired_tap_mac_[6];

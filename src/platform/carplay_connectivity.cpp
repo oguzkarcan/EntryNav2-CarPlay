@@ -137,6 +137,49 @@ const char* activeTransportModeName(ActiveTransportMode mode) {
     return "unknown";
 }
 
+WiredRetryBackoff::WiredRetryBackoff(const WiredRetryBackoffConfig& cfg)
+    : config_(cfg),
+      attempts_(0U),
+      next_delay_ms_(cfg.initial_ms),
+      last_delay_ms_(0),
+      exhausted_(false) {}
+
+void WiredRetryBackoff::configure(const WiredRetryBackoffConfig& cfg) {
+    config_ = cfg;
+    reset();
+}
+
+void WiredRetryBackoff::reset() {
+    attempts_ = 0U;
+    next_delay_ms_ = config_.initial_ms;
+    last_delay_ms_ = 0;
+    exhausted_ = false;
+}
+
+bool WiredRetryBackoff::onFailure(int64_t& delay_ms_out) {
+    delay_ms_out = 0;
+    if (config_.initial_ms <= 0) {
+        return false;
+    }
+    ++attempts_;
+    if (config_.max_attempts > 0U && attempts_ >= config_.max_attempts) {
+        exhausted_ = true;
+        return false;
+    }
+    int64_t d = next_delay_ms_ > 0 ? next_delay_ms_ : 1;
+    if (config_.max_ms > 0 && d > config_.max_ms) {
+        d = config_.max_ms;
+    }
+    last_delay_ms_ = d;
+    delay_ms_out = d;
+    if (config_.max_ms > 0) {
+        next_delay_ms_ = (d > config_.max_ms / 2) ? config_.max_ms : (d * 2);
+    } else {
+        next_delay_ms_ = d * 2;
+    }
+    return true;
+}
+
 CarPlayConnectivityConfig::CarPlayConnectivityConfig()
     : enable_wireless(false),
       enable_wired(false),
@@ -151,10 +194,14 @@ CarPlayConnectivityConfig::CarPlayConnectivityConfig()
       wired_available_current_ma(2400U),
       iap2_tick_interval_ms(50),
       handoff_timeout_ms(30000),
-      wired_failure_retry_ms(2000),
+      wired_failure_retry_ms(1000),
+      wired_failure_retry_max_ms(30000),
+      wired_failure_max_attempts(8U),
       start_mdns_on_wireless(true),
       sdp_socket_path("/var/run/sdp") {
     usb_bridge_config.auto_request_carplay_switch = true;
+    usb_host_config.detach_kernel_driver = true;
+    usb_bridge_config.detach_kernel_driver = true;
 }
 
 bool CarPlayConnectivity::UnavailableAuthProvider::getCertificate(
@@ -227,6 +274,9 @@ CarPlayConnectivity::CarPlayConnectivity(Reactor& reactor, pairing::RandomSource
       wireless_station_seen_(false),
       wired_ncm_ready_(false),
       pending_wired_start_session_(false),
+      wired_bridge_busy_(false),
+      wired_gave_up_(false),
+      wired_backoff_(),
       wired_tap_ifindex_(0U),
       rejected_concurrent_attempts_(0U),
       failure_teardowns_(0U) {
@@ -388,6 +438,15 @@ bool CarPlayConnectivity::start(SessionServer& server,
     wireless_station_seen_ = false;
     wired_ncm_ready_ = false;
     pending_wired_start_session_ = false;
+    wired_bridge_busy_ = false;
+    wired_gave_up_ = false;
+    {
+        WiredRetryBackoffConfig bcfg;
+        bcfg.initial_ms = config_.wired_failure_retry_ms;
+        bcfg.max_ms = config_.wired_failure_retry_max_ms;
+        bcfg.max_attempts = config_.wired_failure_max_attempts;
+        wired_backoff_.configure(bcfg);
+    }
     active_mode_ = kActiveNone;
     active_wifi_creds_ = WifiCredentials();
     last_advertised_wireless_ssid_.clear();
@@ -613,7 +672,7 @@ bool CarPlayConnectivity::startWiredSubsystem() {
 }
 
 void CarPlayConnectivity::ensureWiredRestartIfEnabled() {
-    if (!started_ || stopping_ || !config_.enable_wired || usb_bridge_ == NULL) {
+    if (!started_ || stopping_ || !config_.enable_wired || wired_gave_up_ || usb_bridge_ == NULL) {
         return;
     }
     if (wired_retry_timer_ != Reactor::kNoTimer) {
@@ -716,6 +775,9 @@ void CarPlayConnectivity::stop() {
     wireless_station_seen_ = false;
     wired_ncm_ready_ = false;
     pending_wired_start_session_ = false;
+    wired_bridge_busy_ = false;
+    wired_gave_up_ = false;
+    wired_backoff_.reset();
     server_ = NULL;
     identity_ = NULL;
     started_ = false;
@@ -727,6 +789,10 @@ void CarPlayConnectivity::stop() {
 void CarPlayConnectivity::onAirPlaySessionStarted() {
     if (!started_ || stopping_ || state_ == kConnStopped) {
         return;
+    }
+    if (active_mode_ == kActiveWired) {
+        wired_backoff_.reset();
+        wired_gave_up_ = false;
     }
     const bool entering_active = (state_ != kConnActiveSession);
     setState(kConnActiveSession, "AirPlay session active");
@@ -1149,7 +1215,13 @@ void CarPlayConnectivity::teardownWirelessSession(const std::string& reason, boo
 // Wired USB flow
 // ------------------------------------------------------------------------------------------------
 
-void CarPlayConnectivity::handleUsbBridgeStateChanged(BridgeState /*state*/) {}
+void CarPlayConnectivity::handleUsbBridgeStateChanged(BridgeState state) {
+    if (state == kBridgeConfiguring || state == kBridgeIap2Only || state == kBridgeActive) {
+        wired_bridge_busy_ = true;
+    } else if (state == kBridgeStopped) {
+        wired_bridge_busy_ = false;
+    }
+}
 
 void CarPlayConnectivity::handleUsbIap2Ready(const usb::Iap2InterfaceSelection& iap2) {
     if (!started_ || stopping_) {
@@ -1230,10 +1302,14 @@ void CarPlayConnectivity::handleUsbDeviceRemoved() {
     if (!started_ || stopping_ || in_teardown_) {
         return;
     }
+    const bool was_busy = wired_bridge_busy_;
+    wired_bridge_busy_ = false;
     wired_ncm_ready_ = false;
     pending_wired_start_session_ = false;
     if (active_mode_ == kActiveWired) {
         teardownWiredSession("USB device removed", false, false);
+    } else if (was_busy) {
+        teardownWiredSession("USB bridge disconnected before session ready", true, true);
     }
 }
 
@@ -1241,11 +1317,7 @@ void CarPlayConnectivity::handleUsbBridgeError(const std::string& reason) {
     if (!started_ || stopping_ || in_teardown_) {
         return;
     }
-    if (active_mode_ == kActiveWired) {
-        teardownWiredSession("USB bridge error: " + reason, true, true);
-    } else {
-        reportError("USB bridge error: " + reason);
-    }
+    teardownWiredSession("USB bridge error: " + reason, true, true);
 }
 
 void CarPlayConnectivity::handleWiredIap2Ready() {
@@ -1359,15 +1431,29 @@ void CarPlayConnectivity::teardownWiredSession(const std::string& reason,
             if (started_ && !stopping_ &&
                 config_.enable_wired && config_.wired_failure_retry_ms > 0 &&
                 wired_retry_timer_ == Reactor::kNoTimer) {
-                wired_retry_timer_ = reactor_.startTimer(config_.wired_failure_retry_ms,
-                                                         0,
-                                                         &timer_handler_);
+                int64_t delay_ms = 0;
+                if (wired_backoff_.onFailure(delay_ms)) {
+                    CARPLAY_LOG_WARN(kTag,
+                                     "wired USB retry %u/%u scheduled in %lld ms",
+                                     wired_backoff_.attempts(),
+                                     wired_backoff_.config().max_attempts,
+                                     static_cast<long long>(delay_ms));
+                    wired_retry_timer_ = reactor_.startTimer(delay_ms, 0, &timer_handler_);
+                } else if (wired_backoff_.exhausted()) {
+                    wired_gave_up_ = true;
+                    char msg_buf[160];
+                    snprintf(msg_buf, sizeof(msg_buf),
+                             "wired USB bridge gave up after %u failed attempts (%s)",
+                             wired_backoff_.attempts(), reason.c_str());
+                    reportError(msg_buf);
+                }
             }
         }
     }
 
     wired_ncm_ready_ = false;
     pending_wired_start_session_ = false;
+    wired_bridge_busy_ = false;
     active_mode_ = kActiveNone;
 
     in_teardown_ = false;

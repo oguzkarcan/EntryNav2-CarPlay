@@ -380,15 +380,42 @@ grep -q '^detach_usbfs_driver=0$' "$FAKE_ROOT/var/local/data/CarPlay/carplay.con
 grep -q '^ddp_handoff=0$' "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf"
 grep -q '^# mfi_i2c=' "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf"
 
+# Create app-created runtime files before uninstall to verify cleanup
+: > "$FAKE_ROOT/var/local/data/CarPlay/app-guard"
+: > "$FAKE_ROOT/var/local/data/CarPlay/bootguard"
+: > "$FAKE_ROOT/var/local/data/CarPlay/usb"
+printf 'runtime log\n' > "$FAKE_ROOT/var/local/data/CarPlay/app.log"
+printf 'id\n' > "$FAKE_ROOT/var/local/data/CarPlay/identity.bin"
+
 # 4c. Uninstall dry-run makes ZERO changes
 sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAKE_ROOT" --dry-run | grep -q '^\[dry-run\]'
 [ -x "$FAKE_ROOT/opt/carplay/carplayd" ]
+[ -e "$FAKE_ROOT/var/local/data/CarPlay/app-guard" ]
+[ -e "$FAKE_ROOT/var/local/data/CarPlay/usb" ]
 
-# 4d. Uninstall directly from .install-backup restores every file byte-for-byte & removes itself
+# 4d. Uninstall with --keep-data preserves runtime files & carplay.conf backup restore
+sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAKE_ROOT" --keep-data >/dev/null
+[ ! -e "$FAKE_ROOT/opt/carplay" ]
+[ ! -e "$FAKE_ROOT/opt/hmi/data/ro/Plugins/EntryCarPlay" ]
+[ -e "$FAKE_ROOT/var/local/data/CarPlay/app-guard" ]
+[ -e "$FAKE_ROOT/var/local/data/CarPlay/usb" ]
+
+# Reinstall cleanly then full uninstall (without --keep-data) removes app-created runtime files
+rm -f "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf"
+printf 'ORIGINAL_CONFIG_BYTES\n# keep me exact\nwireless=1\n' > "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf"
+chmod 0640 "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf"
+sh scripts/deploy/install.sh --root "$FAKE_ROOT" --stage "$STAGE_DIR" --with-systemd >/dev/null
+
+# 4e. Uninstall directly from .install-backup restores every file byte-for-byte, removes runtime files, & removes backup dir
 sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAKE_ROOT" >/dev/null
 [ ! -e "$FAKE_ROOT/opt/carplay" ]
 [ ! -e "$FAKE_ROOT/opt/hmi/data/ro/Plugins/EntryCarPlay" ]
 [ ! -e "$FAKE_ROOT/var/local/data/CarPlay/.install-backup" ]
+[ ! -e "$FAKE_ROOT/var/local/data/CarPlay/app-guard" ]
+[ ! -e "$FAKE_ROOT/var/local/data/CarPlay/bootguard" ]
+[ ! -e "$FAKE_ROOT/var/local/data/CarPlay/usb" ]
+[ ! -e "$FAKE_ROOT/var/local/data/CarPlay/app.log" ]
+[ ! -e "$FAKE_ROOT/var/local/data/CarPlay/identity.bin" ]
 [ "$(sha256sum "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf" | awk '{print $1}')" = "$ORIG_CONF_HASH" ]
 [ "$(sha256sum "$FAKE_ROOT/etc/systemd/system/entry-carplay.service" | awk '{print $1}')" = "$ORIG_UNIT_HASH" ]
 [ "$(sha256sum "$FAKE_ROOT/opt/hmi/data/ro/Plugins/ExistingBmwPlugin/plugin.xml" | awk '{print $1}')" = "$ORIG_PLUG_HASH" ]

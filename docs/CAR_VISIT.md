@@ -418,3 +418,66 @@ Visit 3 (`verified 2026-11-21 visit 3`) confirmed on hardware:
    systemctl reboot
    ```
    Full byte-for-byte uninstall after any reboot: `sh /var/local/data/CarPlay/.install-backup/uninstall.sh --dry-run && sh /var/local/data/CarPlay/.install-backup/uninstall.sh && systemctl reboot`.
+
+### 12. Visit 4 Findings & Visit 5 Checklist — Kernel Driver Detach, Config Switch & Retry Backoff
+Visit 4 (`2026-11-21 visit 4`) exercised the first live wired iPhone (`05ac:12a8`) session on `HU_ENTRYNAV2`:
+- **Worked:** `ddp_handoff=1` freed `/dev/i2c-0`, `mfi-i2c` detected the CP at `0x10` (`dev=0x05 fw=0x01 proto=2.0 id=0x00000200`), and `0xc0/0x52` switched the iPhone from 4 configs (`003/002`) to 6 configs (`003/003`).
+- **Root causes fixed for Visit 5:**
+  1. Linux kernel quirk (`usb 3-1: use iap configuration`) left the re-enumerated iPhone on `bConfigurationValue=2` (Audio+HID iAP, interfaces 0–2) with kernel drivers (`snd-usb-audio`, `usbhid`) bound, while CarPlay CDC-NCM (`02/0d` + `0a/00/01` alt 1) + USBMUX (`ff/fe/02`) + Apple Ethernet (`ff/fd/01`) reside in `bConfigurationValue=6` (no `ff/f0` bulk iAP2 interface exists). `UsbHost::switchConfiguration()` now detaches kernel drivers (never `"usbfs"`) on the active config's interfaces via `USBDEVFS_DISCONNECT` before `USBDEVFS_SETCONFIGURATION` with bounded `EBUSY` retry and `GET_CONFIGURATION` verification, and `UsbCarPlayBridge` claims both USBMUX/iAP2 and CDC-NCM interfaces.
+  2. Tight retry loop (~209 TAP `carplay0` up/down cycles and ~59 `did not claim interface 3` dmesg warnings in ~90s) replaced by exponential backoff (`1s -> 2s -> 4s -> 8s -> 16s -> 30s` cap, giving up after 8 attempts with HMI status `"Apple CarPlay: USB Error"` / `"USB failed - restart CarPlay"`).
+  3. `uninstall.sh` now treats `mount -o remount,ro /` failure (`rc=32` while `HmiMain3D` still maps the deleted `.so`) as non-fatal with a clear `systemctl reboot` reminder, and cleans up runtime data files (`app-guard`, `usb`, etc.) in `/var/local/data/CarPlay`.
+
+**Visit 5 Checklist (English only):**
+1. **Clean baseline & install updated ARMv7 artifacts** (remember: if uninstalling a previous build while `HmiMain3D` is running, `uninstall.sh` will print a warning and ask for `systemctl reboot` so `/` returns to `ro` cleanly):
+   ```sh
+   scp -r build/arm-entrynav2/install-root scripts/deploy root@169.254.1.0:/tmp/carplay-stage
+   ssh root@169.254.1.0 '
+     if [ -x /var/local/data/CarPlay/.install-backup/uninstall.sh ]; then
+       sh /var/local/data/CarPlay/.install-backup/uninstall.sh
+     fi &&
+     sh /tmp/carplay-stage/deploy/install.sh --stage /tmp/carplay-stage/install-root --mode safe &&
+     touch /var/local/data/CarPlay/maintenance &&
+     systemctl reboot
+   '
+   ```
+2. **After reboot (`~3 min`), verify `/` is `ro` and configure `/var/local/data/CarPlay/carplay.conf` for wired + MFi:**
+   ```sh
+   grep ' / ' /proc/mounts
+   cat /var/local/data/CarPlay/carplay.conf
+   ```
+   Edit `/var/local/data/CarPlay/carplay.conf` (in `/var/local`, no root remount needed):
+   ```ini
+   enabled=1
+   wireless=0
+   wired=1
+   detach_usbfs_driver=0
+   ddp_handoff=1
+   ddp_restore=reboot_prompt
+   mfi_i2c=/dev/i2c-0:0x10
+   ```
+3. **Start wired watch before plugging iPhone:**
+   ```sh
+   dmesg -c >/dev/null
+   # Plug iPhone via USB data cable into center console port 3-1, then press Media -> Start Apple CarPlay
+   ```
+4. **Verify configuration switch, kernel driver detach, TAP/IPv6, and bounded backoff:**
+   ```sh
+   cat /sys/bus/usb/devices/3-1/bConfigurationValue
+   ip -6 addr show dev carplay0
+   cat /tmp/entry-carplayd-state /tmp/entry-carplayd-ddp-needs-reboot 2>/dev/null
+   dmesg | tail -n 60
+   tail -n 120 /tmp/entry-carplay-service.log
+   ```
+   - **Expected on success:** `bConfigurationValue` switches from `2` to `6` (`switched Apple USB configuration 2 -> 6` in log), kernel drivers (`snd-usb-audio`, `usbhid`) on config 2 are detached cleanly, USBMUX + CDC-NCM interfaces claim without `did not claim interface 3` spam, and `carplay0` comes up **once** with `fe80::/64`.
+   - **Expected on failure:** retries back off (`1s -> 2s -> 4s -> 8s -> 16s -> 30s`), stop after 8 attempts with `usb_error` in `/tmp/entry-carplayd-state` and `"Apple CarPlay: USB Error"` / `"USB failed - restart CarPlay"` on iDrive (no tight TAP loop).
+5. **Collect logs & rollback:**
+   ```sh
+   scp root@169.254.1.0:/tmp/entry-carplay-service.log .
+   scp root@169.254.1.0:/var/local/data/CarPlay/app.log .
+   ```
+   To uninstall cleanly and restore BT audio / `DDPServer`:
+   ```sh
+   sh /var/local/data/CarPlay/.install-backup/uninstall.sh --dry-run
+   sh /var/local/data/CarPlay/.install-backup/uninstall.sh
+   systemctl reboot
+   ```

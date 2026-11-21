@@ -242,6 +242,7 @@ public:
           write_end(kInvalidSocket),
           last_err(0),
           set_config_calls(0),
+          set_config_ebusy_left(0),
           switch_calls(0),
           reset_calls(0),
           reject_switch(false),
@@ -380,7 +381,25 @@ public:
     virtual bool setConfiguration(SocketHandle, uint8_t cfg) {
         last_err = 0;
         ++set_config_calls;
+        if (set_config_ebusy_left > 0) {
+            --set_config_ebusy_left;
+            last_err = EBUSY;
+            return false;
+        }
         present_info.configuration_value = cfg;
+        return true;
+    }
+
+    virtual bool detachKernelDriver(SocketHandle, uint8_t iface) {
+        last_err = 0;
+        detached_ifaces.push_back(iface);
+        for (size_t i = 0; i < bound_drivers.size();) {
+            if (bound_drivers[i].first == iface) {
+                bound_drivers.erase(bound_drivers.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
         return true;
     }
 
@@ -510,6 +529,7 @@ public:
     SocketHandle write_end;
     int last_err;
     int set_config_calls;
+    int set_config_ebusy_left;
     int switch_calls;
     int reset_calls;
     bool reject_switch;
@@ -676,6 +696,19 @@ public:
     virtual bool setConfiguration(uint8_t config_value) {
         ++set_cfg_calls_;
         info_.configuration_value = config_value;
+        return true;
+    }
+
+    virtual bool switchConfiguration(uint8_t target_config_value,
+                                     uint8_t /*hint_active_config_value*/,
+                                     bool /*detach_kernel_driver*/,
+                                     bool /*detach_usbfs_driver*/,
+                                     UsbClaimStatus& status_out,
+                                     std::string& driver_out) {
+        ++set_cfg_calls_;
+        info_.configuration_value = target_config_value;
+        status_out = kUsbClaimOk;
+        driver_out.clear();
         return true;
     }
 
@@ -1899,6 +1932,153 @@ TEST_CASE(coexistenceSafeDefaultsAndSwitchWithoutSpuriousError) {
     CHECK(listener.errors.empty());
     CHECK_EQ(kBridgeWaiting, bridge.state());
     bridge.stop();
+}
+
+TEST_CASE(usbHostSwitchConfigurationDetachActiveDriversAndEbusyRetry) {
+    Reactor reactor;
+    REQUIRE(reactor.init());
+
+    // Build a synthetic 2-config Apple device:
+    //   Config 2 (active): Audio/HID interfaces 0, 1, 2
+    //   Config 6 (target): USBMUX iface 1 + CDC-NCM ifaces 3, 4
+    std::vector<uint8_t> cfg2_body;
+    for (uint8_t ifno = 0U; ifno < 3U; ++ifno) {
+        cfg2_body.push_back(9U); cfg2_body.push_back(4U); cfg2_body.push_back(ifno);
+        cfg2_body.push_back(0U); cfg2_body.push_back(0U);
+        cfg2_body.push_back(ifno < 2U ? 0x01U : 0x03U); cfg2_body.push_back(0U); cfg2_body.push_back(0U);
+        cfg2_body.push_back(0U);
+    }
+    std::vector<uint8_t> cfg2;
+    cfg2.push_back(9U); cfg2.push_back(2U);
+    pushU16Le(cfg2, static_cast<uint16_t>(9U + cfg2_body.size()));
+    cfg2.push_back(3U); cfg2.push_back(2U); cfg2.push_back(0U); cfg2.push_back(0x80U); cfg2.push_back(250U);
+    cfg2.insert(cfg2.end(), cfg2_body.begin(), cfg2_body.end());
+
+    const std::vector<uint8_t> cfg6_full = buildIos17UsbmuxNcmBlob(true);
+    // Replace the device descriptor's bNumConfigurations (1->2) and bConfigurationValue of cfg6 (5->6)
+    std::vector<uint8_t> cfg6(cfg6_full.begin() + 18U, cfg6_full.end());
+    cfg6[5] = 6U;
+
+    std::vector<uint8_t> blob(cfg6_full.begin(), cfg6_full.begin() + 18U);
+    blob[17] = 2U;
+    blob.insert(blob.end(), cfg2.begin(), cfg2.end());
+    blob.insert(blob.end(), cfg6.begin(), cfg6.end());
+
+    // 1. Apple device on cfg=2 with snd-usb-audio & usbhid bound + 2x EBUSY on SET_CONFIGURATION:
+    //    detaches active config's interfaces (0, 1, 2), retries EBUSY, switches to cfg=6.
+    {
+        FakeUsbDevfs fake_devfs;
+        REQUIRE(fake_devfs.initWakeFd());
+        fake_devfs.present_info.sysfs_name = "3-1";
+        fake_devfs.present_info.vendor_id = usb::kAppleVendorId;
+        fake_devfs.present_info.product_id = 0x12a8U;
+        fake_devfs.present_info.bus_num = 3U;
+        fake_devfs.present_info.dev_num = 3U;
+        fake_devfs.present_info.configuration_value = 2U;
+        fake_devfs.raw_descriptors = blob;
+        fake_devfs.bound_drivers.push_back(std::make_pair(static_cast<uint8_t>(0U), std::string("snd-usb-audio")));
+        fake_devfs.bound_drivers.push_back(std::make_pair(static_cast<uint8_t>(1U), std::string("snd-usb-audio")));
+        fake_devfs.bound_drivers.push_back(std::make_pair(static_cast<uint8_t>(2U), std::string("usbhid")));
+        fake_devfs.set_config_ebusy_left = 2;
+        fake_devfs.device_present = true;
+
+        UsbHostConfig cfg;
+        cfg.hotplug_poll_ms = 0;
+        cfg.detach_kernel_driver = true;
+        cfg.detach_usbfs_driver = false;
+        cfg.set_config_max_retries = 4U;
+        cfg.set_config_retry_delay_ms = 0U;
+        UsbHost host(cfg, &fake_devfs);
+        RecordingHostListener hl;
+        REQUIRE(host.start(reactor, &hl));
+        host.pollHotplug();
+        REQUIRE(host.isDeviceOpen());
+
+        UsbClaimStatus st = kUsbClaimError;
+        std::string drv;
+        CHECK(host.switchConfiguration(6U, 2U, true, false, st, drv));
+        CHECK_EQ(kUsbClaimOk, st);
+        CHECK_EQ(6U, host.currentDevice().configuration_value);
+        CHECK_EQ(3, fake_devfs.set_config_calls);  // 2 EBUSY + 1 success
+        REQUIRE(fake_devfs.detached_ifaces.size() == 3U);
+        CHECK_EQ(0U, fake_devfs.detached_ifaces[0]);
+        CHECK_EQ(1U, fake_devfs.detached_ifaces[1]);
+        CHECK_EQ(2U, fake_devfs.detached_ifaces[2]);
+        host.stop();
+    }
+
+    // 2. Active config interface held by "usbfs" with detach_usbfs_driver=false -> refused immediately!
+    {
+        FakeUsbDevfs fake_devfs;
+        REQUIRE(fake_devfs.initWakeFd());
+        fake_devfs.present_info.sysfs_name = "3-1";
+        fake_devfs.present_info.vendor_id = usb::kAppleVendorId;
+        fake_devfs.present_info.product_id = 0x12a8U;
+        fake_devfs.present_info.bus_num = 3U;
+        fake_devfs.present_info.dev_num = 3U;
+        fake_devfs.present_info.configuration_value = 2U;
+        fake_devfs.raw_descriptors = blob;
+        fake_devfs.bound_drivers.push_back(std::make_pair(static_cast<uint8_t>(2U), std::string("usbfs")));
+        fake_devfs.device_present = true;
+
+        UsbHostConfig cfg;
+        cfg.hotplug_poll_ms = 0;
+        cfg.detach_kernel_driver = true;
+        cfg.detach_usbfs_driver = false;
+        cfg.set_config_retry_delay_ms = 0U;
+        UsbHost host(cfg, &fake_devfs);
+        RecordingHostListener hl;
+        REQUIRE(host.start(reactor, &hl));
+        host.pollHotplug();
+        REQUIRE(host.isDeviceOpen());
+
+        UsbClaimStatus st = kUsbClaimError;
+        std::string drv;
+        CHECK(!host.switchConfiguration(6U, 2U, true, false, st, drv));
+        CHECK_EQ(kUsbClaimBusyUserspace, st);
+        CHECK_EQ(std::string("usbfs"), drv);
+        CHECK(fake_devfs.detached_ifaces.empty());
+        CHECK_EQ(0, fake_devfs.set_config_calls);
+        host.stop();
+    }
+
+    // 3. Non-Apple device: must NOT detach kernel drivers on active config before SET_CONFIGURATION
+    {
+        std::vector<uint8_t> non_apple = blob;
+        non_apple[8] = 0xd1U;  // idVendor != 0x05ac
+        non_apple[9] = 0x18U;
+        FakeUsbDevfs fake_devfs;
+        REQUIRE(fake_devfs.initWakeFd());
+        fake_devfs.present_info.sysfs_name = "3-2";
+        fake_devfs.present_info.vendor_id = 0x18d1U;
+        fake_devfs.present_info.product_id = 0x2d00U;
+        fake_devfs.present_info.bus_num = 3U;
+        fake_devfs.present_info.dev_num = 4U;
+        fake_devfs.present_info.configuration_value = 2U;
+        fake_devfs.raw_descriptors = non_apple;
+        fake_devfs.bound_drivers.push_back(std::make_pair(static_cast<uint8_t>(0U), std::string("snd-usb-audio")));
+        fake_devfs.set_config_ebusy_left = 10;
+        fake_devfs.device_present = true;
+
+        UsbHostConfig cfg;
+        cfg.target_vendor_id = 0x18d1U;
+        cfg.hotplug_poll_ms = 0;
+        cfg.detach_kernel_driver = true;
+        cfg.set_config_max_retries = 2U;
+        cfg.set_config_retry_delay_ms = 0U;
+        UsbHost host(cfg, &fake_devfs);
+        RecordingHostListener hl;
+        REQUIRE(host.start(reactor, &hl));
+        host.pollHotplug();
+        REQUIRE(host.isDeviceOpen());
+
+        UsbClaimStatus st = kUsbClaimError;
+        std::string drv;
+        CHECK(!host.switchConfiguration(6U, 2U, true, false, st, drv));
+        CHECK(fake_devfs.detached_ifaces.empty());
+        CHECK_EQ(3, fake_devfs.set_config_calls);  // bounded: 1 + 2 retries
+        host.stop();
+    }
 }
 
 int main() { return test_support::runAll("test_usb_bridge"); }

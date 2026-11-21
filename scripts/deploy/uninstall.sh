@@ -57,6 +57,40 @@ BACKUP_DIR="$R/$BACKUP_REL"
 MANIFEST="$BACKUP_DIR/manifest.txt"
 DIRS_LOG="$BACKUP_DIR/created_dirs.txt"
 FILES_DIR="$BACKUP_DIR/files"
+DATA_DIR="$R/var/local/data/CarPlay"
+
+# Runtime files created by carplayd / libEntryCarPlay.so in /var/local/data/CarPlay
+# (not in install manifest; removed on full uninstall unless --keep-data is given).
+RUNTIME_DATA_FILES="
+app-guard
+bootguard
+usb
+autostart
+entry-direct
+maintenance
+vehicle
+app.log
+app.old.log
+app.disable
+killswitch
+identity.bin
+controllers.bin
+accessory_ltpk.key
+controller_pairings.tsv
+"
+
+remove_runtime_data_files() {
+    if [ "$KEEP_DATA" -eq 1 ] || [ ! -d "$DATA_DIR" ]; then
+        return 0
+    fi
+    for _rdf in $RUNTIME_DATA_FILES; do
+        _p="$DATA_DIR/$_rdf"
+        if [ -e "$_p" ] || [ -L "$_p" ]; then
+            log_act "rm -f $_p"
+            [ "$DRY_RUN" -eq 1 ] || rm -f "$_p"
+        fi
+    done
+}
 
 log_act() {
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -67,10 +101,17 @@ log_act() {
 }
 
 REMOUNTED_RW=0
+remount_root_ro() {
+    sync || true
+    if ! mount -o remount,ro /; then
+        echo "WARNING: mount -o remount,ro / failed (/ is busy, e.g. HmiMain3D still maps the deleted plugin .so); run 'systemctl reboot' to unload the plugin and return / to read-only." >&2
+    fi
+    return 0
+}
 cleanup_ro() {
     if [ "$REMOUNTED_RW" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
-        sync || true
-        mount -o remount,ro / || echo "WARNING: mount -o remount,ro / failed; reboot to restore read-only" >&2
+        REMOUNTED_RW=0
+        remount_root_ro
     fi
 }
 trap cleanup_ro EXIT INT TERM
@@ -162,11 +203,13 @@ $rev_list"
         done
     fi
 
+    remove_runtime_data_files
+
     log_act "remove backup directory $BACKUP_DIR"
     if [ "$DRY_RUN" -eq 0 ]; then
         rm -rf "$BACKUP_DIR"
-        if [ "$KEEP_DATA" -eq 0 ] && [ -d "$R/var/local/data/CarPlay" ]; then
-            rmdir "$R/var/local/data/CarPlay" 2>/dev/null || true
+        if [ "$KEEP_DATA" -eq 0 ] && [ -d "$DATA_DIR" ]; then
+            rmdir "$DATA_DIR" 2>/dev/null || true
         fi
     fi
 fi
@@ -174,9 +217,8 @@ fi
 if [ "$NO_REMOUNT" -eq 0 ] && [ "$IS_LIVE_ROOT" -eq 1 ]; then
     log_act "sync && mount -o remount,ro /"
     if [ "$DRY_RUN" -eq 0 ]; then
-        sync
-        mount -o remount,ro /
         REMOUNTED_RW=0
+        remount_root_ro
     fi
 fi
 
