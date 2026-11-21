@@ -52,13 +52,13 @@ On modern iOS, wired CarPlay tunnels the raw iAP2 link stream through Apple's Lo
      7. Fail immediately on `UserDeniedPairing` or `PasswordProtected`.
      8. Persist complete record (including optional `EscrowBag`) atomically (`0600`) to `lockdown_pairings.bin`.
    - Step 3d: `StartSession` (`HostID`, `SystemBUID`, `ProtocolVersion="2"`).
-   - Step 3e: If `EnableSessionSSL == true`, upgrade Lockdown TCP port to client TLS (`TLSv1.2`) using `HostCertificate` and `HostPrivateKey` via in-memory OpenSSL `BIO_s_mem`.
+   - Step 3e: If `EnableSessionSSL == true`, upgrade Lockdown TCP port to client TLS (`TLSv1.2`) using `RootCertificate` and `RootPrivateKey` via in-memory OpenSSL `BIO_s_mem`.
 
 4. **CarKit Service Launch (`com.apple.carkit.service`)**
    - Over the authenticated (TLS) Lockdown session, send `StartService(Service="com.apple.carkit.service", Label)`.
    - Extract `Port` and `EnableServiceSSL` from the reply.
    - **Keep the Lockdown TCP/TLS session open** while `carkit` runs (closing Lockdown tears down started services on iOS).
-   - Connect a second USBMUX TCP stream to `Port`, upgrading to TLS (`HostCertificate` / `HostPrivateKey`) if `EnableServiceSSL == true`.
+   - Connect a second USBMUX TCP stream to `Port`, upgrading to TLS (`RootCertificate` / `RootPrivateKey`) if `EnableServiceSSL == true`.
    - Once ready, `UsbCarPlayBridge` transitions to `kBridgeActive` (or `kBridgeIap2Only` if NCM absent), submits NCM Bulk IN URBs, emits `onIap2Ready()`, and then emits `onNcmReady()`.
    - From this point on, `iap2::Session` runs identically over `carkit` (`0xff 0x55 ...` / `0xff 0x5a ...`), completing MFi auth, Identification, `0x4300`/`0x4301` CarPlay start, and AirPlay over `carplay0`.
 

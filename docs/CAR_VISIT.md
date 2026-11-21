@@ -427,26 +427,40 @@ Visit 4 (`2026-11-21 visit 4`) exercised the first live wired iPhone (`05ac:12a8
   2. Tight retry loop (~209 TAP `carplay0` up/down cycles and ~59 `did not claim interface 3` dmesg warnings in ~90s) replaced by exponential backoff (`1s -> 2s -> 4s -> 8s -> 16s -> 30s` cap, giving up after 8 attempts with HMI status `"Apple CarPlay: USB Error"` / `"USB failed - restart CarPlay"`).
   3. `uninstall.sh` now treats `mount -o remount,ro /` failure (`rc=32` while `HmiMain3D` still maps the deleted `.so`) as non-fatal with a clear `systemctl reboot` reminder, and cleans up runtime data files (`app-guard`, `usb`, etc.) in `/var/local/data/CarPlay`.
 
-**Visit 5 Checklist (English only):**
-1. **Clean baseline & install updated ARMv7 artifacts** (remember: if uninstalling a previous build while `HmiMain3D` is running, `uninstall.sh` will print a warning and ask for `systemctl reboot` so `/` returns to `ro` cleanly):
+**Visit 5 Runbook (English):**
+1. **Unpack the visit-5 package on your laptop and copy staged files to `/tmp/carplay-stage`:**
    ```sh
-   scp -r build/arm-entrynav2/install-root scripts/deploy root@169.254.1.0:/tmp/carplay-stage
+   tar -xzf carplay-visit.tar.gz
+   scp -r carplay-visit/install-root carplay-visit/deploy carplay-visit/probe root@169.254.1.0:/tmp/carplay-stage
+   ```
+   *(Optional pre-check from RAM: `ssh root@169.254.1.0 'LD_LIBRARY_PATH=/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib XDG_RUNTIME_DIR=/run/system/0 WAYLAND_DISPLAY=wayland-0 /tmp/carplay-stage/install-root/opt/carplay/carplayd --compat --wired'` and verify `@ok|lockdown_ssl|`.)*
+2. **Uninstall any previous installation (`--dry-run` first):**
+   ```sh
    ssh root@169.254.1.0 '
      if [ -x /var/local/data/CarPlay/.install-backup/uninstall.sh ]; then
+       sh /var/local/data/CarPlay/.install-backup/uninstall.sh --dry-run &&
        sh /var/local/data/CarPlay/.install-backup/uninstall.sh
-     fi &&
+     else
+       echo "no previous install backup found"
+     fi
+   '
+   ```
+3. **Install updated ARMv7 artifacts in safe mode (`--dry-run` first), then `systemctl reboot`:**
+   ```sh
+   ssh root@169.254.1.0 '
+     sh /tmp/carplay-stage/deploy/install.sh --stage /tmp/carplay-stage/install-root --mode safe --dry-run &&
      sh /tmp/carplay-stage/deploy/install.sh --stage /tmp/carplay-stage/install-root --mode safe &&
      touch /var/local/data/CarPlay/maintenance &&
      systemctl reboot
    '
    ```
-2. **After reboot (`~3 min`), verify `/` is `ro` and configure `/var/local/data/CarPlay/carplay.conf` for wired + MFi:**
+   *(Wait ~3 minutes for full `HU_ENTRYNAV2` reboot; normal ignition off/on does not reload `HmiMain3D` plugins.)*
+4. **After reboot, verify `/` is `ro`, back up `/var/local/data/CarPlay/carplay.conf`, and enable wired + MFi + DDP handoff:**
    ```sh
-   grep ' / ' /proc/mounts
-   cat /var/local/data/CarPlay/carplay.conf
-   ```
-   Edit `/var/local/data/CarPlay/carplay.conf` (in `/var/local`, no root remount needed):
-   ```ini
+   ssh root@169.254.1.0 '
+     grep " / " /proc/mounts &&
+     cp -p /var/local/data/CarPlay/carplay.conf /var/local/data/CarPlay/carplay.conf.bak &&
+     cat <<'\''EOF'\'' > /var/local/data/CarPlay/carplay.conf
    enabled=1
    wireless=0
    wired=1
@@ -454,37 +468,60 @@ Visit 4 (`2026-11-21 visit 4`) exercised the first live wired iPhone (`05ac:12a8
    ddp_handoff=1
    ddp_restore=reboot_prompt
    mfi_i2c=/dev/i2c-0:0x10
+   crash_guard_max=3
+   crash_guard_window_sec=120
+   crash_guard_stable_sec=120
+   EOF
+     cat /var/local/data/CarPlay/carplay.conf
+   '
    ```
-3. **Start wired watch before plugging iPhone:**
+5. **Run a ~240 s capture while plugging the iPhone, starting CarPlay, and tapping Trust on the iPhone:**
    ```sh
-   dmesg -c >/dev/null
-   # Plug iPhone via USB data cable into center console port 3-1, then press Media -> Start Apple CarPlay
+   ssh root@169.254.1.0 '
+     dmesg -c >/dev/null
+     mkdir -p /tmp/v5_out
+     i=0
+     while [ "$i" -lt 48 ]; do
+       echo "=== SAMPLE $i $(date) ===" >> /tmp/v5_out/poll.txt
+       cat /tmp/entry-carplayd-state >> /tmp/v5_out/poll.txt 2>/dev/null || true
+       cat /sys/bus/usb/devices/3-1/bConfigurationValue >> /tmp/v5_out/poll.txt 2>/dev/null || true
+       ip -6 addr show dev carplay0 >> /tmp/v5_out/poll.txt 2>/dev/null || true
+       sleep 5
+       i=$((i + 1))
+     done
+     dmesg > /tmp/v5_out/dmesg.txt
+   '
    ```
-4. **Verify configuration switch, kernel driver detach, USBMUX/Lockdown/carkit, TAP/IPv6, and bounded backoff:**
-   ```sh
-   cat /sys/bus/usb/devices/3-1/bConfigurationValue
-   ip -6 addr show dev carplay0
-   ls -la /var/local/data/CarPlay/lockdown_pairings.bin
-   cat /tmp/entry-carplayd-state /tmp/entry-carplayd-ddp-needs-reboot 2>/dev/null
-   dmesg | tail -n 60
-   tail -n 160 /tmp/entry-carplay-service.log
-   ```
-   - **Expected USB & USBMUX/Lockdown progression in `/tmp/entry-carplay-service.log` (see [docs/WIRED_USBMUX.md](WIRED_USBMUX.md)):**
-     1. USB switch & config: `switched Apple USB configuration 2 -> 6` (kernel `snd-usb-audio`/`usbhid` detached cleanly; `did not claim interface` absent).
-     2. USBMUX v2: `[wired-mux] USBMUX v2 ready; connecting to lockdownd:62078`.
-     3. First-time pairing / Trust prompt (if unpaired or `InvalidPairRecord`):
-        - `[wired-mux] iPhone requires 'Trust This Computer' confirmation` and `[conn] wired USB pairing waiting for 'Trust This Computer' on iPhone`.
-        - `/tmp/entry-carplayd-state` switches to `trust_iphone`, and iDrive displays `"Apple CarPlay: Trust iPhone"` / `"Tap Trust on your iPhone"`.
-        - Once tapped on iPhone: `[wired-mux] saved Lockdown pairing record for <UDID>` -> `/var/local/data/CarPlay/lockdown_pairings.bin` is created (`0600`) -> reused automatically on subsequent plugs (`reusing stored Lockdown pairing record for <UDID>`).
-     4. Session & carkit launch: `[wired-mux] Lockdown StartSession ok (EnableSessionSSL=...)` -> `[wired-mux] Lockdown started com.apple.carkit.service on port <N> (EnableServiceSSL=...)` -> `[wired-mux] carkit ... CarPlay iAP2 pipe ready`.
-     5. iAP2 & NCM handoff: `onIap2Ready()` followed by `wired NCM/TAP ready on carplay0`, MFi challenge/auth ok, wired CarPlay `0x4300`/`0x4301` start, `carplay0` up once with `fe80::/64`, state reaches `connected`.
-   - **If stuck or failing in `/tmp/entry-carplay-service.log`:** inspect whether it fails at OpenSSL load (`Lockdown crypto unavailable`), TLS handshake (`Lockdown TLS handshake failed` / `carkit TLS handshake failed` — capture exact OpenSSL error string and iPhone lock state), `PairingDialogResponsePending` timeout (`60s`), `UserDeniedPairing`, or `PasswordProtected`. Backoff retries (`1s -> 2s -> 4s -> 8s -> 16s -> 30s`) stop after 8 attempts with `usb_error` (`"Apple CarPlay: USB Error"` / `"USB failed - restart CarPlay"`).
-5. **Collect logs & rollback:**
+   During the 240 s capture window:
+   - Plug the unlocked iPhone into center console port `3-1` with a data cable.
+   - Select **Media -> Start Apple CarPlay** on iDrive.
+   - Watch iDrive show `"Apple CarPlay: Trust iPhone"` / `"Tap Trust on your iPhone"`, and tap **Trust** (enter passcode if prompted) on the iPhone.
+   - Expected `/tmp/entry-carplay-service.log` progression (see [docs/WIRED_USBMUX.md](WIRED_USBMUX.md)):
+     1. `switched Apple USB configuration 2 -> 6` (kernel `snd-usb-audio`/`usbhid` detached cleanly; `did not claim interface` absent in `dmesg`).
+     2. `[wired-mux] USBMUX v2 ready; connecting to lockdownd:62078`.
+     3. `[wired-mux] iPhone requires 'Trust This Computer' confirmation` -> `/tmp/entry-carplayd-state` switches to `trust_iphone`.
+     4. After tapping Trust: `[wired-mux] saved Lockdown pairing record for <UDID>` -> `/var/local/data/CarPlay/lockdown_pairings.bin` (`0600`) -> reused on subsequent plugs.
+     5. `[wired-mux] Lockdown StartSession ok (EnableSessionSSL=...)` -> `[wired-mux] Lockdown started com.apple.carkit.service on port <N> (EnableServiceSSL=...)` -> `[wired-mux] carkit ... CarPlay iAP2 pipe ready`.
+     6. `onIap2Ready()` -> `wired NCM/TAP ready on carplay0` -> MFi challenge/auth ok -> `0x4300`/`0x4301` -> `carplay0` link-local `fe80::/64` -> `connected`.
+   - If failing, inspect `/tmp/entry-carplay-service.log` for `Lockdown crypto unavailable`, `Lockdown TLS handshake failed` / `carkit TLS handshake failed`, `PairingDialogResponsePending` timeout (`60s`), `UserDeniedPairing`, or `PasswordProtected`. Backoff retries (`1s -> 2s -> 4s -> 8s -> 16s -> 30s`) stop after 8 attempts with `usb_error` (`"Apple CarPlay: USB Error"` / `"USB failed - restart CarPlay"`).
+6. **Pull logs back to your laptop:**
    ```sh
    scp root@169.254.1.0:/tmp/entry-carplay-service.log .
    scp root@169.254.1.0:/var/local/data/CarPlay/app.log .
+   scp -r root@169.254.1.0:/tmp/v5_out .
+   ssh root@169.254.1.0 'ls -la /var/local/data/CarPlay/lockdown_pairings.bin /tmp/entry-carplayd-state /tmp/entry-carplayd-ddp-needs-reboot 2>/dev/null || true'
    ```
-   To uninstall cleanly and restore BT audio / `DDPServer`:
+7. **Revert `carplay.conf` from backup and `systemctl reboot` (restores safe defaults and BT audio / `DDPServer`):**
+   ```sh
+   ssh root@169.254.1.0 '
+     touch /var/local/data/CarPlay/killswitch
+     touch /tmp/entry-carplay-service/STOP
+     mv /var/local/data/CarPlay/carplay.conf.bak /var/local/data/CarPlay/carplay.conf
+     rm -f /var/local/data/CarPlay/killswitch
+     systemctl reboot
+   '
+   ```
+   To uninstall completely (keeping or removing pairing data):
    ```sh
    sh /var/local/data/CarPlay/.install-backup/uninstall.sh --dry-run
    sh /var/local/data/CarPlay/.install-backup/uninstall.sh
