@@ -90,6 +90,12 @@ void UsbBridgeSessionAdapter::onBridgeStateChanged(BridgeState state) {
     }
 }
 
+void UsbBridgeSessionAdapter::onTrustPromptChanged(bool required) {
+    if (downstream_ != NULL) {
+        downstream_->onTrustPromptChanged(required);
+    }
+}
+
 void UsbBridgeSessionAdapter::onIap2Ready(const usb::Iap2InterfaceSelection& iap2) {
     if (downstream_ != NULL) {
         downstream_->onIap2Ready(iap2);

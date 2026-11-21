@@ -225,3 +225,8 @@ make BUILD_DIR=build/arm-entrynav2 hmiapp-res install-layout
 - Repository source code is under the GNU General Public License v3.0 ([LICENSE](LICENSE)), with upstream-derived platform modules documented in [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md). Note the `PolyForm-Noncommercial-1.0.0` notice in [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) for the `EntryNav2-Android-Auto`-derived platform files.
 - **Monocypher 4.0.3** (`third_party/monocypher/`): Copyright (c) 2017–2020 Loup Vaillant, dual-licensed under **BSD-2-Clause OR CC0-1.0** ([third_party/monocypher/LICENCE.md](third_party/monocypher/LICENCE.md)).
 - Vehicle constants and coexistence findings are tracked in [docs/VEHICLE_FACTS.md](docs/VEHICLE_FACTS.md) and [docs/COEXISTENCE.md](docs/COEXISTENCE.md).
+
+## Acknowledgements
+
+- **DiPlay** (GPL-3.0) — protocol reference for iOS wired USBMUX v2, Apple Lockdown pairing/`StartService("com.apple.carkit.service")`, iAP2 link/control sessions, and AirPlay CarPlay bring-up.
+- **EntryNav2-Android-Auto** — reference for `HU_ENTRYNAV2` RHMI HMI integration, safe-mode deployment guards, and VMOST/ALPS/OMAP platform bindings.

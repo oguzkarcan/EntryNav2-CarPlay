@@ -276,6 +276,7 @@ CarPlayConnectivity::CarPlayConnectivity(Reactor& reactor, pairing::RandomSource
       pending_wired_start_session_(false),
       wired_bridge_busy_(false),
       wired_gave_up_(false),
+      wired_trust_prompt_active_(false),
       wired_backoff_(),
       wired_tap_ifindex_(0U),
       rejected_concurrent_attempts_(0U),
@@ -439,7 +440,9 @@ bool CarPlayConnectivity::start(SessionServer& server,
     wired_ncm_ready_ = false;
     pending_wired_start_session_ = false;
     wired_bridge_busy_ = false;
+    handleUsbTrustPromptChanged(false);
     wired_gave_up_ = false;
+    wired_trust_prompt_active_ = false;
     {
         WiredRetryBackoffConfig bcfg;
         bcfg.initial_ms = config_.wired_failure_retry_ms;
@@ -639,7 +642,11 @@ bool CarPlayConnectivity::startWiredSubsystem() {
         tap_port_ = owned_tap_port_;
     }
 
-    usb_bridge_ = new UsbCarPlayBridge(*usb_host_, *tap_port_, config_.usb_bridge_config);
+    UsbCarPlayBridgeConfig usb_cfg = config_.usb_bridge_config;
+    if (usb_cfg.lockdown_data_dir.empty() && !config_.data_dir.empty()) {
+        usb_cfg.lockdown_data_dir = config_.data_dir;
+    }
+    usb_bridge_ = new UsbCarPlayBridge(*usb_host_, *tap_port_, usb_cfg);
     usb_adapter_.setBridge(usb_bridge_);
 
     if (!usb_bridge_->start(reactor_, &usb_adapter_)) {
@@ -776,7 +783,9 @@ void CarPlayConnectivity::stop() {
     wired_ncm_ready_ = false;
     pending_wired_start_session_ = false;
     wired_bridge_busy_ = false;
+    handleUsbTrustPromptChanged(false);
     wired_gave_up_ = false;
+    wired_trust_prompt_active_ = false;
     wired_backoff_.reset();
     server_ = NULL;
     identity_ = NULL;
@@ -1302,6 +1311,7 @@ void CarPlayConnectivity::handleUsbDeviceRemoved() {
     if (!started_ || stopping_ || in_teardown_) {
         return;
     }
+    handleUsbTrustPromptChanged(false);
     const bool was_busy = wired_bridge_busy_;
     wired_bridge_busy_ = false;
     wired_ncm_ready_ = false;
@@ -1318,6 +1328,22 @@ void CarPlayConnectivity::handleUsbBridgeError(const std::string& reason) {
         return;
     }
     teardownWiredSession("USB bridge error: " + reason, true, true);
+}
+
+void CarPlayConnectivity::handleUsbTrustPromptChanged(bool required) {
+    if (wired_trust_prompt_active_ == required) {
+        return;
+    }
+    wired_trust_prompt_active_ = required;
+    if (required) {
+        CARPLAY_LOG_INFO(kTag, "wired USB pairing waiting for 'Trust This Computer' on iPhone");
+    } else {
+        state_entered_ms_ = reactor_.now() / 1000000LL;
+        CARPLAY_LOG_INFO(kTag, "wired USB Trust prompt cleared");
+    }
+    if (listener_ != NULL) {
+        listener_->onWiredTrustPromptChanged(required);
+    }
 }
 
 void CarPlayConnectivity::handleWiredIap2Ready() {
@@ -1457,6 +1483,7 @@ void CarPlayConnectivity::teardownWiredSession(const std::string& reason,
     wired_ncm_ready_ = false;
     pending_wired_start_session_ = false;
     wired_bridge_busy_ = false;
+    handleUsbTrustPromptChanged(false);
     if (!preserve_other_mode) {
         active_mode_ = kActiveNone;
     }
@@ -1520,6 +1547,7 @@ void CarPlayConnectivity::handleTimer(uint32_t timer_id) {
     }
 
     if (config_.handoff_timeout_ms > 0 &&
+        !wired_trust_prompt_active_ &&
         (state_ == kConnWirelessApStarting ||
          state_ == kConnWirelessWaitingAirPlay ||
          state_ == kConnWiredConfiguring ||

@@ -23,6 +23,8 @@ namespace {
 
 int kTagIap2In = 0;
 int kTagIap2Out = 0;
+int kTagUsbmuxIn = 0;
+int kTagUsbmuxOut = 0;
 int kTagNcmIn = 0;
 int kTagNcmOut = 0;
 
@@ -95,6 +97,16 @@ UsbCarPlayBridge::UsbCarPlayBridge(UsbHostInterface& usb,
       ncm_out_ready_(false),
       ncm_out_not_ready_logged_(false),
       ncm_tx_seq_(0),
+      usbmux_listener_bridge_(this),
+      usbmux_session_active_(false),
+      usbmux_carkit_ready_(false),
+      pending_ncm_ready_(false),
+      usbmux_out_inflight_(0U),
+      has_usbmux_timeouts_override_(false),
+      usbmux_mux_timeout_ms_(5000),
+      usbmux_step_timeout_ms_(5000),
+      usbmux_trust_retry_ms_(1000),
+      usbmux_trust_timeout_ms_(60000),
       consecutive_urb_errors_(0) {
     std::memset(device_ncm_mac_, 0, sizeof(device_ncm_mac_));
 }
@@ -211,7 +223,8 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
     setState(kBridgeConfiguring);
 
     selection_ = usb::selectCarPlayInterfaces(configs, config_.iap2_criteria);
-    if (!selection_.found_config || (!selection_.iap2.found && !selection_.ncm.found)) {
+    const bool has_usbmux_iap2 = config_.enable_usbmux_iap2 && selection_.usbmux.found;
+    if (!selection_.found_config || (!selection_.iap2.found && !selection_.ncm.found && !has_usbmux_iap2)) {
         if (config_.auto_request_carplay_switch && !switch_sent_for_device_) {
             switch_sent_for_device_ = true;
             CARPLAY_LOG_INFO("usb-bridge",
@@ -384,16 +397,48 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
 
     consecutive_urb_errors_ = 0;
     iap2_out_inflight_ = 0;
+    usbmux_out_inflight_ = 0;
     ncm_out_inflight_ = 0;
     ncm_out_ready_ = false;
     ncm_out_not_ready_logged_ = false;
     ncm_tx_seq_ = 0;
     iap2_tx_queue_.clear();
+    usbmux_tx_queue_.clear();
     ncm_tx_frames_.clear();
+    usbmux_carkit_ready_ = false;
+    pending_ncm_ready_ = false;
+
+    const bool use_usbmux_iap2 =
+        !selection_.iap2.found && selection_.usbmux.found && config_.enable_usbmux_iap2;
 
     if (selection_.iap2.found && !submitIap2InUrbs()) {
         reportError("failed to submit initial iAP2 Bulk IN URBs");
         teardownDevice(false, true);
+        return;
+    }
+
+    if (use_usbmux_iap2) {
+        if (!submitUsbmuxInUrbs()) {
+            reportError("failed to submit initial USBMUX Bulk IN URBs");
+            teardownDevice(false, true);
+            return;
+        }
+        pending_ncm_ready_ = ncm_ready;
+        WiredUsbmuxConfig mux_cfg;
+        mux_cfg.data_dir = config_.lockdown_data_dir;
+        mux_cfg.label = config_.lockdown_label;
+        if (has_usbmux_timeouts_override_) {
+            mux_cfg.mux_handshake_timeout_ms = usbmux_mux_timeout_ms_;
+            mux_cfg.step_timeout_ms = usbmux_step_timeout_ms_;
+            mux_cfg.trust_retry_interval_ms = usbmux_trust_retry_ms_;
+            mux_cfg.trust_prompt_timeout_ms = usbmux_trust_timeout_ms_;
+        }
+        usbmux_session_active_ = true;
+        if (!usbmux_session_.start(*reactor_, mux_cfg, &usbmux_listener_bridge_)) {
+            reportError("failed to start USBMUX/Lockdown session");
+            teardownDevice(false, true);
+            return;
+        }
         return;
     }
 
@@ -543,6 +588,14 @@ bool UsbCarPlayBridge::submitOneIap2In() {
     return usb_->submitBulkIn(selection_.iap2.bulk_in_ep, sz, &kTagIap2In) != 0U;
 }
 
+bool UsbCarPlayBridge::submitOneUsbmuxIn() {
+    if (!selection_.usbmux.found) {
+        return false;
+    }
+    const size_t sz = config_.usbmux_in_urb_bytes > 0U ? config_.usbmux_in_urb_bytes : 16384U;
+    return usb_->submitBulkIn(selection_.usbmux.bulk_in_ep, sz, &kTagUsbmuxIn) != 0U;
+}
+
 bool UsbCarPlayBridge::submitOneNcmIn() {
     if (!selection_.ncm.found) {
         return false;
@@ -560,6 +613,16 @@ bool UsbCarPlayBridge::submitIap2InUrbs() {
     return true;
 }
 
+bool UsbCarPlayBridge::submitUsbmuxInUrbs() {
+    const size_t count = config_.usbmux_in_urb_count > 0U ? config_.usbmux_in_urb_count : 1U;
+    for (size_t i = 0; i < count; ++i) {
+        if (!submitOneUsbmuxIn()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool UsbCarPlayBridge::submitNcmInUrbs() {
     const size_t count = config_.ncm_in_urb_count > 0U ? config_.ncm_in_urb_count : 1U;
     for (size_t i = 0; i < count; ++i) {
@@ -571,10 +634,20 @@ bool UsbCarPlayBridge::submitNcmInUrbs() {
 }
 
 bool UsbCarPlayBridge::writeIap2(const uint8_t* data, size_t len) {
-    if ((state_ != kBridgeIap2Only && state_ != kBridgeActive) || !selection_.iap2.found) {
+    if (state_ != kBridgeIap2Only && state_ != kBridgeActive) {
         return false;
     }
     if (data == NULL || len == 0U) {
+        return false;
+    }
+    if (usbmux_carkit_ready_) {
+        if (usbmux_session_.writeCarkit(data, len)) {
+            stats_.iap2_tx_bytes += len;
+            return true;
+        }
+        return false;
+    }
+    if (!selection_.iap2.found) {
         return false;
     }
     if (config_.iap2_max_tx_queue_chunks > 0U &&
@@ -684,7 +757,8 @@ void UsbCarPlayBridge::onUsbUrbComplete(uint64_t urb_id,
     (void)endpoint;
     (void)is_in;
 
-    if (state_ != kBridgeIap2Only && state_ != kBridgeActive) {
+    const bool configuring_usbmux = (state_ == kBridgeConfiguring && usbmux_session_active_);
+    if (state_ != kBridgeIap2Only && state_ != kBridgeActive && !configuring_usbmux) {
         return;
     }
     if (isUrbCancelledStatus(status)) {
@@ -748,6 +822,26 @@ void UsbCarPlayBridge::onUsbUrbComplete(uint64_t urb_id,
         }
         if (session_gen_ == my_gen && (state_ == kBridgeIap2Only || state_ == kBridgeActive)) {
             pumpIap2Out();
+        }
+        return;
+    }
+
+    if (user_ctx == &kTagUsbmuxIn) {
+        if (status == 0 && len > 0U && data != NULL && usbmux_session_active_) {
+            usbmux_session_.feedUsbRx(data, len);
+        }
+        if (session_gen_ == my_gen && usbmux_session_active_) {
+            submitOneUsbmuxIn();
+        }
+        return;
+    }
+
+    if (user_ctx == &kTagUsbmuxOut) {
+        if (usbmux_out_inflight_ > 0U) {
+            --usbmux_out_inflight_;
+        }
+        if (session_gen_ == my_gen && usbmux_session_active_) {
+            pumpUsbmuxOut();
         }
         return;
     }
@@ -836,6 +930,11 @@ void UsbCarPlayBridge::teardownDevice(bool notify_listener, bool close_usb) {
         (state_ == kBridgeConfiguring || state_ == kBridgeIap2Only || state_ == kBridgeActive);
 
     ++session_gen_;
+    usbmux_session_active_ = false;
+    usbmux_carkit_ready_ = false;
+    pending_ncm_ready_ = false;
+    usbmux_session_.stop();
+
     tap_->close();
     if (close_usb && usb_->isDeviceOpen()) {
         usb_->closeCurrentDevice();
@@ -848,6 +947,8 @@ void UsbCarPlayBridge::teardownDevice(bool notify_listener, bool close_usb) {
     std::memset(device_ncm_mac_, 0, sizeof(device_ncm_mac_));
     iap2_out_inflight_ = 0;
     iap2_tx_queue_.clear();
+    usbmux_out_inflight_ = 0;
+    usbmux_tx_queue_.clear();
     ncm_out_inflight_ = 0;
     ncm_out_ready_ = false;
     ncm_out_not_ready_logged_ = false;
@@ -867,6 +968,145 @@ void UsbCarPlayBridge::teardownDevice(bool notify_listener, bool close_usb) {
     if (notify_listener && was_connected && listener_ != NULL) {
         listener_->onDeviceRemoved();
     }
+}
+
+void UsbCarPlayBridge::setLockdownCryptoForTest(lockdown::LockdownCryptoProvider* provider) {
+    usbmux_session_.setCryptoProviderForTest(provider);
+}
+
+void UsbCarPlayBridge::setLockdownTlsFactoryForTest(WiredUsbmuxSession::TlsSessionFactoryFn fn,
+                                                    void* ctx) {
+    usbmux_session_.setTlsSessionFactoryForTest(fn, ctx);
+}
+
+void UsbCarPlayBridge::setLockdownRandomForTest(pairing::RandomSource* rng) {
+    usbmux_session_.setRandomSourceForTest(rng);
+}
+
+void UsbCarPlayBridge::setUsbmuxTimeoutsForTest(int64_t mux_ms,
+                                              int64_t step_ms,
+                                              int64_t retry_ms,
+                                              int64_t trust_ms) {
+    has_usbmux_timeouts_override_ = true;
+    usbmux_mux_timeout_ms_ = mux_ms;
+    usbmux_step_timeout_ms_ = step_ms;
+    usbmux_trust_retry_ms_ = retry_ms;
+    usbmux_trust_timeout_ms_ = trust_ms;
+}
+
+void UsbCarPlayBridge::pumpUsbmuxOut() {
+    if (!usbmux_session_active_ || !selection_.usbmux.found || !usb_->isDeviceOpen()) {
+        return;
+    }
+    const size_t max_inflight =
+        config_.usbmux_max_out_urbs_inflight > 0U ? config_.usbmux_max_out_urbs_inflight : 1U;
+    const uint64_t my_gen = session_gen_;
+    while (usbmux_out_inflight_ < max_inflight && !usbmux_tx_queue_.empty()) {
+        const std::vector<uint8_t> chunk = usbmux_tx_queue_.front();
+        usbmux_tx_queue_.pop_front();
+
+        const uint16_t max_pkt = selection_.usbmux.bulk_out_max_packet;
+        const bool zlp = (max_pkt > 0U && !chunk.empty() && (chunk.size() % max_pkt) == 0U);
+        const uint64_t id = usb_->submitBulkOut(
+            selection_.usbmux.bulk_out_ep, chunk.empty() ? NULL : &chunk[0], chunk.size(), zlp,
+            &kTagUsbmuxOut);
+        if (id == 0U) {
+            if (session_gen_ != my_gen || !usbmux_session_active_) {
+                return;
+            }
+            ++stats_.usb_tx_drops;
+            reportError("USBMUX Bulk OUT submit failed");
+            teardownDevice(true, true);
+            return;
+        }
+        ++usbmux_out_inflight_;
+    }
+}
+
+bool UsbCarPlayBridge::handleUsbmuxTxBytes(const uint8_t* data, size_t len) {
+    if (!usbmux_session_active_ || !selection_.usbmux.found || !usb_->isDeviceOpen()) {
+        return false;
+    }
+    if (data == NULL || len == 0U) {
+        return true;
+    }
+    if (config_.usbmux_max_tx_queue_chunks > 0U &&
+        usbmux_tx_queue_.size() >= config_.usbmux_max_tx_queue_chunks) {
+        ++stats_.usb_tx_drops;
+        return false;
+    }
+    usbmux_tx_queue_.push_back(std::vector<uint8_t>(data, data + len));
+    pumpUsbmuxOut();
+    return usbmux_session_active_;
+}
+
+void UsbCarPlayBridge::handleUsbmuxTrustPromptChanged(bool required) {
+    if (listener_ != NULL) {
+        listener_->onTrustPromptChanged(required);
+    }
+}
+
+void UsbCarPlayBridge::handleUsbmuxCarkitReady() {
+    if (!usbmux_session_active_ || state_ != kBridgeConfiguring) {
+        return;
+    }
+    const uint64_t my_gen = session_gen_;
+    const bool ncm_ready = pending_ncm_ready_;
+    pending_ncm_ready_ = false;
+
+    if (ncm_ready && !submitNcmInUrbs()) {
+        reportError("failed to submit initial CDC-NCM Bulk IN URBs");
+        teardownDevice(true, true);
+        return;
+    }
+
+    usbmux_carkit_ready_ = true;
+    setState(ncm_ready ? kBridgeActive : kBridgeIap2Only);
+    if (session_gen_ != my_gen || state_ == kBridgeStopped) {
+        return;
+    }
+
+    if (listener_ != NULL) {
+        usb::Iap2InterfaceSelection iap2_sel;
+        iap2_sel.found = true;
+        iap2_sel.interface_number = selection_.usbmux.interface_number;
+        iap2_sel.alternate_setting = selection_.usbmux.alternate_setting;
+        iap2_sel.bulk_in_ep = selection_.usbmux.bulk_in_ep;
+        iap2_sel.bulk_in_max_packet = selection_.usbmux.bulk_in_max_packet;
+        iap2_sel.bulk_out_ep = selection_.usbmux.bulk_out_ep;
+        iap2_sel.bulk_out_max_packet = selection_.usbmux.bulk_out_max_packet;
+        listener_->onIap2Ready(iap2_sel);
+    }
+    if (session_gen_ != my_gen || state_ == kBridgeStopped) {
+        return;
+    }
+
+    if (ncm_ready && listener_ != NULL) {
+        uint8_t tap_mac[6];
+        tap_->getMacAddress(tap_mac);
+        listener_->onNcmReady(tap_->interfaceName(), tap_->ifIndex(), tap_mac);
+    }
+}
+
+void UsbCarPlayBridge::handleUsbmuxCarkitData(const uint8_t* data, size_t len) {
+    if (!usbmux_carkit_ready_ || data == NULL || len == 0U) {
+        return;
+    }
+    if (state_ != kBridgeIap2Only && state_ != kBridgeActive) {
+        return;
+    }
+    stats_.iap2_rx_bytes += len;
+    if (listener_ != NULL) {
+        listener_->onIap2Data(data, len);
+    }
+}
+
+void UsbCarPlayBridge::handleUsbmuxFailed(const std::string& reason) {
+    if (!usbmux_session_active_) {
+        return;
+    }
+    reportError(reason);
+    teardownDevice(true, true);
 }
 
 }  // namespace platform

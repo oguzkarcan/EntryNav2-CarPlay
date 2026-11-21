@@ -43,6 +43,7 @@ TEXTS = {
     2: "Apple CarPlay: Connecting...",
     3: "Apple CarPlay (Reboot for BT audio)",
     4: "Apple CarPlay: USB Error",
+    5: "Apple CarPlay: Trust iPhone",
     10: "Start Apple CarPlay",
     11: "Stop Apple CarPlay",
     13: "Connecting to iPhone...",
@@ -60,6 +61,7 @@ TEXTS = {
     25: "USB cable: connect iPhone data cable to USB port",
     26: "EntryNav2-CarPlay (GPLv3)",
     27: "github.com/oguzkarcan/EntryNav2-CarPlay",
+    28: "Tap Trust on your iPhone",
     30: " ",
 }
 

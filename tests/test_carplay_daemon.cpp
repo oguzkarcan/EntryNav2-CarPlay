@@ -2428,6 +2428,27 @@ TEST_CASE(pluginShowsDdpRebootPromptWhenMarkerPresent) {
     CHECK(saw_entry_usb_err);
     CHECK(saw_row_usb_err);
 
+    // Verify "trust_iphone" state updates entry text and start row to iPhone Trust prompt.
+    char trust_state[64];
+    snprintf(trust_state, sizeof(trust_state), "trust_iphone %d 0\n",
+             static_cast<int>(getpid()));
+    REQUIRE(plat::writeFileAtomic(
+        state_file, reinterpret_cast<const uint8_t*>(trust_state), strlen(trust_state)));
+    mock_env.updated_text_models.clear();
+    invokeRunnableObj(mock_env.posted_runnables[1]);
+    bool saw_entry_trust = false;
+    bool saw_row_trust = false;
+    for (size_t i = 0U; i < mock_env.updated_text_models.size(); ++i) {
+        if (mock_env.updated_text_models[i] == plat::rhmi::kTextTrustPrompt) {
+            saw_entry_trust = true;
+        }
+        if (mock_env.updated_text_models[i] == plat::rhmi::kTextRowTrustPrompt) {
+            saw_row_trust = true;
+        }
+    }
+    CHECK(saw_entry_trust);
+    CHECK(saw_row_trust);
+
     // Pressing the Start/Error row while in "usb_error" must stop and relaunch CarPlay.
     {
         const std::string self_exe = g_argv0_exe;

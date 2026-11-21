@@ -30,6 +30,7 @@
 #include "carplay/platform/reactor.hpp"
 #include "carplay/platform/tap_iface.hpp"
 #include "carplay/platform/usb_host.hpp"
+#include "carplay/platform/wired_usbmux_session.hpp"
 #include "carplay/usb_descriptors.hpp"
 
 namespace carplay {
@@ -118,7 +119,21 @@ struct UsbCarPlayBridgeConfig {
           ncm_max_tx_queue_frames(256U),
           ncm_set_ethernet_packet_filter(true),
           ncm_strict_in_alignment(false),
-          max_consecutive_urb_errors(8U) {}
+          max_consecutive_urb_errors(8U),
+          enable_usbmux_iap2(true),
+          lockdown_label("EntryNav2CarPlay"),
+          usbmux_in_urb_count(4U),
+          usbmux_in_urb_bytes(16384U),
+          usbmux_max_out_urbs_inflight(4U),
+          usbmux_max_tx_queue_chunks(128U) {}
+
+    bool enable_usbmux_iap2;
+    std::string lockdown_data_dir;
+    std::string lockdown_label;
+    size_t usbmux_in_urb_count;
+    size_t usbmux_in_urb_bytes;
+    size_t usbmux_max_out_urbs_inflight;
+    size_t usbmux_max_tx_queue_chunks;
 };
 
 class UsbCarPlayBridgeListener {
@@ -126,6 +141,7 @@ public:
     virtual ~UsbCarPlayBridgeListener() {}
 
     virtual void onBridgeStateChanged(BridgeState /*state*/) {}
+    virtual void onTrustPromptChanged(bool /*required*/) {}
     virtual void onIap2Ready(const usb::Iap2InterfaceSelection& /*iap2*/) {}
     virtual void onIap2Data(const uint8_t* data, size_t len) = 0;
     virtual void onNcmReady(const std::string& /*tap_ifname*/,
@@ -159,6 +175,14 @@ public:
     /// Explicitly issues the Apple vendor control request to switch the device into CarPlay mode.
     bool sendCarPlayModeSwitch();
 
+    void setLockdownCryptoForTest(lockdown::LockdownCryptoProvider* provider);
+    void setLockdownTlsFactoryForTest(WiredUsbmuxSession::TlsSessionFactoryFn fn, void* ctx);
+    void setLockdownRandomForTest(pairing::RandomSource* rng);
+    void setUsbmuxTimeoutsForTest(int64_t mux_ms,
+                                  int64_t step_ms,
+                                  int64_t retry_ms,
+                                  int64_t trust_ms);
+
     // UsbHostListener (Reactor thread)
     virtual void onUsbDeviceArrived(const UsbDeviceInfo& info,
                                     const usb::DeviceDescriptor& dev_desc,
@@ -183,9 +207,17 @@ private:
     bool claimBridgeInterface(uint8_t interface_number, const char* role);
     bool setupNcm();
     bool submitIap2InUrbs();
+    bool submitUsbmuxInUrbs();
     bool submitNcmInUrbs();
     bool submitOneIap2In();
+    bool submitOneUsbmuxIn();
     bool submitOneNcmIn();
+    void pumpUsbmuxOut();
+    bool handleUsbmuxTxBytes(const uint8_t* data, size_t len);
+    void handleUsbmuxTrustPromptChanged(bool required);
+    void handleUsbmuxCarkitReady();
+    void handleUsbmuxCarkitData(const uint8_t* data, size_t len);
+    void handleUsbmuxFailed(const std::string& reason);
     void pumpIap2Out();
     void pumpNcmOut();
     void teardownDevice(bool notify_listener, bool close_usb);
@@ -220,6 +252,42 @@ private:
     bool ncm_out_not_ready_logged_;
     uint16_t ncm_tx_seq_;
     std::deque<std::vector<uint8_t> > ncm_tx_frames_;
+
+    class UsbmuxListenerBridge : public WiredUsbmuxListener {
+    public:
+        explicit UsbmuxListenerBridge(UsbCarPlayBridge* owner) : owner_(owner) {}
+        virtual bool onUsbmuxTxBytes(const uint8_t* data, size_t len) {
+            return owner_->handleUsbmuxTxBytes(data, len);
+        }
+        virtual void onTrustPromptChanged(bool required) {
+            owner_->handleUsbmuxTrustPromptChanged(required);
+        }
+        virtual void onCarkitReady() {
+            owner_->handleUsbmuxCarkitReady();
+        }
+        virtual void onCarkitData(const uint8_t* data, size_t len) {
+            owner_->handleUsbmuxCarkitData(data, len);
+        }
+        virtual void onWiredUsbmuxFailed(const std::string& reason) {
+            owner_->handleUsbmuxFailed(reason);
+        }
+
+    private:
+        UsbCarPlayBridge* owner_;
+    };
+
+    WiredUsbmuxSession usbmux_session_;
+    UsbmuxListenerBridge usbmux_listener_bridge_;
+    bool usbmux_session_active_;
+    bool usbmux_carkit_ready_;
+    bool pending_ncm_ready_;
+    size_t usbmux_out_inflight_;
+    std::deque<std::vector<uint8_t> > usbmux_tx_queue_;
+    bool has_usbmux_timeouts_override_;
+    int64_t usbmux_mux_timeout_ms_;
+    int64_t usbmux_step_timeout_ms_;
+    int64_t usbmux_trust_retry_ms_;
+    int64_t usbmux_trust_timeout_ms_;
 
     size_t consecutive_urb_errors_;
 };

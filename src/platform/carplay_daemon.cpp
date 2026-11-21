@@ -287,6 +287,9 @@ bool CarPlayDaemon::startMfiAndConnectivity() {
     }
 
     CarPlayConnectivityConfig conn_cfg = config_.connectivity_config;
+    if (conn_cfg.data_dir.empty()) {
+        conn_cfg.data_dir = config_.data_dir;
+    }
     if (config_.enable_wireless) {
         conn_cfg.enable_wireless = true;
     }
@@ -528,8 +531,17 @@ void CarPlayDaemon::stepVisibility() {
         const int overlay = on_screen ? 1 : (asks ? 2 : 0);
         const char* state_str = active
                                     ? "connected"
-                                    : (connectivity_.wiredGaveUp() ? "usb_error" : "connecting");
+                                    : (connectivity_.wiredTrustPromptActive()
+                                           ? "trust_iphone"
+                                           : (connectivity_.wiredGaveUp() ? "usb_error"
+                                                                          : "connecting"));
         control_.writeState(state_str, overlay);
+    }
+}
+
+void CarPlayDaemon::onWiredTrustPromptChanged(bool /*required*/) {
+    if (started_ && !stopping_) {
+        stepVisibility();
     }
 }
 

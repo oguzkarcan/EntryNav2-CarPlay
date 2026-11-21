@@ -1086,6 +1086,7 @@ void statusRun(void*) {
         const ServiceState d = readCurrentServiceState();
         const bool connecting = d.is("connecting");
         const bool connected = d.is("connected");
+        const bool trust_iphone = d.is("trust_iphone");
         const bool usb_error = d.is("usb_error");
         bool ddp_needs_reboot = false;
 #ifndef _WIN32
@@ -1099,12 +1100,14 @@ void statusRun(void*) {
                    g_ddp_needs_reboot_file);
         }
         const unsigned want_text =
-            connecting
-                ? rhmi::kTextConnecting
-                : (usb_error
-                       ? rhmi::kTextUsbError
-                       : ((!connected && ddp_needs_reboot) ? rhmi::kTextRebootForBt
-                                                           : rhmi::kTextDefault));
+            trust_iphone
+                ? rhmi::kTextTrustPrompt
+                : (connecting
+                       ? rhmi::kTextConnecting
+                       : (usb_error
+                              ? rhmi::kTextUsbError
+                              : ((!connected && ddp_needs_reboot) ? rhmi::kTextRebootForBt
+                                                                  : rhmi::kTextDefault)));
         if (want_text != g_shown_text) {
             updateTextModel(g_run_app, rhmi::kEntryTextModel, want_text);
             g_shown_text = want_text;
@@ -1127,11 +1130,16 @@ void statusRun(void*) {
         }
 
         const unsigned row =
-            connected ? rhmi::kTextRowOpen
-                      : (connecting ? rhmi::kTextRowConnecting
-                                    : (usb_error ? rhmi::kTextRowUsbError
-                                                 : (ddp_needs_reboot ? rhmi::kTextRowRebootForBt
-                                                                     : rhmi::kTextStart)));
+            connected
+                ? rhmi::kTextRowOpen
+                : (trust_iphone
+                       ? rhmi::kTextRowTrustPrompt
+                       : (connecting
+                              ? rhmi::kTextRowConnecting
+                              : (usb_error
+                                     ? rhmi::kTextRowUsbError
+                                     : (ddp_needs_reboot ? rhmi::kTextRowRebootForBt
+                                                         : rhmi::kTextStart))));
         if (row != g_shown_row) {
             updateTextModel(g_run_app, rhmi::kStartRowModel, row);
             g_shown_row = row;

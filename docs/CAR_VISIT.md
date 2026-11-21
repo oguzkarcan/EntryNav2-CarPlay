@@ -460,16 +460,25 @@ Visit 4 (`2026-11-21 visit 4`) exercised the first live wired iPhone (`05ac:12a8
    dmesg -c >/dev/null
    # Plug iPhone via USB data cable into center console port 3-1, then press Media -> Start Apple CarPlay
    ```
-4. **Verify configuration switch, kernel driver detach, TAP/IPv6, and bounded backoff:**
+4. **Verify configuration switch, kernel driver detach, USBMUX/Lockdown/carkit, TAP/IPv6, and bounded backoff:**
    ```sh
    cat /sys/bus/usb/devices/3-1/bConfigurationValue
    ip -6 addr show dev carplay0
+   ls -la /var/local/data/CarPlay/lockdown_pairings.bin
    cat /tmp/entry-carplayd-state /tmp/entry-carplayd-ddp-needs-reboot 2>/dev/null
    dmesg | tail -n 60
-   tail -n 120 /tmp/entry-carplay-service.log
+   tail -n 160 /tmp/entry-carplay-service.log
    ```
-   - **Expected on success:** `bConfigurationValue` switches from `2` to `6` (`switched Apple USB configuration 2 -> 6` in log), kernel drivers (`snd-usb-audio`, `usbhid`) on config 2 are detached cleanly, USBMUX + CDC-NCM interfaces claim without `did not claim interface 3` spam, and `carplay0` comes up **once** with `fe80::/64`.
-   - **Expected on failure:** retries back off (`1s -> 2s -> 4s -> 8s -> 16s -> 30s`), stop after 8 attempts with `usb_error` in `/tmp/entry-carplayd-state` and `"Apple CarPlay: USB Error"` / `"USB failed - restart CarPlay"` on iDrive (no tight TAP loop).
+   - **Expected USB & USBMUX/Lockdown progression in `/tmp/entry-carplay-service.log` (see [docs/WIRED_USBMUX.md](WIRED_USBMUX.md)):**
+     1. USB switch & config: `switched Apple USB configuration 2 -> 6` (kernel `snd-usb-audio`/`usbhid` detached cleanly; `did not claim interface` absent).
+     2. USBMUX v2: `[wired-mux] USBMUX v2 ready; connecting to lockdownd:62078`.
+     3. First-time pairing / Trust prompt (if unpaired or `InvalidPairRecord`):
+        - `[wired-mux] iPhone requires 'Trust This Computer' confirmation` and `[conn] wired USB pairing waiting for 'Trust This Computer' on iPhone`.
+        - `/tmp/entry-carplayd-state` switches to `trust_iphone`, and iDrive displays `"Apple CarPlay: Trust iPhone"` / `"Tap Trust on your iPhone"`.
+        - Once tapped on iPhone: `[wired-mux] saved Lockdown pairing record for <UDID>` -> `/var/local/data/CarPlay/lockdown_pairings.bin` is created (`0600`) -> reused automatically on subsequent plugs (`reusing stored Lockdown pairing record for <UDID>`).
+     4. Session & carkit launch: `[wired-mux] Lockdown StartSession ok (EnableSessionSSL=...)` -> `[wired-mux] Lockdown started com.apple.carkit.service on port <N> (EnableServiceSSL=...)` -> `[wired-mux] carkit ... CarPlay iAP2 pipe ready`.
+     5. iAP2 & NCM handoff: `onIap2Ready()` followed by `wired NCM/TAP ready on carplay0`, MFi challenge/auth ok, wired CarPlay `0x4300`/`0x4301` start, `carplay0` up once with `fe80::/64`, state reaches `connected`.
+   - **If stuck or failing in `/tmp/entry-carplay-service.log`:** inspect whether it fails at OpenSSL load (`Lockdown crypto unavailable`), TLS handshake (`Lockdown TLS handshake failed` / `carkit TLS handshake failed` — capture exact OpenSSL error string and iPhone lock state), `PairingDialogResponsePending` timeout (`60s`), `UserDeniedPairing`, or `PasswordProtected`. Backoff retries (`1s -> 2s -> 4s -> 8s -> 16s -> 30s`) stop after 8 attempts with `usb_error` (`"Apple CarPlay: USB Error"` / `"USB failed - restart CarPlay"`).
 5. **Collect logs & rollback:**
    ```sh
    scp root@169.254.1.0:/tmp/entry-carplay-service.log .

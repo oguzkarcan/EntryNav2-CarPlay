@@ -111,6 +111,7 @@ public:
                                             ActiveTransportMode /*mode*/) {}
     virtual void onConnectivityError(const std::string& /*reason*/) {}
     virtual void onWirelessCredentialsReady(const WifiCredentials& /*creds*/) {}
+    virtual void onWiredTrustPromptChanged(bool /*required*/) {}
 };
 
 struct CarPlayConnectivityConfig {
@@ -136,6 +137,8 @@ struct CarPlayConnectivityConfig {
     int64_t iap2_tick_interval_ms;
     /// Timeout (ms) while waiting for AP startup or AirPlay TCP connect after 0x4301 (0 = off).
     int64_t handoff_timeout_ms;
+    /// Directory for persisted state (e.g. wired Lockdown pairing records).
+    std::string data_dir;
     /// Initial delay (ms) before restarting UsbCarPlayBridge after a wired failure (0 = no auto-restart).
     int64_t wired_failure_retry_ms;
     /// Maximum backoff cap (ms) for wired failure retries (e.g. 30000 ms).
@@ -220,6 +223,7 @@ public:
     uint64_t rejectedConcurrentAttempts() const { return rejected_concurrent_attempts_; }
     uint64_t failureTeardowns() const { return failure_teardowns_; }
     bool wiredGaveUp() const { return wired_gave_up_; }
+    bool wiredTrustPromptActive() const { return wired_trust_prompt_active_; }
     unsigned wiredRetryAttempts() const { return wired_backoff_.attempts(); }
     const std::string& lastError() const { return last_error_; }
 
@@ -249,6 +253,9 @@ private:
         explicit UsbDownstream(CarPlayConnectivity* owner) : owner_(owner) {}
         virtual void onBridgeStateChanged(BridgeState state) {
             owner_->handleUsbBridgeStateChanged(state);
+        }
+        virtual void onTrustPromptChanged(bool required) {
+            owner_->handleUsbTrustPromptChanged(required);
         }
         virtual void onIap2Ready(const usb::Iap2InterfaceSelection& iap2) {
             owner_->handleUsbIap2Ready(iap2);
@@ -416,6 +423,7 @@ private:
                            const uint8_t tap_mac[6]);
     void handleUsbDeviceRemoved();
     void handleUsbBridgeError(const std::string& reason);
+    void handleUsbTrustPromptChanged(bool required);
     void handleWiredIap2Ready();
     void handleWiredIap2Failure(const std::string& reason);
     bool handleWiredStartSessionRequested(const iap2::CarPlayAvailability& avail,
@@ -503,6 +511,7 @@ private:
     bool pending_wired_start_session_;
     bool wired_bridge_busy_;
     bool wired_gave_up_;
+    bool wired_trust_prompt_active_;
     WiredRetryBackoff wired_backoff_;
     std::string wired_tap_ifname_;
     uint32_t wired_tap_ifindex_;

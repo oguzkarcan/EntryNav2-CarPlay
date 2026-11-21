@@ -193,3 +193,63 @@ library hmi_framework required all
   symbol required _ZN3bmw9PluginApp6onInitEv
   symbol required _ZN3bmw9PluginApp10onFinalizeEv
   symbol optional _ZTVN3bmw8RunnableE
+
+library libcrypto required any handle=crypto_handle_
+  source src/platform/lockdown_openssl.cpp
+  soname libcrypto.so.1.0.0
+  soname libcrypto.so.1.1
+  soname libcrypto.so.3
+  soname libcrypto.so
+  symbol required BN_new
+  symbol required BN_free
+  symbol required BN_set_word
+  symbol required RSA_new
+  symbol required RSA_free
+  symbol required RSA_generate_key_ex
+  symbol required i2d_RSAPublicKey
+  symbol required i2d_RSAPrivateKey
+  symbol required EVP_PKEY_new
+  symbol required EVP_PKEY_free
+  symbol required EVP_PKEY_assign
+  symbol required d2i_AutoPrivateKey
+  symbol optional EVP_MD_CTX_new
+  symbol optional EVP_MD_CTX_free
+  symbol optional EVP_MD_CTX_create
+  symbol optional EVP_MD_CTX_destroy
+  symbol required EVP_sha256
+  symbol required EVP_DigestSignInit
+  symbol required EVP_DigestUpdate
+  symbol required EVP_DigestSignFinal
+  symbol required BIO_s_mem
+  symbol required BIO_new
+  symbol required BIO_free
+  symbol required BIO_read
+  symbol required BIO_write
+  symbol required BIO_ctrl_pending
+  symbol required ERR_get_error
+  symbol required ERR_error_string_n
+  symbol optional OPENSSL_add_all_algorithms_noconf
+
+library libssl required any handle=ssl_handle_
+  source src/platform/lockdown_openssl.cpp
+  soname libssl.so.1.0.0
+  soname libssl.so.1.1
+  soname libssl.so.3
+  soname libssl.so
+  symbol optional OPENSSL_init_ssl
+  symbol optional SSL_library_init
+  symbol optional TLS_client_method
+  symbol required TLSv1_2_client_method
+  symbol required SSL_CTX_new
+  symbol required SSL_CTX_free
+  symbol required SSL_new
+  symbol required SSL_free
+  symbol required SSL_set_bio
+  symbol required SSL_set_connect_state
+  symbol required SSL_use_certificate_ASN1
+  symbol required SSL_use_PrivateKey
+  symbol required SSL_do_handshake
+  symbol required SSL_read
+  symbol required SSL_write
+  symbol required SSL_get_error
+  symbol required SSL_shutdown

@@ -103,6 +103,7 @@ public:
 
     // UsbCarPlayBridgeListener
     virtual void onBridgeStateChanged(BridgeState state);
+    virtual void onTrustPromptChanged(bool required);
     virtual void onIap2Ready(const usb::Iap2InterfaceSelection& iap2);
     virtual void onIap2Data(const uint8_t* data, size_t len);
     virtual void onNcmReady(const std::string& tap_ifname,

@@ -77,6 +77,7 @@ identity.bin
 controllers.bin
 accessory_ltpk.key
 controller_pairings.tsv
+lockdown_pairings.bin
 "
 
 remove_runtime_data_files() {

@@ -1801,6 +1801,7 @@ TEST_CASE(bridgeIos17UsbmuxNcmSwitchAndRejectionFallback) {
         UsbCarPlayBridgeConfig cfg;
         cfg.auto_request_carplay_switch = true;
         cfg.ncm_allow_control_fallback = true;
+        cfg.enable_usbmux_iap2 = false;
         UsbCarPlayBridge bridge(fake_usb, fake_tap, cfg);
         RecordingBridgeListener listener;
         REQUIRE(bridge.start(reactor, &listener));
@@ -1828,6 +1829,7 @@ TEST_CASE(bridgeIos17UsbmuxNcmSwitchAndRejectionFallback) {
         UsbCarPlayBridgeConfig cfg;
         cfg.auto_request_carplay_switch = true;
         cfg.ncm_allow_control_fallback = true;
+        cfg.enable_usbmux_iap2 = false;
         UsbCarPlayBridge bridge(fake_usb, fake_tap, cfg);
         RecordingBridgeListener listener;
         REQUIRE(bridge.start(reactor, &listener));
@@ -2227,6 +2229,7 @@ TEST_CASE(usbHostSwitchConfigurationDetachActiveDriversAndEbusyRetry) {
         bcfg.detach_kernel_driver = true;
         bcfg.detach_usbfs_driver = false;
         bcfg.auto_request_carplay_switch = true;
+        bcfg.enable_usbmux_iap2 = false;
         UsbCarPlayBridge bridge(host, fake_tap, bcfg);
         RecordingBridgeListener bl;
         REQUIRE(bridge.start(reactor, &bl));

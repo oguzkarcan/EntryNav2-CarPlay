@@ -252,6 +252,7 @@ public:
                                             ConnectivityState new_state,
                                             ActiveTransportMode mode);
     virtual void onConnectivityError(const std::string& reason);
+    virtual void onWiredTrustPromptChanged(bool required);
 
 private:
     CarPlayDaemon(const CarPlayDaemon&) = delete;
