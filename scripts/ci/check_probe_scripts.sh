@@ -389,6 +389,7 @@ printf 'id\n' > "$FAKE_ROOT/var/local/data/CarPlay/identity.bin"
 printf 'ctrl\n' > "$FAKE_ROOT/var/local/data/CarPlay/controllers.bin"
 printf 'ltpk\n' > "$FAKE_ROOT/var/local/data/CarPlay/accessory_ltpk.key"
 printf 'pair\n' > "$FAKE_ROOT/var/local/data/CarPlay/controller_pairings.tsv"
+printf 'lockdown\n' > "$FAKE_ROOT/var/local/data/CarPlay/lockdown_pairings.bin"
 printf 'user note\n' > "$FAKE_ROOT/var/local/data/CarPlay/unrelated_user_file.txt"
 
 # 4c. Uninstall dry-run makes ZERO changes
@@ -408,6 +409,7 @@ sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAK
 [ -e "$FAKE_ROOT/var/local/data/CarPlay/controllers.bin" ]
 [ -e "$FAKE_ROOT/var/local/data/CarPlay/accessory_ltpk.key" ]
 [ -e "$FAKE_ROOT/var/local/data/CarPlay/controller_pairings.tsv" ]
+[ -e "$FAKE_ROOT/var/local/data/CarPlay/lockdown_pairings.bin" ]
 
 # Reinstall cleanly then full uninstall (without --keep-data) removes app-created runtime files
 rm -f "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf"
@@ -428,6 +430,7 @@ sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAK
 [ ! -e "$FAKE_ROOT/var/local/data/CarPlay/controllers.bin" ]
 [ ! -e "$FAKE_ROOT/var/local/data/CarPlay/accessory_ltpk.key" ]
 [ ! -e "$FAKE_ROOT/var/local/data/CarPlay/controller_pairings.tsv" ]
+[ ! -e "$FAKE_ROOT/var/local/data/CarPlay/lockdown_pairings.bin" ]
 [ -e "$FAKE_ROOT/var/local/data/CarPlay/unrelated_user_file.txt" ]
 [ "$(sha256sum "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf" | awk '{print $1}')" = "$ORIG_CONF_HASH" ]
 [ "$(sha256sum "$FAKE_ROOT/etc/systemd/system/entry-carplay.service" | awk '{print $1}')" = "$ORIG_UNIT_HASH" ]

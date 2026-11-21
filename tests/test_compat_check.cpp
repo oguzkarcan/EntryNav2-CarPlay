@@ -85,6 +85,7 @@ public:
     bool mfi_read_ok;
     bool mfi_query_called;
     bool mfi_read_requested;
+    bool lockdown_ssl_ok;
     std::set<std::string> unwritable_dirs;
     std::set<std::string> existing_paths;
 
@@ -105,7 +106,8 @@ public:
           mfi_funcs_ok(true),
           mfi_read_ok(true),
           mfi_query_called(false),
-          mfi_read_requested(false) {
+          mfi_read_requested(false),
+          lockdown_ssl_ok(true) {
         bt_cap.alps_library_present = true;
         bt_cap.alps_dbus_ready = true;
         bt_cap.alps_service_owned = true;
@@ -260,6 +262,15 @@ public:
             return false;
         }
         detail_out = mfi_cfg.device_path + " I2C_FUNCS ok, addr=0x10 dev_ver=0x05";
+        return true;
+    }
+
+    virtual bool queryLockdownSsl(std::string& detail_out) {
+        if (!lockdown_ssl_ok) {
+            detail_out = "libssl missing (fake)";
+            return false;
+        }
+        detail_out = "libcrypto + libssl loaded (fake)";
         return true;
     }
 };
@@ -572,6 +583,27 @@ TEST_CASE(compatMfiConfiguredAndOptInReadStates) {
     }
 
     removeTempDir(dir);
+}
+
+TEST_CASE(compatLockdownSslWarnsNonUsbAndBlocksUsb) {
+    FakeCompatSystemOps ops;
+    ops.lockdown_ssl_ok = false;
+
+    plat::CompatCheckConfig cfg;
+    cfg.config_file.clear();
+    cfg.usb_mode = false;
+    const plat::CompatReport r_non_usb = plat::runCompatChecks(cfg, &ops);
+    CHECK(!r_non_usb.hasBlockingFailure());
+    const plat::CompatLine* ssl_warn = findLine(r_non_usb, "lockdown_ssl");
+    REQUIRE(ssl_warn != NULL);
+    CHECK_EQ(static_cast<int>(plat::kCompatLineWarn), static_cast<int>(ssl_warn->level));
+
+    cfg.usb_mode = true;
+    const plat::CompatReport r_usb = plat::runCompatChecks(cfg, &ops);
+    CHECK(r_usb.hasBlockingFailure());
+    const plat::CompatLine* ssl_blk = findLine(r_usb, "lockdown_ssl");
+    REQUIRE(ssl_blk != NULL);
+    CHECK_EQ(static_cast<int>(plat::kCompatLineBlock), static_cast<int>(ssl_blk->level));
 }
 
 }  // namespace

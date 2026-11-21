@@ -227,6 +227,7 @@ library libcrypto required any handle=crypto_handle_
   symbol required BIO_write
   symbol required BIO_ctrl_pending
   symbol required ERR_get_error
+  symbol required ERR_clear_error
   symbol required ERR_error_string_n
   symbol optional OPENSSL_add_all_algorithms_noconf
 
@@ -242,6 +243,7 @@ library libssl required any handle=ssl_handle_
   symbol required TLSv1_2_client_method
   symbol required SSL_CTX_new
   symbol required SSL_CTX_free
+  symbol required SSL_CTX_ctrl
   symbol required SSL_new
   symbol required SSL_free
   symbol required SSL_set_bio

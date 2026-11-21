@@ -25,6 +25,7 @@
 #include "carplay/platform/evo_ilm.hpp"
 #include "carplay/platform/evo_wlan.hpp"
 #include "carplay/platform/file_util.hpp"
+#include "carplay/platform/lockdown_openssl.hpp"
 #include "carplay/platform/safe_mode.hpp"
 #include "carplay/platform/usb_host.hpp"
 #include "carplay/platform/vmost_client.hpp"
@@ -823,6 +824,16 @@ bool PosixCompatSystemOps::queryI2cMfi(const MfiI2cConfig& mfi_cfg,
 #endif
 }
 
+bool PosixCompatSystemOps::queryLockdownSsl(std::string& detail_out) {
+    std::string err;
+    if (!OpenSslLockdownApi::instance().ensureLoaded(&err)) {
+        detail_out = err.empty() ? std::string("libcrypto/libssl unavailable") : err;
+        return false;
+    }
+    detail_out = "libcrypto + libssl loaded via dlopen (RSA-2048/TLSv1.2 ready)";
+    return true;
+}
+
 // ------------------------------------------------------------------------------------------------
 // Main compatibility check orchestration
 // ------------------------------------------------------------------------------------------------
@@ -1092,6 +1103,16 @@ CompatReport runCompatChecks(const CompatCheckConfig& config, CompatSystemOps* o
             } else {
                 report.add(kCompatLineBlock, "mfi", mfi_detail);
             }
+        }
+    }
+
+    // 11. OpenSSL dlopen availability for wired USBMUX/Lockdown TLS
+    {
+        std::string ssl_detail;
+        if (ops.queryLockdownSsl(ssl_detail)) {
+            report.add(kCompatLineOk, "lockdown_ssl", ssl_detail);
+        } else {
+            report.add(usb_mode ? kCompatLineBlock : kCompatLineWarn, "lockdown_ssl", ssl_detail);
         }
     }
 

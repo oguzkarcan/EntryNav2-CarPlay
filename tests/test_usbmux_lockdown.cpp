@@ -25,6 +25,8 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <dlfcn.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -348,7 +350,8 @@ public:
           start_service_requests_seen(0),
           udid("00008110-0011223344556677"),
           wifi_mac("aa:bb:cc:dd:ee:ff"),
-          inject_4byte_padding(true) {}
+          inject_4byte_padding(true),
+          start_service_int_error(0) {}
 
     void onHostUsbmuxTx(const uint8_t* data, size_t len) {
         tx_framer_.append(data, len);
@@ -418,6 +421,8 @@ public:
     std::vector<uint8_t> rx_to_host;
     std::vector<uint8_t> carkit_rx_from_host;
     std::vector<std::string> lockdown_requests_seen;
+    std::vector<uint8_t> coalesced_carkit_reply;
+    int start_service_int_error;
 
 private:
     void handleFrame(const usbmux::UsbmuxFrame& f) {
@@ -503,6 +508,17 @@ private:
                     carkit_tls_active = true;
                     const char sh[] = "SERVER_HELLO";
                     std::vector<uint8_t> sh_vec(sh, sh + sizeof(sh) - 1U);
+                    if (!coalesced_carkit_reply.empty()) {
+                        sh_vec.push_back('T');
+                        sh_vec.push_back('L');
+                        sh_vec.push_back('S');
+                        sh_vec.push_back('1');
+                        pushU32Be(sh_vec, static_cast<uint32_t>(coalesced_carkit_reply.size()));
+                        sh_vec.insert(sh_vec.end(),
+                                      coalesced_carkit_reply.begin(),
+                                      coalesced_carkit_reply.end());
+                        coalesced_carkit_reply.clear();
+                    }
                     pushRxFrame(buildMuxTcpSegment(usbmux::kRxMagic, 0U, 0U, dst_port, src_port,
                                                    dev_carkit_seq, host_carkit_seq,
                                                    usbmux::kTcpPsh | usbmux::kTcpAck, sh_vec));
@@ -656,6 +672,11 @@ private:
                 std::string svc;
                 req.getString("Service", svc);
                 rep.set("Service", lockdown::PlistValue::makeString(svc));
+                if (start_service_int_error != 0) {
+                    rep.set("Error", lockdown::PlistValue::makeInt(start_service_int_error));
+                    sendLockdownReply(rep);
+                    continue;
+                }
                 rep.set("Port", lockdown::PlistValue::makeInt(carkit_service_port));
                 rep.set("EnableServiceSSL", lockdown::PlistValue::makeBool(enable_service_ssl));
                 sendLockdownReply(rep);
@@ -1354,8 +1375,18 @@ TEST_CASE(lockdownCryptoX509AndStorage) {
         CHECK(!store2.find("DEV-001", found));
     }
 
+    // Verify file permissions are 0600 (owner rw only)
+#ifndef _WIN32
+    {
+        struct stat st;
+        const std::string bin_path = tmp_dir + "/" + kLockdownPairingsFileName;
+        REQUIRE(::stat(bin_path.c_str(), &st) == 0);
+        CHECK_EQ(0600U, static_cast<unsigned>(st.st_mode & 0777U));
+    }
+#endif
+
     // If OpenSSL is available on this host, also exercise real RSA-2048 X.509 generation
-    // and OpenSSL TLS ClientHello emission.
+    // and full OpenSSL TLS 1.2 client/server handshake with client-cert verification.
     OpenSslLockdownCryptoProvider real_crypto;
     if (real_crypto.isAvailable()) {
         lockdown::LockdownPairRecord real_rec;
@@ -1374,6 +1405,326 @@ TEST_CASE(lockdownCryptoX509AndStorage) {
     }
 
     removeTempDirFile(tmp_dir, kLockdownPairingsFileName);
+}
+
+#ifndef _WIN32
+namespace {
+
+bool g_test_saw_client_cert = false;
+int testAcceptClientCertVerifyCb(int /*preverify_ok*/, void* /*x509_ctx*/) {
+    g_test_saw_client_cert = true;
+    return 1;
+}
+
+class OpenSslTestServer {
+public:
+    OpenSslTestServer()
+        : ssl_h_(NULL),
+          crypto_h_(NULL),
+          ctx_(NULL),
+          ssl_(NULL),
+          rbio_(NULL),
+          wbio_(NULL),
+          loaded_(false) {}
+
+    ~OpenSslTestServer() {
+        if (ssl_ != NULL && fn_ssl_free_ != NULL) fn_ssl_free_(ssl_);
+        if (ctx_ != NULL && fn_ctx_free_ != NULL) fn_ctx_free_(ctx_);
+        if (ssl_h_ != NULL) ::dlclose(ssl_h_);
+        if (crypto_h_ != NULL) ::dlclose(crypto_h_);
+    }
+
+    bool init(const std::vector<uint8_t>& cert_der, const std::vector<uint8_t>& priv_der) {
+        static const char* const kSslNames[] = {
+            "libssl.so.1.0.0", "libssl.so.1.1", "libssl.so.3", "libssl.so"
+        };
+        static const char* const kCryptoNames[] = {
+            "libcrypto.so.1.0.0", "libcrypto.so.1.1", "libcrypto.so.3", "libcrypto.so"
+        };
+        for (size_t i = 0; i < sizeof(kCryptoNames) / sizeof(kCryptoNames[0]); ++i) {
+            crypto_h_ = ::dlopen(kCryptoNames[i], RTLD_NOW | RTLD_LOCAL);
+            if (crypto_h_ != NULL) break;
+        }
+        for (size_t i = 0; i < sizeof(kSslNames) / sizeof(kSslNames[0]); ++i) {
+            ssl_h_ = ::dlopen(kSslNames[i], RTLD_NOW | RTLD_LOCAL);
+            if (ssl_h_ != NULL) break;
+        }
+        if (crypto_h_ == NULL || ssl_h_ == NULL) return false;
+
+        if (!loadSym(crypto_h_, "d2i_AutoPrivateKey", fn_d2i_priv_) ||
+            !loadSym(crypto_h_, "EVP_PKEY_free", fn_pkey_free_) ||
+            !loadSym(crypto_h_, "BIO_s_mem", fn_bio_s_mem_) ||
+            !loadSym(crypto_h_, "BIO_new", fn_bio_new_) ||
+            !loadSym(crypto_h_, "BIO_read", fn_bio_read_) ||
+            !loadSym(crypto_h_, "BIO_write", fn_bio_write_) ||
+            !loadSym(crypto_h_, "BIO_ctrl_pending", fn_bio_pending_) ||
+            !loadSym(crypto_h_, "ERR_clear_error", fn_err_clear_) ||
+            !loadSym(ssl_h_, "SSL_CTX_new", fn_ctx_new_) ||
+            !loadSym(ssl_h_, "SSL_CTX_free", fn_ctx_free_) ||
+            !loadSym(ssl_h_, "SSL_CTX_set_verify", fn_ctx_set_verify_) ||
+            !loadSym(ssl_h_, "SSL_CTX_set_session_id_context", fn_ctx_set_sid_) ||
+            !loadSym(ssl_h_, "SSL_new", fn_ssl_new_) ||
+            !loadSym(ssl_h_, "SSL_free", fn_ssl_free_) ||
+            !loadSym(ssl_h_, "SSL_set_bio", fn_ssl_set_bio_) ||
+            !loadSym(ssl_h_, "SSL_set_accept_state", fn_ssl_accept_) ||
+            !loadSym(ssl_h_, "SSL_use_certificate_ASN1", fn_use_cert_) ||
+            !loadSym(ssl_h_, "SSL_use_PrivateKey", fn_use_pkey_) ||
+            !loadSym(ssl_h_, "SSL_do_handshake", fn_do_handshake_) ||
+            !loadSym(ssl_h_, "SSL_read", fn_ssl_read_) ||
+            !loadSym(ssl_h_, "SSL_write", fn_ssl_write_) ||
+            !loadSym(ssl_h_, "SSL_get_error", fn_ssl_get_error_) ||
+            !loadSym(ssl_h_, "SSL_renegotiate", fn_ssl_renegotiate_)) {
+            return false;
+        }
+        void* m = ::dlsym(ssl_h_, "TLSv1_2_server_method");
+        if (m == NULL) m = ::dlsym(ssl_h_, "TLS_server_method");
+        if (m == NULL) return false;
+        const void* (*srv_method)(void) = NULL;
+        std::memcpy(&srv_method, &m, sizeof(srv_method));
+
+        ctx_ = fn_ctx_new_(srv_method());
+        if (ctx_ == NULL) return false;
+        static const unsigned char kSid[] = "lockdown-test";
+        fn_ctx_set_sid_(ctx_, kSid, static_cast<unsigned int>(sizeof(kSid) - 1U));
+        fn_ctx_set_verify_(ctx_, 0x03 /*SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT*/,
+                           &testAcceptClientCertVerifyCb);
+        ssl_ = fn_ssl_new_(ctx_);
+        if (ssl_ == NULL) return false;
+        if (fn_use_cert_(ssl_, &cert_der[0], static_cast<int>(cert_der.size())) != 1) return false;
+        const unsigned char* kp = &priv_der[0];
+        void* pkey = fn_d2i_priv_(NULL, &kp, static_cast<long>(priv_der.size()));
+        if (pkey == NULL) return false;
+        const int pok = fn_use_pkey_(ssl_, pkey);
+        fn_pkey_free_(pkey);
+        if (pok != 1) return false;
+
+        rbio_ = fn_bio_new_(fn_bio_s_mem_());
+        wbio_ = fn_bio_new_(fn_bio_s_mem_());
+        if (rbio_ == NULL || wbio_ == NULL) return false;
+        fn_ssl_set_bio_(ssl_, rbio_, wbio_);
+        fn_ssl_accept_(ssl_);
+        loaded_ = true;
+        return true;
+    }
+
+    void feed(const std::vector<uint8_t>& data) {
+        if (!loaded_ || data.empty()) return;
+        fn_bio_write_(rbio_, &data[0], static_cast<int>(data.size()));
+    }
+
+    void drain(std::vector<uint8_t>& out) {
+        out.clear();
+        if (!loaded_) return;
+        for (;;) {
+            const size_t pend = fn_bio_pending_(wbio_);
+            if (pend == 0U) break;
+            const size_t old = out.size();
+            out.resize(old + pend);
+            const int n = fn_bio_read_(wbio_, &out[old], static_cast<int>(pend));
+            if (n <= 0) { out.resize(old); break; }
+            out.resize(old + static_cast<size_t>(n));
+        }
+    }
+
+    int stepHandshake() {
+        fn_err_clear_();
+        const int rc = fn_do_handshake_(ssl_);
+        return rc;
+    }
+
+    int readPlain(uint8_t* buf, int cap) {
+        fn_err_clear_();
+        return fn_ssl_read_(ssl_, buf, cap);
+    }
+
+    int writePlain(const uint8_t* buf, int len) {
+        fn_err_clear_();
+        return fn_ssl_write_(ssl_, buf, len);
+    }
+
+    bool wantsIo(int rc) const {
+        const int e = fn_ssl_get_error_(ssl_, rc);
+        return e == 2 || e == 3;
+    }
+
+    bool triggerRenegotiate(std::vector<uint8_t>& out) {
+        if (!loaded_ || fn_ssl_renegotiate_ == NULL) return false;
+        fn_err_clear_();
+        if (fn_ssl_renegotiate_(ssl_) != 1) return false;
+        fn_err_clear_();
+        (void)fn_do_handshake_(ssl_);
+        drain(out);
+        return !out.empty();
+    }
+
+private:
+    template <typename T>
+    static bool loadSym(void* h, const char* name, T& out) {
+        void* p = ::dlsym(h, name);
+        if (p == NULL) return false;
+        std::memcpy(&out, &p, sizeof(out));
+        return true;
+    }
+
+    void* ssl_h_;
+    void* crypto_h_;
+    void* ctx_;
+    void* ssl_;
+    void* rbio_;
+    void* wbio_;
+    bool loaded_;
+
+    void* (*fn_d2i_priv_)(void**, const unsigned char**, long);
+    void (*fn_pkey_free_)(void*);
+    const void* (*fn_bio_s_mem_)(void);
+    void* (*fn_bio_new_)(const void*);
+    int (*fn_bio_read_)(void*, void*, int);
+    int (*fn_bio_write_)(void*, const void*, int);
+    size_t (*fn_bio_pending_)(void*);
+    void (*fn_err_clear_)(void);
+    void* (*fn_ctx_new_)(const void*);
+    void (*fn_ctx_free_)(void*);
+    void (*fn_ctx_set_verify_)(void*, int, int (*)(int, void*));
+    int (*fn_ctx_set_sid_)(void*, const unsigned char*, unsigned int);
+    void* (*fn_ssl_new_)(void*);
+    void (*fn_ssl_free_)(void*);
+    void (*fn_ssl_set_bio_)(void*, void*, void*);
+    void (*fn_ssl_accept_)(void*);
+    int (*fn_use_cert_)(void*, const unsigned char*, int);
+    int (*fn_use_pkey_)(void*, void*);
+    int (*fn_do_handshake_)(void*);
+    int (*fn_ssl_read_)(void*, void*, int);
+    int (*fn_ssl_write_)(void*, const void*, int);
+    int (*fn_ssl_get_error_)(const void*, int);
+    int (*fn_ssl_renegotiate_)(void*);
+};
+
+}  // namespace
+#endif
+
+TEST_CASE(openSslRealTlsLoopbackWithClientCert) {
+#ifndef _WIN32
+    OpenSslLockdownCryptoProvider real_crypto;
+    if (!real_crypto.isAvailable()) {
+        return;
+    }
+    const std::vector<uint8_t> pub_pem = makeTestDevicePublicKeyPem();
+    lockdown::LockdownPairRecord rec;
+    std::string err;
+    REQUIRE(real_crypto.generatePairRecord(
+        pub_pem, "11:22:33:44:55:66", "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222", "TLS-DEV", 1705000000LL, rec, err));
+
+    // Generate server key + cert
+    std::vector<uint8_t> srv_pub_der, srv_priv_der, srv_tbs, srv_sig, srv_cert_der;
+    OpenSslLockdownApi& api = OpenSslLockdownApi::instance();
+    REQUIRE(api.generateRsa2048KeyPair(srv_pub_der, srv_priv_der, err));
+    REQUIRE(lockdown::buildLockdownTbsCertificate(srv_pub_der, 1705000000LL, false, false, srv_tbs, &err));
+    REQUIRE(api.signSha256WithRsaPkcs8(srv_priv_der, srv_tbs, srv_sig, err));
+    lockdown::wrapSignedCertificateDer(srv_tbs, srv_sig, srv_cert_der);
+
+    OpenSslTestServer srv;
+    if (!srv.init(srv_cert_der, srv_priv_der)) {
+        return;
+    }
+
+    g_test_saw_client_cert = false;
+    OpenSslLockdownTlsSession client;
+    REQUIRE(client.startHandshake(rec, err));
+
+    bool cli_done = false;
+    bool srv_done = false;
+    for (int round = 0; round < 32 && !(cli_done && srv_done); ++round) {
+        if (!cli_done) {
+            const lockdown::TlsStepStatus st = client.stepHandshake(err);
+            CHECK(st != lockdown::kTlsError);
+            if (st == lockdown::kTlsEstablished) {
+                cli_done = true;
+            }
+        }
+        std::vector<uint8_t> c2s;
+        client.takeEncrypted(c2s);
+        // Feed in 64-byte chunks to exercise partial TLS record handling
+        for (size_t off = 0U; off < c2s.size(); off += 64U) {
+            const size_t n = (c2s.size() - off > 64U) ? 64U : (c2s.size() - off);
+            srv.feed(std::vector<uint8_t>(c2s.begin() + static_cast<ptrdiff_t>(off),
+                                          c2s.begin() + static_cast<ptrdiff_t>(off + n)));
+        }
+        if (!srv_done) {
+            const int src = srv.stepHandshake();
+            if (src == 1) {
+                srv_done = true;
+            } else {
+                CHECK(srv.wantsIo(src));
+            }
+        }
+        std::vector<uint8_t> s2c;
+        srv.drain(s2c);
+        for (size_t off = 0U; off < s2c.size(); off += 64U) {
+            const size_t n = (s2c.size() - off > 64U) ? 64U : (s2c.size() - off);
+            client.feedEncrypted(&s2c[off], n);
+        }
+    }
+    REQUIRE(cli_done);
+    REQUIRE(srv_done);
+    CHECK(g_test_saw_client_cert);
+
+    // Bidirectional encrypted exchange
+    const std::string ping = "hello-lockdown-tls-1.2";
+    REQUIRE(client.sendPlaintext(reinterpret_cast<const uint8_t*>(ping.data()), ping.size(), err));
+    std::vector<uint8_t> enc_up;
+    client.takeEncrypted(enc_up);
+    REQUIRE(!enc_up.empty());
+    srv.feed(enc_up);
+    uint8_t rbuf[128];
+    const int rn = srv.readPlain(rbuf, sizeof(rbuf));
+    REQUIRE(static_cast<int>(ping.size()) == rn);
+    CHECK_EQ(ping, std::string(reinterpret_cast<const char*>(rbuf), static_cast<size_t>(rn)));
+
+    const std::string pong = "carkit-ready-ok";
+    REQUIRE(static_cast<int>(pong.size()) ==
+            srv.writePlain(reinterpret_cast<const uint8_t*>(pong.data()),
+                           static_cast<int>(pong.size())));
+    std::vector<uint8_t> enc_down;
+    srv.drain(enc_down);
+    client.feedEncrypted(&enc_down[0], enc_down.size());
+    std::vector<uint8_t> plain_down;
+    bool eof = false;
+    lockdown::TlsStepStatus rst = client.readPlaintext(plain_down, eof, err);
+    CHECK_EQ(lockdown::kTlsWantIo, rst);
+    CHECK(!eof);
+    CHECK_EQ(pong, std::string(plain_down.begin(), plain_down.end()));
+
+    // TLS 1.2 renegotiation: server sends HelloRequest; verify non-blocking read/write
+    // completes cleanly without spinning on Reactor.
+    std::vector<uint8_t> hello_req;
+    if (srv.triggerRenegotiate(hello_req)) {
+        client.feedEncrypted(&hello_req[0], hello_req.size());
+        rst = client.readPlaintext(plain_down, eof, err);
+        CHECK_EQ(lockdown::kTlsWantIo, rst);
+        const std::string after_reneg = "after-renegotiation";
+        REQUIRE(client.sendPlaintext(reinterpret_cast<const uint8_t*>(after_reneg.data()),
+                                     after_reneg.size(), err));
+        for (int round = 0; round < 16; ++round) {
+            std::vector<uint8_t> up;
+            client.takeEncrypted(up);
+            if (!up.empty()) srv.feed(up);
+            const int n = srv.readPlain(rbuf, sizeof(rbuf));
+            if (n > 0) {
+                CHECK_EQ(after_reneg,
+                         std::string(reinterpret_cast<const char*>(rbuf), static_cast<size_t>(n)));
+                break;
+            }
+            std::vector<uint8_t> down;
+            srv.drain(down);
+            if (down.empty()) break;
+            client.feedEncrypted(&down[0], down.size());
+            rst = client.readPlaintext(plain_down, eof, err);
+            CHECK_EQ(lockdown::kTlsWantIo, rst);
+        }
+    }
+    client.shutdown();
+#endif
 }
 
 TEST_CASE(wiredUsbmuxLockdownStateMachine) {
@@ -1672,6 +2023,104 @@ TEST_CASE(wiredUsbmuxEndToEndFakeIphone) {
         CHECK_EQ(kActiveNone, conn.activeTransport());
         CHECK(!conn.wiredTrustPromptActive());
         CHECK_EQ(kBridgeWaiting, bridge->state());
+
+        conn.stop();
+        server.stop();
+    }
+
+    // Part C: Coalesced SERVER_HELLO + initial carkit data, integer Error handling, and missing OpenSSL immediate usb_error
+    {
+        FakeIphoneMuxPeer peer;
+        peer.coalesced_carkit_reply.push_back(0xffU);
+        peer.coalesced_carkit_reply.push_back(0x55U);
+        peer.coalesced_carkit_reply.push_back(0x02U);
+        MockCryptoProvider crypto;
+        DeterministicRandom rng;
+        int tls_instances = 0;
+
+        WiredUsbmuxSession session;
+        session.setCryptoProviderForTest(&crypto);
+        session.setTlsSessionFactoryForTest(&createMockTlsSession, &tls_instances);
+        session.setRandomSourceForTest(&rng);
+
+        WiredUsbmuxConfig cfg;
+        cfg.data_dir = tmp_dir;
+        SessionProbeListener probe(peer);
+        REQUIRE(session.start(reactor, cfg, &probe));
+        driveSessionPeerExchange(reactor, session, peer);
+
+        CHECK_EQ(WiredUsbmuxSession::kReady, session.state());
+        CHECK(probe.carkit_ready);
+        REQUIRE(3U == probe.carkit_rx.size());
+        CHECK_EQ(0xffU, probe.carkit_rx[0]);
+        CHECK_EQ(0x55U, probe.carkit_rx[1]);
+        CHECK_EQ(0x02U, probe.carkit_rx[2]);
+        session.stop();
+    }
+    {
+        FakeIphoneMuxPeer peer;
+        peer.start_service_int_error = -123;
+        MockCryptoProvider crypto;
+        DeterministicRandom rng;
+        int tls_instances = 0;
+
+        WiredUsbmuxSession session;
+        session.setCryptoProviderForTest(&crypto);
+        session.setTlsSessionFactoryForTest(&createMockTlsSession, &tls_instances);
+        session.setRandomSourceForTest(&rng);
+
+        WiredUsbmuxConfig cfg;
+        cfg.data_dir = tmp_dir;
+        SessionProbeListener probe(peer);
+        REQUIRE(session.start(reactor, cfg, &probe));
+        driveSessionPeerExchange(reactor, session, peer);
+
+        CHECK_EQ(WiredUsbmuxSession::kFailed, session.state());
+        CHECK(!probe.carkit_ready);
+        REQUIRE(!probe.errors.empty());
+        CHECK(probe.errors[0].find("-123") != std::string::npos);
+        session.stop();
+    }
+    {
+        FakeIphoneMuxPeer peer;
+        SimUsbHost usb(peer);
+        SimTapPort tap;
+        DeterministicRandom rng;
+        MockCryptoProvider crypto;
+        crypto.available = false;
+
+        info::AirPlayConfig ap_cfg;
+        pairing::Identity ident;
+        REQUIRE(pairing::generateIdentity(rng, ident));
+        pairing::InMemoryPairingStore pairing_store;
+        session::SessionListener sess_listener;
+        session::MediaHandler media_handler;
+        FakeConnAuth auth;
+        SessionServerConfig srv_cfg;
+        srv_cfg.control_port = 0U;
+        SessionServer server(reactor, ap_cfg, ident, pairing_store, rng,
+                             sess_listener, media_handler, &auth, srv_cfg);
+        REQUIRE(server.start());
+
+        CarPlayConnectivity conn(reactor, rng);
+        conn.setUsbHostForTest(&usb);
+        conn.setTapPortForTest(&tap);
+        CarPlayConnectivityConfig ccfg;
+        ccfg.enable_wireless = false;
+        ccfg.enable_wired = true;
+        ccfg.data_dir = tmp_dir;
+        ccfg.wired_failure_retry_ms = 1000;
+        RecordingConnListener conn_list;
+        conn.setListener(&conn_list);
+        REQUIRE(conn.start(server, ap_cfg, ident, ccfg));
+
+        UsbCarPlayBridge* bridge = const_cast<UsbCarPlayBridge*>(conn.usbBridge());
+        REQUIRE(bridge != NULL);
+        bridge->setLockdownCryptoForTest(&crypto);
+
+        usb.simulateArrival(buildVisit4Config6DescriptorBlob(), 6U);
+        CHECK(conn.wiredGaveUp());
+        CHECK(conn.lastError().find("Lockdown crypto unavailable") != std::string::npos);
 
         conn.stop();
         server.stop();

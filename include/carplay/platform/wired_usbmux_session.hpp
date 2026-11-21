@@ -108,6 +108,7 @@ public:
     bool isReady() const { return state_ == kReady; }
     bool trustPromptActive() const { return trust_prompt_active_; }
     const std::string& deviceId() const { return device_id_; }
+    const std::string& lastError() const { return last_error_; }
 
     /// Test hooks (all optional; must be called before start()).
     void setCryptoProviderForTest(lockdown::LockdownCryptoProvider* provider);
@@ -200,6 +201,7 @@ private:
     std::string device_id_;
     std::string wifi_mac_;
     std::string session_id_;
+    std::string last_error_;
     std::vector<uint8_t> device_pub_pem_;
     lockdown::LockdownPairRecord active_record_;
     bool have_pending_pair_record_;

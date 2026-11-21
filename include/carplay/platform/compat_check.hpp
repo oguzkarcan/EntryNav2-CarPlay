@@ -153,6 +153,7 @@ public:
                              std::string& detail_out,
                              bool& accessible_out,
                              bool& funcs_ok_out) = 0;
+    virtual bool queryLockdownSsl(std::string& detail_out) = 0;
 };
 
 class PosixCompatSystemOps : public CompatSystemOps {
@@ -202,6 +203,7 @@ public:
                              std::string& detail_out,
                              bool& accessible_out,
                              bool& funcs_ok_out);
+    virtual bool queryLockdownSsl(std::string& detail_out);
 
 private:
     PosixCompatSystemOps(const PosixCompatSystemOps&) = delete;

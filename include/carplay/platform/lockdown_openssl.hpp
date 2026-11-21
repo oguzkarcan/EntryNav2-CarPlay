@@ -54,6 +54,7 @@ public:
     int sslWrite(void* ssl, const uint8_t* buf, int len);
     int sslGetError(void* ssl, int ret);
     void sslShutdown(void* ssl);
+    void clearOpenSslErrors();
     std::string lastOpenSslError();
 
 private:
@@ -106,6 +107,7 @@ private:
     OpenSslLockdownTlsSession& operator=(const OpenSslLockdownTlsSession&) = delete;
 
     void cleanup();
+    bool flushPendingPlaintext(std::string& error_out);
 
     void* ctx_;
     void* ssl_;
@@ -113,6 +115,7 @@ private:
     void* wbio_;  // owned by ssl_ once SSL_set_bio is called
     bool established_;
     std::vector<uint8_t> tx_encrypted_;
+    std::vector<uint8_t> pending_tx_plain_;
 };
 
 }  // namespace platform

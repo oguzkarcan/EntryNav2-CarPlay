@@ -1,5 +1,6 @@
 #include "carplay/platform/wired_usbmux_session.hpp"
 
+#include <cstdio>
 #include <ctime>
 
 #include "carplay/platform/log.hpp"
@@ -17,6 +18,29 @@ bool isStaleRecordError(const std::string& err) {
     return err == "InvalidPairRecord" ||
            err == "InvalidHostID" ||
            err == "MissingPairRecord";
+}
+
+bool extractLockdownError(const lockdown::PlistValue& dict, std::string& err_out) {
+    err_out.clear();
+    const lockdown::PlistValue* err_val = dict.find("Error");
+    if (err_val == NULL) {
+        return false;
+    }
+    if (err_val->isString()) {
+        err_out = err_val->asString();
+        return !err_out.empty();
+    }
+    if (err_val->isInt()) {
+        if (dict.getString("ErrorString", err_out) && !err_out.empty()) {
+            return true;
+        }
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(err_val->asInt()));
+        err_out = buf;
+        return true;
+    }
+    err_out = "unknown Lockdown error";
+    return true;
 }
 
 bool extractBlobOrStringBytes(const lockdown::PlistValue& dict,
@@ -139,10 +163,12 @@ bool WiredUsbmuxSession::start(Reactor& reactor,
 
     std::string crypto_reason;
     if (!cryptoProvider().isAvailable(&crypto_reason)) {
-        CARPLAY_LOG_ERROR(kTag, "Lockdown crypto unavailable: %s", crypto_reason.c_str());
+        last_error_ = "Lockdown crypto unavailable: " + crypto_reason;
+        CARPLAY_LOG_ERROR(kTag, "%s", last_error_.c_str());
         state_ = kFailed;
         return false;
     }
+    last_error_.clear();
 
     if (!config_.data_dir.empty()) {
         const StorageStatus st = store_.open(config_.data_dir, randomSource());
@@ -310,6 +336,7 @@ void WiredUsbmuxSession::failSession(const std::string& reason) {
     if (state_ == kIdle || state_ == kFailed) {
         return;
     }
+    last_error_ = reason;
     CARPLAY_LOG_WARN(kTag, "session failed in state %s: %s", stateName(state_), reason.c_str());
 
     const uint64_t my_gen = session_gen_;
@@ -435,6 +462,7 @@ void WiredUsbmuxSession::onUsbmuxTcpData(uint16_t local_port, const uint8_t* dat
     }
     if (local_port == lockdown_port_) {
         if (lockdown_tls_enabled_ && lockdown_tls_) {
+            const uint64_t my_gen = session_gen_;
             lockdown_tls_->feedEncrypted(data, len);
             if (state_ == kLockdownTlsHandshake) {
                 bool established = false;
@@ -443,10 +471,15 @@ void WiredUsbmuxSession::onUsbmuxTcpData(uint16_t local_port, const uint8_t* dat
                     failSession("Lockdown TLS handshake failed: " + err);
                     return;
                 }
-                if (established) {
-                    sendStartService();
+                if (!established || session_gen_ != my_gen ||
+                    state_ == kIdle || state_ == kFailed) {
+                    return;
                 }
-                return;
+                sendStartService();
+                if (session_gen_ != my_gen || state_ == kIdle || state_ == kFailed ||
+                    !lockdown_tls_) {
+                    return;
+                }
             }
             std::vector<uint8_t> plain;
             bool eof = false;
@@ -456,10 +489,13 @@ void WiredUsbmuxSession::onUsbmuxTcpData(uint16_t local_port, const uint8_t* dat
             lockdown_tls_->takeEncrypted(out);
             if (!out.empty()) {
                 mux_.sendTcpData(lockdown_port_, &out[0], out.size());
+                if (session_gen_ != my_gen || state_ == kIdle || state_ == kFailed) {
+                    return;
+                }
             }
             if (!plain.empty()) {
                 handleLockdownPlaintext(&plain[0], plain.size());
-                if (state_ == kIdle || state_ == kFailed) {
+                if (session_gen_ != my_gen || state_ == kIdle || state_ == kFailed) {
                     return;
                 }
             }
@@ -479,6 +515,7 @@ void WiredUsbmuxSession::onUsbmuxTcpData(uint16_t local_port, const uint8_t* dat
 
     if (local_port == carkit_port_) {
         if (carkit_tls_enabled_ && carkit_tls_) {
+            const uint64_t my_gen = session_gen_;
             carkit_tls_->feedEncrypted(data, len);
             if (state_ == kCarkitTlsHandshake) {
                 bool established = false;
@@ -487,15 +524,19 @@ void WiredUsbmuxSession::onUsbmuxTcpData(uint16_t local_port, const uint8_t* dat
                     failSession("carkit TLS handshake failed: " + err);
                     return;
                 }
-                if (established) {
-                    armStepTimer(0);
-                    state_ = kReady;
-                    CARPLAY_LOG_INFO(kTag, "carkit TLS session established; CarPlay iAP2 pipe ready");
-                    if (listener_ != NULL) {
-                        listener_->onCarkitReady();
-                    }
+                if (!established || session_gen_ != my_gen ||
+                    state_ == kIdle || state_ == kFailed) {
+                    return;
                 }
-                return;
+                armStepTimer(0);
+                state_ = kReady;
+                CARPLAY_LOG_INFO(kTag, "carkit TLS session established; CarPlay iAP2 pipe ready");
+                if (listener_ != NULL) {
+                    listener_->onCarkitReady();
+                }
+                if (session_gen_ != my_gen || state_ != kReady || !carkit_tls_) {
+                    return;
+                }
             }
             std::vector<uint8_t> plain;
             bool eof = false;
@@ -505,9 +546,11 @@ void WiredUsbmuxSession::onUsbmuxTcpData(uint16_t local_port, const uint8_t* dat
             carkit_tls_->takeEncrypted(out);
             if (!out.empty()) {
                 mux_.sendTcpData(carkit_port_, &out[0], out.size());
+                if (session_gen_ != my_gen || state_ == kIdle || state_ == kFailed) {
+                    return;
+                }
             }
             if (!plain.empty() && state_ == kReady && listener_ != NULL) {
-                const uint64_t my_gen = session_gen_;
                 listener_->onCarkitData(&plain[0], plain.size());
                 if (session_gen_ != my_gen || state_ == kIdle || state_ == kFailed) {
                     return;
@@ -787,7 +830,7 @@ void WiredUsbmuxSession::handleLockdownPlaintext(const uint8_t* data, size_t len
 
 void WiredUsbmuxSession::handleLockdownMessage(const lockdown::PlistValue& msg) {
     std::string reply_err;
-    msg.getString("Error", reply_err);
+    extractLockdownError(msg, reply_err);
 
     switch (state_) {
     case kLockdownQueryType: {

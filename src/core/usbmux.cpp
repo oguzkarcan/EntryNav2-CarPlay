@@ -392,6 +392,7 @@ void UsbmuxHost::handleTcpFrame(const UsbmuxFrame& frame) {
         return;
     }
 
+    const uint16_t remote_port = readU16Be(p);
     const uint16_t local_port = readU16Be(p + 2);
     const uint32_t peer_seq = readU32Be(p + 4);
     const uint8_t flags = p[13];
@@ -399,7 +400,7 @@ void UsbmuxHost::handleTcpFrame(const UsbmuxFrame& frame) {
     const size_t tcp_data_len = frame.payload.size() - hdr_len;
 
     std::map<uint16_t, TcpConn>::iterator it = conns_.find(local_port);
-    if (it == conns_.end()) {
+    if (it == conns_.end() || it->second.remote_port != remote_port) {
         return;
     }
 

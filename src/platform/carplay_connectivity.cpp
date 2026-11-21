@@ -1327,6 +1327,11 @@ void CarPlayConnectivity::handleUsbBridgeError(const std::string& reason) {
     if (!started_ || stopping_ || in_teardown_) {
         return;
     }
+    if (reason.find("Lockdown crypto unavailable") != std::string::npos) {
+        wired_gave_up_ = true;
+        teardownWiredSession("USB bridge error: " + reason, true, false);
+        return;
+    }
     teardownWiredSession("USB bridge error: " + reason, true, true);
 }
 
@@ -1458,6 +1463,7 @@ void CarPlayConnectivity::teardownWiredSession(const std::string& reason,
             usb_bridge_->stop();
             wired_transport_ready_ = false;
             if (started_ && !stopping_ &&
+                !wired_gave_up_ &&
                 config_.enable_wired && config_.wired_failure_retry_ms > 0 &&
                 wired_retry_timer_ == Reactor::kNoTimer) {
                 int64_t delay_ms = 0;

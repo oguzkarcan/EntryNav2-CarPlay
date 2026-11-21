@@ -17,6 +17,10 @@ static const int kSslErrorNone = 0;
 static const int kSslErrorWantRead = 2;
 static const int kSslErrorWantWrite = 3;
 static const int kSslErrorZeroReturn = 6;
+static const int kSslCtrlMode = 33;
+static const long kSslModeEnablePartialWrite = 0x00000001L;
+static const long kSslModeAcceptMovingWriteBuffer = 0x00000002L;
+static const size_t kMaxPendingPlaintextBytes = 1024U * 1024U;
 
 static const char* const kCryptoSonames[] = {
     "libcrypto.so.1.0.0",
@@ -126,6 +130,7 @@ struct OpenSslLockdownApi::Symbols {
     int (*BIO_write)(void*, const void*, int);
     size_t (*BIO_ctrl_pending)(void*);
     unsigned long (*ERR_get_error)(void);
+    void (*ERR_clear_error)(void);
     void (*ERR_error_string_n)(unsigned long, char*, size_t);
     void (*OPENSSL_add_all_algorithms_noconf)(void);
 
@@ -136,6 +141,7 @@ struct OpenSslLockdownApi::Symbols {
     const void* (*TLSv1_2_client_method)(void);
     void* (*SSL_CTX_new)(const void*);
     void (*SSL_CTX_free)(void*);
+    long (*SSL_CTX_ctrl)(void*, int, long, void*);
     void* (*SSL_new)(void*);
     void (*SSL_free)(void*);
     void (*SSL_set_bio)(void*, void*, void*);
@@ -243,6 +249,7 @@ bool OpenSslLockdownApi::ensureLoaded(std::string* error_out) {
     ok = ok && loadSymbol(crypto_handle_, "BIO_write", sym_->BIO_write, true, err);
     ok = ok && loadSymbol(crypto_handle_, "BIO_ctrl_pending", sym_->BIO_ctrl_pending, true, err);
     ok = ok && loadSymbol(crypto_handle_, "ERR_get_error", sym_->ERR_get_error, true, err);
+    ok = ok && loadSymbol(crypto_handle_, "ERR_clear_error", sym_->ERR_clear_error, true, err);
     ok = ok && loadSymbol(crypto_handle_, "ERR_error_string_n", sym_->ERR_error_string_n, true, err);
     ok = ok && loadSymbol(crypto_handle_, "OPENSSL_add_all_algorithms_noconf",
                           sym_->OPENSSL_add_all_algorithms_noconf, false, err);
@@ -259,6 +266,7 @@ bool OpenSslLockdownApi::ensureLoaded(std::string* error_out) {
     ok = ok && loadSymbol(ssl_handle_, "TLSv1_2_client_method", sym_->TLSv1_2_client_method, true, err);
     ok = ok && loadSymbol(ssl_handle_, "SSL_CTX_new", sym_->SSL_CTX_new, true, err);
     ok = ok && loadSymbol(ssl_handle_, "SSL_CTX_free", sym_->SSL_CTX_free, true, err);
+    ok = ok && loadSymbol(ssl_handle_, "SSL_CTX_ctrl", sym_->SSL_CTX_ctrl, true, err);
     ok = ok && loadSymbol(ssl_handle_, "SSL_new", sym_->SSL_new, true, err);
     ok = ok && loadSymbol(ssl_handle_, "SSL_free", sym_->SSL_free, true, err);
     ok = ok && loadSymbol(ssl_handle_, "SSL_set_bio", sym_->SSL_set_bio, true, err);
@@ -299,18 +307,33 @@ bool OpenSslLockdownApi::ensureLoaded(std::string* error_out) {
 #endif
 }
 
+void OpenSslLockdownApi::clearOpenSslErrors() {
+    if (loaded_ && sym_->ERR_clear_error != NULL) {
+        sym_->ERR_clear_error();
+    }
+}
+
 std::string OpenSslLockdownApi::lastOpenSslError() {
-    if (!loaded_ || sym_->ERR_get_error == NULL) {
+    if (!loaded_ || sym_->ERR_get_error == NULL || sym_->ERR_error_string_n == NULL) {
         return std::string();
     }
-    const unsigned long code = sym_->ERR_get_error();
-    if (code == 0UL) {
-        return std::string();
+    std::string combined;
+    for (int i = 0; i < 8; ++i) {
+        const unsigned long code = sym_->ERR_get_error();
+        if (code == 0UL) {
+            break;
+        }
+        char buf[256];
+        std::memset(buf, 0, sizeof(buf));
+        sym_->ERR_error_string_n(code, buf, sizeof(buf));
+        if (buf[0] != '\0') {
+            if (!combined.empty()) {
+                combined += "; ";
+            }
+            combined += buf;
+        }
     }
-    char buf[256];
-    std::memset(buf, 0, sizeof(buf));
-    sym_->ERR_error_string_n(code, buf, sizeof(buf));
-    return std::string(buf);
+    return combined;
 }
 
 bool OpenSslLockdownApi::generateRsa2048KeyPair(std::vector<uint8_t>& pkcs1_pub_der_out,
@@ -330,6 +353,7 @@ bool OpenSslLockdownApi::generateRsa2048KeyPair(std::vector<uint8_t>& pkcs1_pub_
         error_out = "OpenSSL BN_new/RSA_new failed";
         return false;
     }
+    clearOpenSslErrors();
     if (sym_->BN_set_word(bn, 65537UL) != 1 ||
         sym_->RSA_generate_key_ex(rsa, 2048, bn, NULL) != 1) {
         sym_->BN_free(bn);
@@ -372,6 +396,7 @@ bool OpenSslLockdownApi::signSha256WithRsaPkcs8(const std::vector<uint8_t>& pkcs
         return false;
     }
 
+    clearOpenSslErrors();
     const unsigned char* kp = &pkcs8_priv_der[0];
     void* pkey = sym_->d2i_AutoPrivateKey(NULL, &kp, static_cast<long>(pkcs8_priv_der.size()));
     if (pkey == NULL) {
@@ -425,10 +450,16 @@ void* OpenSslLockdownApi::createClientSslCtx(std::string& error_out) {
         error_out = "TLS client method unavailable";
         return NULL;
     }
+    clearOpenSslErrors();
     void* ctx = sym_->SSL_CTX_new(method);
     if (ctx == NULL) {
         error_out = "SSL_CTX_new failed: " + lastOpenSslError();
+        return NULL;
     }
+    sym_->SSL_CTX_ctrl(ctx,
+                       kSslCtrlMode,
+                       kSslModeEnablePartialWrite | kSslModeAcceptMovingWriteBuffer,
+                       NULL);
     return ctx;
 }
 
@@ -456,6 +487,7 @@ bool OpenSslLockdownApi::createMemorySsl(void* ctx,
         return false;
     }
 
+    clearOpenSslErrors();
     void* ssl = sym_->SSL_new(ctx);
     if (ssl == NULL) {
         error_out = "SSL_new failed: " + lastOpenSslError();
@@ -544,15 +576,27 @@ void OpenSslLockdownApi::bioDrain(void* bio, std::vector<uint8_t>& out) {
 }
 
 int OpenSslLockdownApi::sslDoHandshake(void* ssl) {
-    return (loaded_ && ssl != NULL) ? sym_->SSL_do_handshake(ssl) : -1;
+    if (!loaded_ || ssl == NULL) {
+        return -1;
+    }
+    clearOpenSslErrors();
+    return sym_->SSL_do_handshake(ssl);
 }
 
 int OpenSslLockdownApi::sslRead(void* ssl, uint8_t* buf, int cap) {
-    return (loaded_ && ssl != NULL) ? sym_->SSL_read(ssl, buf, cap) : -1;
+    if (!loaded_ || ssl == NULL) {
+        return -1;
+    }
+    clearOpenSslErrors();
+    return sym_->SSL_read(ssl, buf, cap);
 }
 
 int OpenSslLockdownApi::sslWrite(void* ssl, const uint8_t* buf, int len) {
-    return (loaded_ && ssl != NULL) ? sym_->SSL_write(ssl, buf, len) : -1;
+    if (!loaded_ || ssl == NULL) {
+        return -1;
+    }
+    clearOpenSslErrors();
+    return sym_->SSL_write(ssl, buf, len);
 }
 
 int OpenSslLockdownApi::sslGetError(void* ssl, int ret) {
@@ -561,6 +605,7 @@ int OpenSslLockdownApi::sslGetError(void* ssl, int ret) {
 
 void OpenSslLockdownApi::sslShutdown(void* ssl) {
     if (loaded_ && ssl != NULL && sym_->SSL_shutdown != NULL) {
+        clearOpenSslErrors();
         sym_->SSL_shutdown(ssl);
     }
 }
@@ -674,6 +719,7 @@ void OpenSslLockdownTlsSession::cleanup() {
     wbio_ = NULL;
     established_ = false;
     tx_encrypted_.clear();
+    wipeVec(pending_tx_plain_);
 }
 
 bool OpenSslLockdownTlsSession::startHandshake(const lockdown::LockdownPairRecord& record,
@@ -758,6 +804,48 @@ lockdown::TlsStepStatus OpenSslLockdownTlsSession::stepHandshake(std::string& er
     return lockdown::kTlsError;
 }
 
+bool OpenSslLockdownTlsSession::flushPendingPlaintext(std::string& error_out) {
+    if (ssl_ == NULL || !established_) {
+        error_out = "TLS session not established";
+        return false;
+    }
+    OpenSslLockdownApi& api = OpenSslLockdownApi::instance();
+    int want_write_retries = 0;
+    while (!pending_tx_plain_.empty()) {
+        const int chunk = static_cast<int>(
+            (pending_tx_plain_.size() > 16384U) ? 16384U : pending_tx_plain_.size());
+        const size_t before_tx = tx_encrypted_.size();
+        const int rc = api.sslWrite(ssl_, &pending_tx_plain_[0], chunk);
+        api.bioDrain(wbio_, tx_encrypted_);
+        if (rc > 0) {
+            const size_t written = static_cast<size_t>(rc);
+            if (written >= pending_tx_plain_.size()) {
+                wipeVec(pending_tx_plain_);
+            } else {
+                pending_tx_plain_.erase(pending_tx_plain_.begin(),
+                                        pending_tx_plain_.begin() + static_cast<ptrdiff_t>(written));
+            }
+            want_write_retries = 0;
+            continue;
+        }
+        const int err = api.sslGetError(ssl_, rc);
+        if (err == kSslErrorWantRead) {
+            // Peer renegotiation / handshake data needed before SSL_write can proceed;
+            // keep remaining plaintext queued so Reactor never spins.
+            return true;
+        }
+        if (err == kSslErrorWantWrite &&
+            tx_encrypted_.size() > before_tx &&
+            want_write_retries < 4) {
+            ++want_write_retries;
+            continue;
+        }
+        error_out = "SSL_write failed: " + api.lastOpenSslError();
+        return false;
+    }
+    return true;
+}
+
 bool OpenSslLockdownTlsSession::sendPlaintext(const uint8_t* data,
                                               size_t len,
                                               std::string& error_out) {
@@ -768,24 +856,17 @@ bool OpenSslLockdownTlsSession::sendPlaintext(const uint8_t* data,
     if (len == 0U) {
         return true;
     }
-    OpenSslLockdownApi& api = OpenSslLockdownApi::instance();
-    size_t offset = 0U;
-    while (offset < len) {
-        const int chunk = static_cast<int>(
-            (len - offset > 16384U) ? 16384U : (len - offset));
-        const int rc = api.sslWrite(ssl_, data + offset, chunk);
-        api.bioDrain(wbio_, tx_encrypted_);
-        if (rc <= 0) {
-            const int err = api.sslGetError(ssl_, rc);
-            if (err == kSslErrorWantWrite || err == kSslErrorWantRead) {
-                continue;
-            }
-            error_out = "SSL_write failed: " + api.lastOpenSslError();
-            return false;
-        }
-        offset += static_cast<size_t>(rc);
+    if (data == NULL) {
+        error_out = "null plaintext buffer";
+        return false;
     }
-    return true;
+    if (pending_tx_plain_.size() > kMaxPendingPlaintextBytes ||
+        len > kMaxPendingPlaintextBytes - pending_tx_plain_.size()) {
+        error_out = "TLS pending plaintext buffer overflow";
+        return false;
+    }
+    pending_tx_plain_.insert(pending_tx_plain_.end(), data, data + len);
+    return flushPendingPlaintext(error_out);
 }
 
 lockdown::TlsStepStatus OpenSslLockdownTlsSession::readPlaintext(std::vector<uint8_t>& out,
@@ -808,6 +889,9 @@ lockdown::TlsStepStatus OpenSslLockdownTlsSession::readPlaintext(std::vector<uin
         }
         const int err = api.sslGetError(ssl_, rc);
         if (err == kSslErrorWantRead || err == kSslErrorWantWrite) {
+            if (!pending_tx_plain_.empty() && !flushPendingPlaintext(error_out)) {
+                return lockdown::kTlsError;
+            }
             return lockdown::kTlsWantIo;
         }
         if (err == kSslErrorZeroReturn || (rc == 0 && err == kSslErrorNone)) {

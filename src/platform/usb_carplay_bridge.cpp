@@ -435,7 +435,9 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
         }
         usbmux_session_active_ = true;
         if (!usbmux_session_.start(*reactor_, mux_cfg, &usbmux_listener_bridge_)) {
-            reportError("failed to start USBMUX/Lockdown session");
+            const std::string detail = usbmux_session_.lastError();
+            reportError(detail.empty() ? std::string("failed to start USBMUX/Lockdown session")
+                                       : detail);
             teardownDevice(false, true);
             return;
         }
