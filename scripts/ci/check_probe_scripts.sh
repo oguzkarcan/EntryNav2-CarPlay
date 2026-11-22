@@ -314,7 +314,7 @@ NAT_VISIT_DIR=$(find "$UNPACK_NAT" -mindepth 1 -maxdepth 1 -type d | head -n 1)
 [ -f "$NAT_VISIT_DIR/native_carplay.txt" ]
 grep -q 'N.1 CARPLAY/DDPServer/MediaPlayer procs' "$NAT_VISIT_DIR/SUMMARY.txt"
 ! grep -E 'N\.2 .*:7:cmdline:' "$NAT_VISIT_DIR/SUMMARY.txt"
-grep -qE 'N\.2 .*genivi-flip-renderorder|/etc/wayland/compositor\.conf' "$NAT_VISIT_DIR/SUMMARY.txt"
+grep -qE 'N\.2 .*genivi-flip-renderorder|/etc/(wayland|layermanager)/compositor\.conf' "$NAT_VISIT_DIR/SUMMARY.txt"
 grep -q 'comm=CARPLAY' "$NAT_VISIT_DIR/native_carplay.txt"
 grep -q 'comm=DDPServer' "$NAT_VISIT_DIR/native_carplay.txt"
 if grep -q 'comm=sh' "$NAT_VISIT_DIR/native_carplay.txt" || grep -q 'comm=sh ' "$NAT_VISIT_DIR/usb_probe.txt"; then
