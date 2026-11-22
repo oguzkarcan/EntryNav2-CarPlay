@@ -161,6 +161,25 @@ bool loadDaemonConfigFile(const std::string& path,
                 return false;
             }
             out.usb_config_stable_ms = static_cast<uint32_t>(u);
+        } else if (key == "wired_firewall") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for wired_firewall";
+                return false;
+            }
+            out.wired_firewall = b;
+        } else if (key == "wired_firewall_ipv4") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for wired_firewall_ipv4";
+                return false;
+            }
+            out.wired_firewall_ipv4 = b;
+        } else if (key == "wired_firewall_ip6tables") {
+            if (!val.empty() && (val[0] != '/' || val.find("..") != std::string::npos ||
+                                 val.find_first_of(" \t;|&$`'\"") != std::string::npos)) {
+                error_out = path + ": invalid wired_firewall_ip6tables (absolute path expected)";
+                return false;
+            }
+            out.wired_firewall_ip6tables = val;
         } else if (key == "port") {
             if (!parseUintRange(val, 1UL, 65535UL, u)) {
                 error_out = path + ": invalid port";
@@ -280,6 +299,10 @@ void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig
     daemon_cfg.connectivity_config.usb_host_config.config_stable_ms = file_cfg.usb_config_stable_ms;
     daemon_cfg.connectivity_config.usb_bridge_config.usbcfg_hold_path =
         file_cfg.usb_cfg_hold ? std::string(contract::kUsbCfgHoldFile) : std::string();
+    daemon_cfg.connectivity_config.wired_firewall_config.enabled = file_cfg.wired_firewall;
+    daemon_cfg.connectivity_config.wired_firewall_config.ipv4 = file_cfg.wired_firewall_ipv4;
+    daemon_cfg.connectivity_config.wired_firewall_config.ip6tables_path =
+        file_cfg.wired_firewall_ip6tables;
     if (file_cfg.has_control_port) {
         daemon_cfg.control_port = file_cfg.control_port;
     }

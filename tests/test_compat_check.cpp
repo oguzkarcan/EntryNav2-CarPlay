@@ -88,6 +88,10 @@ public:
     bool lockdown_ssl_ok;
     std::set<std::string> unwritable_dirs;
     std::set<std::string> existing_paths;
+    std::set<std::string> executables;
+    bool firewall_rules_ok;
+    std::string firewall_rules;
+    std::vector<std::string> firewall_reads;
 
     FakeCompatSystemOps()
         : plugin_app_vtable_size(172U),
@@ -107,7 +111,8 @@ public:
           mfi_read_ok(true),
           mfi_query_called(false),
           mfi_read_requested(false),
-          lockdown_ssl_ok(true) {
+          lockdown_ssl_ok(true),
+          firewall_rules_ok(true) {
         bt_cap.alps_library_present = true;
         bt_cap.alps_dbus_ready = true;
         bt_cap.alps_service_owned = true;
@@ -234,6 +239,21 @@ public:
 
     virtual bool pathExists(const std::string& path) {
         return existing_paths.find(path) != existing_paths.end();
+    }
+
+    virtual bool isExecutableFile(const std::string& path) {
+        return executables.find(path) != executables.end();
+    }
+
+    virtual bool readFirewallRules(const std::string& binary, std::string& rules_out,
+                                   std::string& error_out) {
+        firewall_reads.push_back(binary);
+        if (!firewall_rules_ok) {
+            error_out = "exit=4: Permission denied (you must be root)";
+            return false;
+        }
+        rules_out = firewall_rules;
+        return true;
     }
 
     virtual bool queryI2cMfi(const plat::MfiI2cConfig& mfi_cfg,
@@ -448,6 +468,114 @@ TEST_CASE(compatConfigFileAndKillSwitchReporting) {
     CHECK_EQ(static_cast<int>(plat::kCompatLineBlock),
              static_cast<int>(findLine(r_bad, "config")->level));
 
+    removeTempDir(dir);
+}
+
+TEST_CASE(compatWiredFirewallStates) {
+    const std::string dir = makeTempDir("compat_fw");
+    const std::string conf_path = plat::joinPath(dir, "carplay.conf");
+    plat::CompatCheckConfig cfg;
+    cfg.data_dir = dir;
+    cfg.config_file = conf_path;
+    cfg.state_file = plat::joinPath(dir, "state");
+    REQUIRE(cfg.ip6tables_candidates.size() == 3U);
+    CHECK_EQ(std::string("/usr/sbin/ip6tables"), cfg.ip6tables_candidates[0]);
+    const std::string visit7 =
+        "-P INPUT DROP\n-P FORWARD DROP\n-P OUTPUT DROP\n-N ECALLINPUT\n-A INPUT -j ECALLINPUT\n"
+        "-A INPUT -i lo -j ACCEPT\n";
+
+    const std::string wired_body = "wireless=0\nwired=1\n";
+    REQUIRE(plat::writeFileAtomic(
+        conf_path, reinterpret_cast<const uint8_t*>(wired_body.data()), wired_body.size()));
+    {
+        // wired=1, ip6tables found, rules readable -> @ok with the BMW policy.
+        FakeCompatSystemOps ops;
+        ops.executables.insert("/sbin/ip6tables");
+        ops.firewall_rules = visit7;
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        const plat::CompatLine* l = findLine(r, "firewall");
+        REQUIRE(l != NULL);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineOk), static_cast<int>(l->level));
+        CHECK(l->detail.find("ip6tables=/sbin/ip6tables") != std::string::npos);
+        CHECK(l->detail.find("policy INPUT=DROP OUTPUT=DROP") != std::string::npos);
+        CHECK(l->detail.find("ENTRYCARPLAY_IN/ENTRYCARPLAY_OUT") != std::string::npos);
+        CHECK(l->detail.find("present") == std::string::npos);
+        REQUIRE(ops.firewall_reads.size() == 1U);
+        CHECK_EQ(std::string("/sbin/ip6tables"), ops.firewall_reads[0]);
+        CHECK(findLine(r, "config")->detail.find("wired_firewall=1") != std::string::npos);
+    }
+    {
+        // Stale chains are reported.
+        FakeCompatSystemOps ops;
+        ops.executables.insert("/usr/sbin/ip6tables");
+        ops.firewall_rules = visit7 + "-N ENTRYCARPLAY_IN\n-A INPUT -j ENTRYCARPLAY_IN\n";
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        const plat::CompatLine* l = findLine(r, "firewall");
+        REQUIRE(l != NULL);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineOk), static_cast<int>(l->level));
+        CHECK(l->detail.find("present (active wired session or stale") != std::string::npos);
+    }
+    {
+        // Binary missing -> @warn (never @block).
+        FakeCompatSystemOps ops;
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        const plat::CompatLine* l = findLine(r, "firewall");
+        REQUIRE(l != NULL);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineWarn), static_cast<int>(l->level));
+        CHECK(l->detail.find("ip6tables not found") != std::string::npos);
+        CHECK(!r.hasBlockingFailure());
+        CHECK(ops.firewall_reads.empty());
+    }
+    {
+        // Listing fails (not root) -> @warn.
+        FakeCompatSystemOps ops;
+        ops.executables.insert("/usr/sbin/ip6tables");
+        ops.firewall_rules_ok = false;
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        const plat::CompatLine* l = findLine(r, "firewall");
+        REQUIRE(l != NULL);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineWarn), static_cast<int>(l->level));
+        CHECK(l->detail.find("root") != std::string::npos);
+    }
+    {
+        // wired_firewall=0 with wired=1 -> @warn naming the policy.
+        const std::string off = "wireless=0\nwired=1\nwired_firewall=0\n";
+        REQUIRE(plat::writeFileAtomic(
+            conf_path, reinterpret_cast<const uint8_t*>(off.data()), off.size()));
+        FakeCompatSystemOps ops;
+        ops.executables.insert("/usr/sbin/ip6tables");
+        ops.firewall_rules = visit7;
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        const plat::CompatLine* l = findLine(r, "firewall");
+        REQUIRE(l != NULL);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineWarn), static_cast<int>(l->level));
+        CHECK(l->detail.find("wired_firewall=0") != std::string::npos);
+        CHECK(l->detail.find("INPUT=DROP") != std::string::npos);
+    }
+    {
+        // Explicit path override that is not executable -> @warn.
+        const std::string bad = "wireless=0\nwired=1\nwired_firewall_ip6tables=/opt/x/ip6tables\n";
+        REQUIRE(plat::writeFileAtomic(
+            conf_path, reinterpret_cast<const uint8_t*>(bad.data()), bad.size()));
+        FakeCompatSystemOps ops;
+        ops.executables.insert("/usr/sbin/ip6tables");
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        const plat::CompatLine* l = findLine(r, "firewall");
+        REQUIRE(l != NULL);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineWarn), static_cast<int>(l->level));
+        CHECK(l->detail.find("/opt/x/ip6tables is not executable") != std::string::npos);
+    }
+    {
+        // wired=0 -> informational only.
+        const std::string wl = "wireless=1\nwired=0\n";
+        REQUIRE(plat::writeFileAtomic(
+            conf_path, reinterpret_cast<const uint8_t*>(wl.data()), wl.size()));
+        FakeCompatSystemOps ops;
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        const plat::CompatLine* l = findLine(r, "firewall");
+        REQUIRE(l != NULL);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineInfo), static_cast<int>(l->level));
+    }
     removeTempDir(dir);
 }
 

@@ -444,6 +444,81 @@ void createStopFile(const char* path) {
     }
 }
 
+const char* const kServiceEnv[] = {
+    "PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin",
+    "LD_LIBRARY_PATH=/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib",
+    "XDG_RUNTIME_DIR=/run/system/0",
+    "WAYLAND_DISPLAY=wayland-0",
+    "HOME=/tmp",
+    NULL
+};
+
+// After carplayd died abnormally (signal, SIGKILL escalation, crash exit) its wired ip6tables
+// ACCEPT hole (ENTRYCARPLAY_IN/OUT) may remain. Runs `carplayd --firewall-cleanup` (bounded
+// internally to ~6 s) from the detached reaper thread; never blocks the HMI thread.
+void runFirewallCleanupAfter(pid_t dead_pid) {
+    const char* bin = g_service_bin;
+    struct stat st;
+    if (bin == NULL || bin[0] == '\0' || stat(bin, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return;
+    }
+    // Only the real daemon understands --firewall-cleanup. Any other service binary (test
+    // doubles run their own executable as the "service") would re-run itself here, and every
+    // abnormal exit would spawn another copy: never spawn anything but `carplayd`.
+    const char* base = strrchr(bin, '/');
+    base = (base != NULL) ? base + 1 : bin;
+    if (strcmp(base, "carplayd") != 0) {
+        return;
+    }
+    char* argv[] = {const_cast<char*>(bin), const_cast<char*>("--firewall-cleanup"), NULL};
+    const int in_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    const int out_fd = open(g_service_log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (in_fd >= 0) {
+        posix_spawn_file_actions_adddup2(&fa, in_fd, 0);
+    }
+    if (out_fd >= 0) {
+        posix_spawn_file_actions_adddup2(&fa, out_fd, 1);
+        posix_spawn_file_actions_adddup2(&fa, out_fd, 2);
+    }
+    pid_t pid = -1;
+    posix_spawnattr_t at;
+    int rc = -1;
+    if (initServiceSpawnAttr(&at) == 0) {
+        rc = posix_spawn(&pid, bin, &fa, &at, argv, const_cast<char* const*>(kServiceEnv));
+        posix_spawnattr_destroy(&at);
+    }
+    posix_spawn_file_actions_destroy(&fa);
+    if (in_fd >= 0) close(in_fd);
+    if (out_fd >= 0) close(out_fd);
+    if (rc != 0) {
+        appLog("launch: firewall cleanup spawn after pid %d failed: %s",
+               static_cast<int>(dead_pid), strerror(rc > 0 ? rc : EINVAL));
+        return;
+    }
+    int status = 0;
+    bool reaped = false;
+    for (int waited_ms = 0; waited_ms < 12000 && !reaped; waited_ms += 50) {
+        const pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid || (r < 0 && errno != EINTR)) {
+            reaped = (r == pid);
+            break;
+        }
+        usleep(50000);
+    }
+    if (!reaped) {
+        kill(pid, SIGTERM);
+        for (int i = 0; i < 20 && !reaped; ++i) {
+            usleep(50000);
+            reaped = waitpid(pid, &status, WNOHANG) == pid;
+        }
+    }
+    appLog("launch: firewall cleanup after pid %d: %s", static_cast<int>(dead_pid),
+           !reaped ? "no exit status (timeout)"
+                   : (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? "ok" : "failed");
+}
+
 // The daemon/supervisor is our child: without a waitpid() it stays a zombie after it exits,
 // and kill(pid, 0) on a zombie still succeeds, so the menu would keep showing a dead service
 // as running until HmiMain3D restarts.
@@ -457,6 +532,7 @@ void* reapDaemonChild(void* arg) {
         } while (r < 0 && errno == EINTR);
         if (r == pid) {
             pthread_mutex_lock(&g_child_mu);
+            const bool was_supervisor = (g_child_pid == pid) && g_child_is_supervisor;
             if (g_child_pid == pid) {
                 g_child_pid = 0;
                 g_child_is_supervisor = false;
@@ -475,6 +551,14 @@ void* reapDaemonChild(void* arg) {
                 unlink(g_usbcfg_hold_file) == 0) {
                 appLog("launch: removed USB configuration hold flag %s left by pid %d",
                        g_usbcfg_hold_file, static_cast<int>(pid));
+            }
+            // 0 = clean exit (carplayd removed its rules), 75/78 = start refused before any
+            // wired session, 127 = exec failed: nothing to clean.
+            const bool clean_exit =
+                WIFEXITED(status) && (WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 75 ||
+                                      WEXITSTATUS(status) == 78 || WEXITSTATUS(status) == 127);
+            if (!clean_exit && !was_supervisor) {
+                runFirewallCleanupAfter(pid);
             }
         }
     } catch (...) {
@@ -555,14 +639,6 @@ void launchDaemonProcess() {
     clearPendingStop();
     g_restart_after_stop = false;
 
-    static const char* const kEnv[] = {
-        "PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin",
-        "LD_LIBRARY_PATH=/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib",
-        "XDG_RUNTIME_DIR=/run/system/0",
-        "WAYLAND_DISPLAY=wayland-0",
-        "HOME=/tmp",
-        NULL
-    };
     char* argv[] = {
         const_cast<char*>(bin),
         const_cast<char*>("--service"),
@@ -585,7 +661,7 @@ void launchDaemonProcess() {
     if (initServiceSpawnAttr(&at) == 0) {
         pid_t pid = -1;
         const int rc = posix_spawn(
-            &pid, bin, &fa, &at, argv, const_cast<char* const*>(kEnv));
+            &pid, bin, &fa, &at, argv, const_cast<char* const*>(kServiceEnv));
         posix_spawnattr_destroy(&at);
         if (rc == 0) {
             g_last_launch_ms = launch_now_ms;

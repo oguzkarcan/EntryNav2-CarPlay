@@ -683,5 +683,84 @@ sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAK
 [ "$(cat "$HOLD_RULE")" = "OLD_HOLD_RULE" ]
 rm -f "$HOLD_RULE"
 
+# 4g. Visit 7 wired firewall hole: the unit cleans up after a crash (ExecStopPost), and
+#     uninstall.sh removes only ENTRYCARPLAY_IN/OUT (+ their INPUT/OUTPUT jumps) via a fake
+#     ip6tables that models the filter table in a state file. BMW rules/policies stay identical.
+grep -q '^ExecStopPost=-/opt/carplay/carplayd --firewall-cleanup' scripts/deploy/entry-carplay.service
+FW_DIR="$FAKE_ROOT/fw"
+mkdir -p "$FW_DIR"
+FW_STATE="$FW_DIR/state"
+FAKE_IP6T="$FW_DIR/ip6tables"
+cat > "$FAKE_IP6T" <<'FAKEFW'
+#!/bin/sh
+st=${FAKE_FW_STATE:?}
+op=$1; ch=${2:-}; shift; [ "$#" -gt 0 ] && shift
+spec="$*"
+case "$op" in
+    -S) cat "$st"; exit 0 ;;
+    -P) echo "$op $ch $spec" >> "$st.policy_changes"; exit 0 ;;
+    -D)
+        line="-A $ch $spec"
+        grep -qxF -- "$line" "$st" || exit 1
+        awk -v l="$line" 'd == 0 && $0 == l { d = 1; next } { print }' "$st" > "$st.tmp" && mv "$st.tmp" "$st"
+        exit 0 ;;
+    -F)
+        grep -qxF -- "-N $ch" "$st" || exit 1
+        awk -v p="-A $ch " 'index($0, p) != 1 { print }' "$st" > "$st.tmp" && mv "$st.tmp" "$st"
+        exit 0 ;;
+    -X)
+        grep -qxF -- "-N $ch" "$st" || exit 1
+        if grep -q -- "^-A $ch " "$st" || grep -q -- "-j $ch\$" "$st"; then exit 1; fi
+        awk -v l="-N $ch" '$0 != l { print }' "$st" > "$st.tmp" && mv "$st.tmp" "$st"
+        exit 0 ;;
+esac
+exit 2
+FAKEFW
+chmod 0755 "$FAKE_IP6T"
+cat > "$FW_STATE" <<'FWSTATE'
+-P INPUT DROP
+-P FORWARD DROP
+-P OUTPUT DROP
+-N ECALLINPUT
+-N INPUTFILTER
+-A INPUT -j ECALLINPUT
+-A INPUT -j INPUTFILTER
+-A INPUT -i lo -j ACCEPT
+-A OUTPUT -o lo -j ACCEPT
+FWSTATE
+cp "$FW_STATE" "$FW_DIR/bmw_only"
+{
+    echo '-N ENTRYCARPLAY_IN'
+    echo '-N ENTRYCARPLAY_OUT'
+    echo '-A INPUT -j ENTRYCARPLAY_IN'
+    echo '-A INPUT -j ENTRYCARPLAY_IN'
+    echo '-A OUTPUT -j ENTRYCARPLAY_OUT'
+    echo '-A ENTRYCARPLAY_IN -i carplay0 -j ACCEPT'
+    echo '-A ENTRYCARPLAY_OUT -o carplay0 -j ACCEPT'
+} >> "$FW_STATE"
+cp "$FW_STATE" "$FW_DIR/with_hole"
+sh scripts/deploy/install.sh --root "$FAKE_ROOT" --stage "$STAGE_DIR" >/dev/null
+FWDRY_OUT=$(FAKE_FW_STATE="$FW_STATE" CARPLAY_IP6TABLES="$FAKE_IP6T" \
+    sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAKE_ROOT" --dry-run)
+printf '%s\n' "$FWDRY_OUT" | grep -q "$FAKE_IP6T -D INPUT -j ENTRYCARPLAY_IN"
+printf '%s\n' "$FWDRY_OUT" | grep -q "$FAKE_IP6T -F ENTRYCARPLAY_OUT; $FAKE_IP6T -X ENTRYCARPLAY_OUT"
+cmp -s "$FW_STATE" "$FW_DIR/with_hole"
+FAKE_FW_STATE="$FW_STATE" CARPLAY_IP6TABLES="$FAKE_IP6T" \
+    sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAKE_ROOT" >/dev/null
+if ! cmp -s "$FW_STATE" "$FW_DIR/bmw_only"; then
+    echo "FAIL: uninstall.sh firewall cleanup left a different rule set:" >&2
+    diff "$FW_DIR/bmw_only" "$FW_STATE" >&2 || true
+    exit 1
+fi
+[ ! -e "$FW_STATE.policy_changes" ]
+# Nothing left: a second run is a no-op that says so.
+sh scripts/deploy/install.sh --root "$FAKE_ROOT" --stage "$STAGE_DIR" >/dev/null
+FWNONE_OUT=$(FAKE_FW_STATE="$FW_STATE" CARPLAY_IP6TABLES="$FAKE_IP6T" \
+    sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAKE_ROOT")
+printf '%s\n' "$FWNONE_OUT" | grep -q "no ENTRYCARPLAY_IN/OUT chains"
+cmp -s "$FW_STATE" "$FW_DIR/bmw_only"
+rm -rf "$FW_DIR"
+echo "[PASS] uninstall.sh wired firewall cleanup (ENTRYCARPLAY_IN/OUT only, BMW rules untouched)"
+
 echo "[PASS] install.sh & uninstall.sh (--dry-run, safe defaults, byte-for-byte restore)"
 echo "check_probe_scripts: all checks passed"

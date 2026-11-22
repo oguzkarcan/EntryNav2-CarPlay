@@ -30,6 +30,9 @@ struct DaemonFileConfig {
     bool usb_sysfs_config_fallback;   // `usb_sysfs_config_fallback` (default 0 since visit 6)
     bool usb_cfg_hold;                // `usb_cfg_hold` (default 1): udev revert-rule hold flag
     uint32_t usb_config_stable_ms;    // `usb_config_stable_ms` (0..5000, default 750)
+    bool wired_firewall;              // `wired_firewall` (default 1; only acts when wired=1)
+    bool wired_firewall_ipv4;         // `wired_firewall_ipv4` (default 0): also iptables
+    std::string wired_firewall_ip6tables;  // `wired_firewall_ip6tables` absolute path override
 
     bool has_control_port;
     uint16_t control_port;
@@ -62,6 +65,9 @@ struct DaemonFileConfig {
           usb_sysfs_config_fallback(false),
           usb_cfg_hold(true),
           usb_config_stable_ms(750U),
+          wired_firewall(true),
+          wired_firewall_ipv4(false),
+          wired_firewall_ip6tables(),
           has_control_port(false),
           control_port(7000U),
           has_width(false),

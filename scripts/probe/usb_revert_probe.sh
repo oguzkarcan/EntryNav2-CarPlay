@@ -473,9 +473,9 @@ while [ "$i" -lt "$MAX_SAMPLES" ]; do
     if [ -n "$cur_port" ] && [ -d "$SYSUSB/$cur_port" ]; then
         d="$SYSUSB/$cur_port"
         cfg=""; bus=""; dev=""
-        read -r cfg < "$d/bConfigurationValue" 2>/dev/null || true
-        read -r bus < "$d/busnum" 2>/dev/null || true
-        read -r dev < "$d/devnum" 2>/dev/null || true
+        read -r cfg 2>/dev/null < "$d/bConfigurationValue" || true
+        read -r bus 2>/dev/null < "$d/busnum" || true
+        read -r dev 2>/dev/null < "$d/devnum" || true
         [ -n "$cfg" ] || cfg=-
         for it in "$d/$cur_port":*; do
             [ -e "$it" ] || continue

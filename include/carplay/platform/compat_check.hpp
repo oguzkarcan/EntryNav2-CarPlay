@@ -89,6 +89,7 @@ struct CompatCheckConfig {
     std::string usbcfg_rule_file;     // our udev override rule (visit 6)
     std::string bmw_ipod_rule_file;   // BMW's configuration revert rule
     std::string usbcfg_hold_file;     // hold flag tested by the override rule
+    std::vector<std::string> ip6tables_candidates;  // wired firewall hole (visit 7)
     std::vector<std::string> extra_lib_dirs;
 
     CompatCheckConfig()
@@ -108,6 +109,9 @@ struct CompatCheckConfig {
           usbcfg_rule_file(usbcfg_hold::kRuleFile),
           bmw_ipod_rule_file(usbcfg_hold::kBmwIpodRuleFile),
           usbcfg_hold_file(contract::kUsbCfgHoldFile) {
+        ip6tables_candidates.push_back("/usr/sbin/ip6tables");
+        ip6tables_candidates.push_back("/sbin/ip6tables");
+        ip6tables_candidates.push_back("/usr/bin/ip6tables");
         extra_lib_dirs.push_back("/usr/local/lib");
         extra_lib_dirs.push_back("/opt/hmi/lib");
     }
@@ -161,6 +165,15 @@ public:
                              bool& accessible_out,
                              bool& funcs_ok_out) = 0;
     virtual bool queryLockdownSsl(std::string& detail_out) = 0;
+
+    /// Visit 7 firewall check. Defaults keep older fakes compiling (binary "absent").
+    virtual bool isExecutableFile(const std::string& /*path*/) { return false; }
+    /// Read-only `<binary> -S` listing; false if it cannot be run (e.g. not root).
+    virtual bool readFirewallRules(const std::string& /*binary*/, std::string& /*rules_out*/,
+                                   std::string& error_out) {
+        error_out = "not implemented";
+        return false;
+    }
 };
 
 class PosixCompatSystemOps : public CompatSystemOps {
@@ -211,6 +224,9 @@ public:
                              bool& accessible_out,
                              bool& funcs_ok_out);
     virtual bool queryLockdownSsl(std::string& detail_out);
+    virtual bool isExecutableFile(const std::string& path);
+    virtual bool readFirewallRules(const std::string& binary, std::string& rules_out,
+                                   std::string& error_out);
 
 private:
     PosixCompatSystemOps(const PosixCompatSystemOps&) = delete;

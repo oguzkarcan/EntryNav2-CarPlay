@@ -16,6 +16,7 @@
 #include "carplay/platform/spp_snapshot.hpp"
 #include "carplay/platform/tap_iface.hpp"
 #include "carplay/platform/usb_host.hpp"
+#include "fake_netfilter.hpp"
 #include "test_support.hpp"
 
 #include <string.h>
@@ -1398,6 +1399,115 @@ TEST_CASE(wiredUsbErrorsDoNotClobberActiveWirelessSession) {
     CHECK_EQ(1U, conn.wiredRetryAttempts());
 
     conn.stop();
+    server.stop();
+}
+
+
+TEST_CASE(wiredSessionOpensAndClosesScopedFirewallHole) {
+    // Visit 7: ip6tables INPUT/OUTPUT policy DROP blocked carplay0. The hole opens when a wired
+    // session starts, closes (lingered) when it ends, immediately on give-up, and at stop().
+    g_fake_now_ns = 100000000000LL;
+    plat::Reactor reactor(&fakeClockNs);
+    REQUIRE(reactor.init());
+    plat::OsRandomSource rng;
+    pairing::Identity id;
+    REQUIRE(pairing::generateIdentity(rng, id));
+    pairing::InMemoryPairingStore store;
+    info::AirPlayConfig ap_cfg = info::bmwEntryNav2_800x480(false);
+    NoopSessionListener sl;
+    NoopMediaHandler mh;
+    plat::SessionServerConfig scfg;
+    scfg.control_port = 0U;
+    plat::SessionServer server(reactor, ap_cfg, id, store, rng, sl, mh, NULL, scfg);
+    REQUIRE(server.start(plat::Address::ipv4Loopback(0U)));
+
+    fake_netfilter::FakeNetfilter nf;
+    nf.loadBmwVisit7();
+    const std::string bmw = nf.dumpS();
+    nf.chains["ENTRYCARPLAY_IN"];  // stale chain from a crashed run
+
+    plat::CarPlayConnectivity conn(reactor, rng);
+    RecordingConnListener cl;
+    AlwaysFailControlUsbHost fail_usb;
+    FakeGateTapPort fake_tap;
+    conn.setListener(&cl);
+    conn.setUsbHostForTest(&fail_usb);
+    conn.setTapPortForTest(&fake_tap);
+    conn.setFirewallExecOpsForTest(&nf);
+
+    plat::CarPlayConnectivityConfig ccfg;
+    CHECK(!ccfg.wired_firewall_config.enabled);  // library default off; carplay.conf enables it
+    ccfg.enable_wired = true;
+    ccfg.iap2_tick_interval_ms = 0;
+    ccfg.wired_failure_retry_ms = 3000;
+    ccfg.wired_failure_retry_max_ms = 3000;
+    ccfg.wired_failure_max_attempts = 2U;
+    ccfg.wired_firewall_config.enabled = true;
+    ccfg.wired_firewall_config.ip6tables_path = "/bin/sh";  // never executed (fake ops)
+    ccfg.wired_firewall_config.close_linger_ms = 600;
+    ccfg.tap_config.interface_name = "carplay0";
+
+    REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+    REQUIRE(conn.wiredFirewall() != NULL);
+    for (int i = 0; i < 40; ++i) {
+        g_fake_now_ns += 10LL * 1000000LL;
+        reactor.runOnce(0);
+    }
+    CHECK_EQ(static_cast<int>(plat::kFirewallClosed),
+             static_cast<int>(conn.wiredFirewall()->state()));
+    CHECK_EQ(bmw, nf.dumpS());  // stale chain removed at startup
+
+    // Attempt 1: bridge configures (hole requested), then fails -> lingering close.
+    fail_usb.triggerFakeNcmArrival();
+    CHECK(conn.wiredFirewall()->wantOpen() || conn.wiredFirewall()->busy());
+    for (int i = 0; i < 30; ++i) {
+        g_fake_now_ns += 10LL * 1000000LL;
+        reactor.runOnce(0);
+    }
+    CHECK_EQ(static_cast<int>(plat::kFirewallOpen),
+             static_cast<int>(conn.wiredFirewall()->state()));
+    CHECK_EQ(1U, nf.countRule("INPUT", "-j ENTRYCARPLAY_IN"));
+    CHECK_EQ(std::string("-j ENTRYCARPLAY_IN"), nf.chains["INPUT"][0]);
+    CHECK_EQ(1U, nf.countRule("ENTRYCARPLAY_IN", "-i carplay0 -j ACCEPT"));
+    CHECK_EQ(1U, nf.countRule("ENTRYCARPLAY_OUT", "-o carplay0 -j ACCEPT"));
+    for (int i = 0; i < 50; ++i) {
+        g_fake_now_ns += 10LL * 1000000LL;
+        reactor.runOnce(0);
+    }
+    // 800 ms after the failure: the 600 ms lingering close ran (the 3000 ms retry has not).
+    CHECK_EQ(1, fail_usb.start_calls);
+    CHECK_EQ(static_cast<int>(plat::kFirewallClosed),
+             static_cast<int>(conn.wiredFirewall()->state()));
+    CHECK_EQ(bmw, nf.dumpS());
+
+    // Attempt 2 (retry) opens again, fails -> give-up closes immediately.
+    for (int i = 0; i < 230; ++i) {
+        g_fake_now_ns += 10LL * 1000000LL;
+        reactor.runOnce(0);
+    }
+    CHECK_EQ(2, fail_usb.start_calls);
+    fail_usb.triggerFakeNcmArrival();
+    CHECK(conn.wiredGaveUp());
+    for (int i = 0; i < 40; ++i) {
+        g_fake_now_ns += 10LL * 1000000LL;
+        reactor.runOnce(0);
+    }
+    CHECK_EQ(static_cast<int>(plat::kFirewallClosed),
+             static_cast<int>(conn.wiredFirewall()->state()));
+    CHECK_EQ(bmw, nf.dumpS());
+    CHECK(nf.policy_changes.empty());
+
+    // stop() while open removes the hole synchronously.
+    conn.stop();
+    REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+    fail_usb.triggerFakeNcmArrival();
+    for (int i = 0; i < 30; ++i) {
+        g_fake_now_ns += 10LL * 1000000LL;
+        reactor.runOnce(0);
+    }
+    conn.stop();
+    CHECK(conn.wiredFirewall() == NULL);
+    CHECK_EQ(bmw, nf.dumpS());
     server.stop();
 }
 

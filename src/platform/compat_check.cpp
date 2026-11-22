@@ -22,6 +22,7 @@
 #include <sstream>
 
 #include "carplay/platform/elf_symbols.hpp"
+#include "carplay/platform/evo_process.hpp"
 #include "carplay/platform/evo_ilm.hpp"
 #include "carplay/platform/evo_wlan.hpp"
 #include "carplay/platform/file_util.hpp"
@@ -30,6 +31,7 @@
 #include "carplay/platform/usb_config_hold.hpp"
 #include "carplay/platform/usb_host.hpp"
 #include "carplay/platform/vmost_client.hpp"
+#include "carplay/platform/wired_firewall.hpp"
 
 namespace carplay {
 namespace platform {
@@ -605,6 +607,49 @@ bool PosixCompatSystemOps::queryUsbfs(const std::string& usbfs_dir,
 #endif
 }
 
+bool PosixCompatSystemOps::isExecutableFile(const std::string& path) {
+#ifdef _WIN32
+    (void)path;
+    return false;
+#else
+    return firewallPathIsExecutable(path);
+#endif
+}
+
+bool PosixCompatSystemOps::readFirewallRules(const std::string& binary, std::string& rules_out,
+                                             std::string& error_out) {
+    rules_out.clear();
+    std::vector<std::string> args;
+    args.push_back("-S");  // read-only listing
+    CommandReport rep;
+    if (runCommand(binary, args, rules_out, 2000, &rep)) {
+        return true;
+    }
+    std::ostringstream err;
+    err << binary << " -S failed (exit=" << rep.exit_code;
+    if (rep.timed_out) {
+        err << ", timeout";
+    }
+    if (rep.spawn_error != 0) {
+        err << ", " << strerror(rep.spawn_error);
+    }
+    std::string text = rep.text;
+    if (text.size() > 120U) {
+        text.resize(120U);
+    }
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\n' || text[i] == '\r') {
+            text[i] = ' ';
+        }
+    }
+    if (!text.empty()) {
+        err << ": " << text;
+    }
+    err << ")";
+    error_out = err.str();
+    return false;
+}
+
 bool PosixCompatSystemOps::queryTap(const std::string& tun_path, std::string& detail_out) {
     detail_out.clear();
 #ifdef _WIN32
@@ -860,6 +905,7 @@ CompatReport runCompatChecks(const CompatCheckConfig& config, CompatSystemOps* o
                 << " detach_usbfs=" << (file_cfg.detach_usbfs_driver ? "1" : "0")
                 << " usb_sysfs_cfg=" << (file_cfg.usb_sysfs_config_fallback ? "1" : "0")
                 << " ddp_handoff=" << (file_cfg.ddp_handoff ? "1" : "0")
+                << " wired_firewall=" << (file_cfg.wired_firewall ? "1" : "0")
                 << " mfi_i2c="
                 << (file_cfg.mfi_i2c_config.enabled ? file_cfg.mfi_i2c_config.device_path
                                                     : std::string("off"))
@@ -1073,6 +1119,81 @@ CompatReport runCompatChecks(const CompatCheckConfig& config, CompatSystemOps* o
                        config.usbcfg_hold_file +
                            " present (a wired session is active, or a stale flag from a crashed "
                            "carplayd; it is removed at the next carplayd start)");
+        }
+    }
+
+    // 6c. Visit 7: HU_ENTRYNAV2 ip6tables policy is DROP (only `lo` accepted). Wired CarPlay over
+    //     carplay0 (IPv6 link-local) needs carplayd's scoped ENTRYCARPLAY_IN/OUT ACCEPT hole.
+    {
+        const bool wired_wanted = usb_mode || file_cfg.wired;
+        std::string bin;
+        if (!file_cfg.wired_firewall_ip6tables.empty()) {
+            if (ops.isExecutableFile(file_cfg.wired_firewall_ip6tables)) {
+                bin = file_cfg.wired_firewall_ip6tables;
+            }
+        } else {
+            for (size_t i = 0; i < config.ip6tables_candidates.size(); ++i) {
+                if (ops.isExecutableFile(config.ip6tables_candidates[i])) {
+                    bin = config.ip6tables_candidates[i];
+                    break;
+                }
+            }
+        }
+        std::string policy;
+        bool stale = false;
+        std::string rules;
+        std::string rules_err;
+        const bool have_rules = !bin.empty() && ops.readFirewallRules(bin, rules, rules_err);
+        if (have_rules) {
+            std::string in_pol = "?";
+            std::string out_pol = "?";
+            std::istringstream lines(rules);
+            std::string line;
+            while (std::getline(lines, line)) {
+                if (line.compare(0, 9, "-P INPUT ") == 0) {
+                    in_pol = line.substr(9);
+                } else if (line.compare(0, 10, "-P OUTPUT ") == 0) {
+                    out_pol = line.substr(10);
+                } else if (line == std::string("-N ") + wired_firewall::kChainIn ||
+                           line == std::string("-N ") + wired_firewall::kChainOut) {
+                    stale = true;
+                }
+            }
+            policy = " policy INPUT=" + in_pol + " OUTPUT=" + out_pol;
+        }
+        const std::string stale_note =
+            stale ? std::string("; ") + wired_firewall::kChainIn + "/" + wired_firewall::kChainOut +
+                        " present (active wired session or stale; removed at the next carplayd "
+                        "start / `carplayd --firewall-cleanup`)"
+                  : std::string();
+        if (!wired_wanted) {
+            report.add(kCompatLineInfo, "firewall",
+                       (bin.empty() ? std::string("ip6tables not found") : "ip6tables=" + bin) +
+                           policy + " (wired=0: no ACCEPT hole needed)" + stale_note);
+        } else if (!file_cfg.wired_firewall) {
+            report.add(kCompatLineWarn, "firewall",
+                       "wired_firewall=0 in carplay.conf:" +
+                           (policy.empty() ? std::string(" the head unit's") : policy + ";") +
+                           " ip6tables DROP policy blocks wired CarPlay on carplay0 (Visit 7)" +
+                           stale_note);
+        } else if (bin.empty()) {
+            report.add(kCompatLineWarn, "firewall",
+                       file_cfg.wired_firewall_ip6tables.empty()
+                           ? std::string("ip6tables not found (/usr/sbin, /sbin, /usr/bin); "
+                                         "carplayd cannot open the carplay0 ACCEPT hole and the "
+                                         "head unit's DROP policy blocks wired CarPlay")
+                           : "wired_firewall_ip6tables=" + file_cfg.wired_firewall_ip6tables +
+                                 " is not executable");
+        } else if (!have_rules) {
+            report.add(kCompatLineWarn, "firewall",
+                       "ip6tables=" + bin + " present but the read-only listing failed (" +
+                           rules_err + "); carplayd needs root to open the carplay0 ACCEPT hole");
+        } else {
+            report.add(kCompatLineOk, "firewall",
+                       "ip6tables=" + bin + policy + "; carplayd inserts " +
+                           wired_firewall::kChainIn + "/" + wired_firewall::kChainOut +
+                           " (-i/-o carplay0 ACCEPT) at INPUT/OUTPUT position 1 during wired "
+                           "sessions" + stale_note);
         }
     }
 

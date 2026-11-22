@@ -996,6 +996,25 @@ void UsbCarPlayBridge::teardownDevice(bool notify_listener, bool close_usb) {
 
     if (was_connected) {
         ++stats_.device_removals;
+        // Visit 7: carplay0 RX/TX stayed 0 bytes; these counters separate "iPhone sent nothing
+        // over CDC-NCM" from "kernel sent nothing to the TAP" (e.g. netfilter OUTPUT DROP).
+        CARPLAY_LOG_INFO("usb-bridge",
+                         "session counters (cumulative): ncm_rx_ntbs=%llu ncm_rx_frames=%llu "
+                         "ncm_rx_errors=%llu tap_write_frames=%llu tap_write_drops=%llu "
+                         "tap_read_frames=%llu ncm_tx_ntbs=%llu ncm_tx_frames=%llu "
+                         "ncm_out_not_ready_drops=%llu usb_tx_drops=%llu iap2_rx=%llu iap2_tx=%llu",
+                         static_cast<unsigned long long>(stats_.ncm_rx_ntbs),
+                         static_cast<unsigned long long>(stats_.ncm_rx_frames),
+                         static_cast<unsigned long long>(stats_.ncm_rx_errors),
+                         static_cast<unsigned long long>(stats_.tap_tx_frames),
+                         static_cast<unsigned long long>(stats_.tap_tx_drops),
+                         static_cast<unsigned long long>(stats_.tap_rx_frames),
+                         static_cast<unsigned long long>(stats_.ncm_tx_ntbs),
+                         static_cast<unsigned long long>(stats_.ncm_tx_frames),
+                         static_cast<unsigned long long>(stats_.ncm_out_not_ready_drops),
+                         static_cast<unsigned long long>(stats_.usb_tx_drops),
+                         static_cast<unsigned long long>(stats_.iap2_rx_bytes),
+                         static_cast<unsigned long long>(stats_.iap2_tx_bytes));
     }
     if (!awaiting_reenum_from_switch_) {
         switch_sent_for_device_ = false;

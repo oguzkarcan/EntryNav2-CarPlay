@@ -14,6 +14,9 @@ ExecStart=/opt/carplay/carplayd --service --config /var/local/data/CarPlay/carpl
 # USB configuration hold flag (udev override rule); carplayd removes it on a clean exit, this
 # covers a crash. Leading '-' = ignore failure.
 ExecStopPost=-/bin/rm -f /run/entry-carplayd-usbcfg-hold
+# Wired CarPlay ip6tables ACCEPT hole (ENTRYCARPLAY_IN/OUT chains on carplay0 only); carplayd
+# removes it on a clean exit, this covers a crash. Bounded, never touches BMW chains/policies.
+ExecStopPost=-/opt/carplay/carplayd --firewall-cleanup --config /var/local/data/CarPlay/carplay.conf
 Restart=on-failure
 RestartSec=5
 StartLimitInterval=120

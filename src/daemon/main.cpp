@@ -19,6 +19,7 @@
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/net_compat.hpp"
 #include "carplay/platform/usb_config_hold.hpp"
+#include "carplay/platform/wired_firewall.hpp"
 #include "carplay/platform/safe_mode.hpp"
 #include "carplay/platform/sched_policy.hpp"
 #include "carplay/platform/service_contract.hpp"
@@ -87,6 +88,7 @@ void printUsage(const char* argv0) {
         "  --compat               Run dry-run vehicle compatibility self-check and exit\n"
         "  --self-check           Alias for --compat\n"
         "  --compat-mfi-read      With --compat and --mfi-i2c/mfi_i2c=, read CP reg 0x00 (risk: bus contention)\n"
+        "  --firewall-cleanup     Remove the wired CarPlay ip6tables/iptables ACCEPT hole (ENTRYCARPLAY_IN/OUT) and exit\n"
         "  --service              Supervisor compatibility flag (default mode)\n"
         "  --version              Show version information and exit\n"
         "  --help                 Show this help message and exit\n",
@@ -97,6 +99,7 @@ void printUsage(const char* argv0) {
 }
 
 struct CliOverrides {
+    bool firewall_cleanup;
     bool compat_mode;
     bool compat_mfi_read;
     bool has_port;
@@ -133,7 +136,8 @@ struct CliOverrides {
     carplay::platform::DdpRestoreMode ddp_restore;
 
     CliOverrides()
-        : compat_mode(false),
+        : firewall_cleanup(false),
+          compat_mode(false),
           compat_mfi_read(false),
           has_port(false),
           port(7000U),
@@ -185,6 +189,8 @@ int main(int argc, char** argv) {
             return 0;
         } else if (strcmp(arg, "--compat") == 0 || strcmp(arg, "--self-check") == 0) {
             cli.compat_mode = true;
+        } else if (strcmp(arg, "--firewall-cleanup") == 0) {
+            cli.firewall_cleanup = true;
         } else if (strcmp(arg, "--compat-mfi-read") == 0) {
             cli.compat_mfi_read = true;
         } else if (strcmp(arg, "--service") == 0) {
@@ -308,6 +314,27 @@ int main(int argc, char** argv) {
     const std::string resolved_config =
         cli.has_config_path ? cli.config_path
                             : carplay::platform::joinPath(cli.data_dir, "carplay.conf");
+
+    if (cli.firewall_cleanup) {
+        // systemd ExecStopPost / HMI reaper after an abnormal exit / manual recovery. Removes only
+        // our ENTRYCARPLAY_IN/OUT chains and their INPUT/OUTPUT jumps, for both families; BMW
+        // chains and policies are never touched. Bounded (no reactor loop needed).
+        carplay::platform::DaemonFileConfig fw_file_cfg;
+        std::string fw_err;
+        if (!carplay::platform::loadDaemonConfigFile(resolved_config, fw_file_cfg, fw_err)) {
+            fprintf(stderr, "carplayd: --firewall-cleanup: ignoring invalid config (%s)\n",
+                    fw_err.c_str());
+            fw_file_cfg = carplay::platform::DaemonFileConfig();
+        }
+        carplay::platform::WiredFirewallConfig fw_cfg;
+        fw_cfg.enabled = true;
+        fw_cfg.ipv6 = true;
+        fw_cfg.ipv4 = true;
+        fw_cfg.ip6tables_path = fw_file_cfg.wired_firewall_ip6tables;
+        carplay::platform::Reactor fw_reactor;
+        carplay::platform::WiredFirewall fw(fw_reactor, fw_cfg);
+        return fw.cleanupSync(6000) ? 0 : 1;
+    }
 
     if (cli.compat_mode) {
         carplay::platform::CompatCheckConfig compat_cfg;

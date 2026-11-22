@@ -259,6 +259,8 @@ CarPlayConnectivity::CarPlayConnectivity(Reactor& reactor, pairing::RandomSource
       usb_bridge_(NULL),
       usb_adapter_(NULL, NULL, &usb_downstream_),
       wired_iap2_session_(NULL),
+      firewall_ops_override_(NULL),
+      wired_firewall_(NULL),
       state_(kConnStopped),
       active_mode_(kActiveNone),
       state_entered_ms_(0),
@@ -287,6 +289,12 @@ CarPlayConnectivity::CarPlayConnectivity(Reactor& reactor, pairing::RandomSource
 
 CarPlayConnectivity::~CarPlayConnectivity() {
     stop();
+}
+
+void CarPlayConnectivity::setFirewallExecOpsForTest(FirewallExecOps* ops) {
+    if (!started_) {
+        firewall_ops_override_ = ops;
+    }
 }
 
 void CarPlayConnectivity::setIap2AuthProvider(iap2::AuthProvider* auth) {
@@ -618,6 +626,20 @@ bool CarPlayConnectivity::startWirelessSubsystem() {
 }
 
 bool CarPlayConnectivity::startWiredSubsystem() {
+    // Visit 7: the head unit's ip6tables policy is DROP for everything except `lo`. Start the
+    // scoped hole manager first so the stale cleanup runs before any wired session.
+    if (config_.wired_firewall_config.enabled && wired_firewall_ == NULL) {
+        WiredFirewallConfig fw_cfg = config_.wired_firewall_config;
+        if (!config_.tap_config.interface_name.empty()) {
+            fw_cfg.interface_name = config_.tap_config.interface_name;
+        }
+        wired_firewall_ = new WiredFirewall(reactor_, fw_cfg, firewall_ops_override_);
+        if (!wired_firewall_->start()) {
+            delete wired_firewall_;
+            wired_firewall_ = NULL;
+        }
+    }
+
     const iap2::IdentificationConfig ident = makeWiredIdent(0U);
     const iap2::SessionConfig scfg =
         iap2::SessionConfig::wiredUsb(ident, config_.wired_available_current_ma);
@@ -773,6 +795,12 @@ void CarPlayConnectivity::stop() {
     }
     usb_host_ = NULL;
     tap_port_ = NULL;
+    if (wired_firewall_ != NULL) {
+        // Daemon exit: bounded synchronous removal (the reactor is shutting down anyway).
+        wired_firewall_->stopSync(4000);
+        delete wired_firewall_;
+        wired_firewall_ = NULL;
+    }
 
     active_mode_ = kActiveNone;
     wireless_transport_ready_ = false;
@@ -1227,8 +1255,19 @@ void CarPlayConnectivity::teardownWirelessSession(const std::string& reason, boo
 void CarPlayConnectivity::handleUsbBridgeStateChanged(BridgeState state) {
     if (state == kBridgeConfiguring || state == kBridgeIap2Only || state == kBridgeActive) {
         wired_bridge_busy_ = true;
-    } else if (state == kBridgeStopped) {
-        wired_bridge_busy_ = false;
+        // Before carplay0 comes up (the bridge creates the TAP while configuring).
+        if (wired_firewall_ != NULL && started_ && !stopping_) {
+            wired_firewall_->requestOpen("wired USB session starting");
+        }
+    } else {
+        if (state == kBridgeStopped) {
+            wired_bridge_busy_ = false;
+        }
+        // Lingers (close_linger_ms) so a quick retry / re-enumeration does not churn rules.
+        if (wired_firewall_ != NULL && started_ && !stopping_) {
+            wired_firewall_->requestClose(state == kBridgeStopped ? "wired USB bridge stopped"
+                                                                 : "wired USB session ended");
+        }
     }
 }
 
@@ -1387,6 +1426,14 @@ bool CarPlayConnectivity::populateWiredStartSession(iap2::StartSessionConfig& ou
         return false;
     }
 
+    if (wired_firewall_ != NULL && wired_firewall_->state() != kFirewallOpen) {
+        CARPLAY_LOG_WARN(kTag,
+                         "sending wired 0x4301 while the %s ACCEPT hole is %s%s; the iPhone's "
+                         "first packets may be dropped by the head unit's ip6tables policy",
+                         wired_firewall_->ip6tablesPath().empty() ? "iptables" : "ip6tables",
+                         firewallStateName(wired_firewall_->state()),
+                         wired_firewall_->busy() ? " (commands still running)" : "");
+    }
     out = iap2::StartSessionConfig();
     out.wired_ipv6_addresses.push_back(ipv6_str);
     out.has_airplay_port = true;
@@ -1484,6 +1531,9 @@ void CarPlayConnectivity::teardownWiredSession(const std::string& reason,
                 }
             }
         }
+    }
+    if (wired_gave_up_ && wired_firewall_ != NULL && started_ && !stopping_) {
+        wired_firewall_->requestClose("wired USB gave up", 0);
     }
 
     wired_ncm_ready_ = false;

@@ -81,6 +81,14 @@ TEST_CASE(safeModeConfigMissingUsesDisabledDefaults) {
              dcfg.connectivity_config.usb_bridge_config.usbcfg_hold_path);
     CHECK_EQ(750U, dcfg.connectivity_config.usb_host_config.config_stable_ms);
     CHECK(!dcfg.mfi_i2c_config.enabled);
+    // Visit 7: the carplay0 ip6tables ACCEPT hole is on by default (acts only when wired=1).
+    CHECK(cfg.wired_firewall);
+    CHECK(!cfg.wired_firewall_ipv4);
+    CHECK(cfg.wired_firewall_ip6tables.empty());
+    CHECK(dcfg.connectivity_config.wired_firewall_config.enabled);
+    CHECK(dcfg.connectivity_config.wired_firewall_config.ipv6);
+    CHECK(!dcfg.connectivity_config.wired_firewall_config.ipv4);
+    CHECK(dcfg.connectivity_config.wired_firewall_config.ip6tables_path.empty());
     removeTempDir(dir);
 }
 
@@ -104,7 +112,10 @@ TEST_CASE(safeModeConfigValidAndInvalidParsing) {
         "crash_guard_stable_sec = 60\n"
         "usb_sysfs_config_fallback = 1\n"
         "usb_cfg_hold = 0\n"
-        "usb_config_stable_ms = 1200\n";
+        "usb_config_stable_ms = 1200\n"
+        "wired_firewall = 0\n"
+        "wired_firewall_ipv4 = 1\n"
+        "wired_firewall_ip6tables = /usr/sbin/ip6tables\n";
     REQUIRE(plat::writeFileAtomic(
         path, reinterpret_cast<const uint8_t*>(valid.data()), valid.size()));
 
@@ -136,7 +147,13 @@ TEST_CASE(safeModeConfigValidAndInvalidParsing) {
         CHECK(dcfg.connectivity_config.usb_host_config.sysfs_config_fallback);
         CHECK(dcfg.connectivity_config.usb_bridge_config.usbcfg_hold_path.empty());
         CHECK_EQ(1200U, dcfg.connectivity_config.usb_host_config.config_stable_ms);
+        CHECK(!dcfg.connectivity_config.wired_firewall_config.enabled);
+        CHECK(dcfg.connectivity_config.wired_firewall_config.ipv4);
+        CHECK_EQ(std::string("/usr/sbin/ip6tables"),
+                 dcfg.connectivity_config.wired_firewall_config.ip6tables_path);
     }
+    CHECK(!cfg.wired_firewall);
+    CHECK(cfg.wired_firewall_ipv4);
 
     plat::CarPlayDaemonConfig dcfg;
     plat::applyDaemonFileConfig(cfg, dcfg);
@@ -165,6 +182,11 @@ TEST_CASE(safeModeConfigValidAndInvalidParsing) {
         "usb_sysfs_config_fallback=perhaps\n",
         "usb_cfg_hold=2\n",
         "usb_config_stable_ms=9000\n",
+        "wired_firewall=sometimes\n",
+        "wired_firewall_ipv4=2\n",
+        "wired_firewall_ip6tables=ip6tables\n",
+        "wired_firewall_ip6tables=/usr/sbin/ip6tables;reboot\n",
+        "wired_firewall_ip6tables=/usr/../sbin/ip6tables\n",
         "no_equals_sign\n"
     };
     for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); ++i) {

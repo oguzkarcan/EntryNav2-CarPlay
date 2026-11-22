@@ -849,3 +849,138 @@ Visit 6 (`2026-11-22 visit 6`, same `HU_ENTRYNAV2`, `/etc/version` `202402191339
     '
     ```
     After reboot, verify `/` is `ro` and `/run/entry-carplayd-usbcfg-hold` is absent.
+
+### 16. Visit 7 Findings, HmiMain3D Core Analysis & Visit 8 Runbook — Wired Firewall Hole
+
+Visit 7 (`2026-11-22 visit 7`, same `HU_ENTRYNAV2`, `/etc/version` `202402191339`, kernel `3.12.25-FR21.0`, iPhone `05ac:12a8` on `3-1`, `wired=1 mfi_i2c=/dev/i2c-0:0x10 ddp_handoff=1`, visit-7 build `42bad15`).
+
+**What worked (first time end to end up to the AirPlay handoff):**
+- The udev configuration hold works: with `hold=1` BMW's `99-ipod.rules` no longer writes `2`; configuration 6 stayed up for the whole session (`cfg=6 ... hold=1` in `samples.txt`).
+- DDP handoff (`SIGTERM` to DDPServer, `/dev/i2c-0` free) and the MFi coprocessor at `0x10` (`dev=0x05 fw=0x01 proto=2.0`).
+- USBMUX -> Lockdown `QueryType/GetValue/SetValue/Pair` -> *Trust This Computer* (tapped, ~4 s) -> pairing record saved -> `StartSession` (TLS) -> `StartService com.apple.carkit.service` -> carkit TLS -> iAP2 identification + MFi authentication -> `0x4300` received -> `0x4301 CarPlayStartSession` sent. The stored pairing record was reused on every later attempt.
+- `carplay0` came up with `fe80::809b:deff:fe3a:4eb/64` and our AirPlay server was listening on `[::]:7000` (`/proc/net/tcp6` `0x1B58`, carplayd fd 13).
+
+**Why it stopped — confirmed: the head unit's IPv6 firewall.** In `wired_waiting_airplay`, `carplay0` showed `RX 0 / TX 0` bytes both 0.8 s and 12 s after `0x4301`, and every attempt ended with `wired handoff timeout` after 30 s (retries 5/8 and 6/8). `ip6tables -S` / `-L -v -n`:
+- `-P INPUT DROP`, `-P FORWARD DROP`, `-P OUTPUT DROP`; INPUT/OUTPUT only jump to the empty BMW chains `ECALLINPUT/UDPNMINPUT/INPUTFILTER` (`...OUTPUT`) and accept `lo`. Nothing accepts `carplay0`.
+- OUTPUT policy counter: **99 packets / 21,753 bytes dropped**. Everything the kernel tried to send on carplay0 (DAD neighbour solicitations, router solicitations, MLD reports, mDNS) died in OUTPUT, which is exactly why the TAP's TX counter stayed at 0 and why the address was still `tentative` 0.8 s after link up.
+- The INPUT policy counter was 0 and the TAP RX counter was 0. RX is counted before netfilter, so **the iPhone sent no Ethernet frame at all on CDC-NCM during the 30 s**. The firewall explains our silence; it does not by itself prove why the phone stayed silent. The most likely explanation is that the phone waits for the accessory's link-local traffic (NDP/MLD/mDNS) before it connects to the address and port from `0x4301`; a CDC-NCM receive problem on our side is the alternative. This build logs per-session NCM/TAP counters at teardown (`usb-bridge: session counters ...`) so Visit 8 can tell the two apart (see the decision tree below).
+- **IPv4 `iptables`** has the same DROP policies, plus BMW's `CARPLAY.service` accept rules for `wlan0` (DNS, DHCP, mDNS `5353:5354`, `5000:5001`, `7000:7001`, `7010:7011`, `7100`, RTP `16384:16472`, `49152:65535`, ...). That is the precedent for opening ports for CarPlay, but `carplay0` has **no IPv4 address**: wired CarPlay over NCM is IPv6 link-local only. IPv4 rules are therefore not needed (`wired_firewall_ipv4=0` by default, available as an opt-in).
+
+**What wired CarPlay needs on carplay0** (all IPv6 link-local, `fe80::/64` + multicast `ff02::/16`): ICMPv6 NDP (NS/NA, RS/RA, DAD) and MLD; mDNS UDP `5353` to `ff02::fb`; AirPlay/RTSP control TCP `7000` (the port in `0x4301`); then dynamically negotiated ports: the event channel (TCP), screen stream (TCP), main/alt audio RTP (UDP) with its control port, and NTP-style timing (UDP, PT 210/211). Because most ports are ephemeral, the only workable rule is interface-scoped: accept everything in on `-i carplay0` and out on `-o carplay0`. That interface exists only while our TAP is up.
+
+**Is `ip6tables` there?** The unit ran `ip6tables -S` and `ip6tables -L -v -n` during Visit 7. The private sysroot is partial (no `/sbin` or `/usr/sbin`) but has `libxtables.so.12`, the `libip6t_*`/`libxt_*` extensions and the modules `ip6_tables.ko`, `ip6table_filter.ko`, `nf_conntrack_ipv6.ko`. There is no `xt_comment.ko`, so the implementation does not use `-m comment`. BMW's own unit calls `/usr/sbin/iptables`; carplayd looks for `ip6tables` in `/usr/sbin`, `/sbin`, `/usr/bin` (override: `wired_firewall_ip6tables=/abs/path`).
+
+**Other observations:**
+- After the first successful session, three attempts logged `USBDEVFS_SETCONFIGURATION(6) ... kernel view reverted ... sysfs bConfigurationValue=0 interfaces=[]`. Those were device re-enumerations (the devnum changed, e.g. `5 -> 6`, `19 -> 20`), not BMW's rule, which writes `2`. The log wording "reverted by another agent" is misleading for value `0`; treat `0` with an empty interface list as "device disconnected/re-enumerated" (cable/phone reset while the user replugged or unlocked it).
+- `usb_revert_probe.sh` printed `/sys/bus/usb/devices/3-1/devnum: No such file or directory` when the device vanished between two reads. That is harmless; the redirection order is fixed in this build.
+- Timing: Trust prompt to pairing record ~4 s; USBMUX to `0x4301` ~0.6 s with a stored pairing record; handoff timeout 30 s; backoff `1/2/4/8/16/30/30 s` as designed.
+
+**Fix in this build — scoped netfilter hole (`WiredFirewall`, [wired_firewall.hpp](../include/carplay/platform/wired_firewall.hpp)):**
+- Two dedicated chains, `ENTRYCARPLAY_IN` (`-i carplay0 -j ACCEPT`) and `ENTRYCARPLAY_OUT` (`-o carplay0 -j ACCEPT`), each reached by **one** jump inserted at position 1 of `INPUT` / `OUTPUT`. BMW chains and policies are never flushed, replaced or changed; only our two chains are ever flushed/deleted, and only our jump rules are inserted/deleted.
+- Idempotent setup: `-N` (may fail if the chain exists), `-F`, `-A` of our chain; then `-D INPUT -j ENTRYCARPLAY_IN` repeated until it fails (removes duplicates, bounded to 8) and `-I INPUT 1 -j ENTRYCARPLAY_IN`; same for OUTPUT. Teardown: delete the jumps (repeat until fail), then `-F`/`-X` our chains.
+- Lifecycle: opened as soon as the USB bridge starts configuring a wired session (before `carplay0` comes up), closed when the session ends (2 s linger so a retry or re-enumeration does not churn rules), immediately on give-up, and synchronously at daemon exit. Stale rules are removed at carplayd start (before any session), by `carplayd --firewall-cleanup` in the systemd unit's `ExecStopPost`, by the HMI plugin's reaper after an abnormal carplayd exit, and by `uninstall.sh`. Netfilter rules are not persistent, so a reboot also clears them.
+- Every command runs through `fork`/`execv` (no shell), stdout/stderr captured, polled by Reactor timers (never blocks the reactor), 3 s per-command timeout -> `SIGTERM` (never `SIGKILL`), bounded retries (2 extra attempts for must-succeed steps, e.g. an xtables lock). Each command line and its `rc` are logged (`firewall: exec ...` / `firewall: rc=N (T ms)`). A failed setup is rolled back and latched until the next session.
+- Config: `wired_firewall=1` (default; it only acts when `wired=1`), `wired_firewall_ipv4=0`, `wired_firewall_ip6tables=` (optional absolute path). `carplayd --compat` adds a `firewall` line: `@ok` with the path and the `INPUT/OUTPUT` policies (from a read-only `ip6tables -S`), `@warn` if the binary is missing, the listing fails (not root), or `wired_firewall=0` with `wired=1`, and a note if `ENTRYCARPLAY_*` chains are already present. If `0x4301` is sent while the hole is not open yet, carplayd logs a warning.
+
+**HmiMain3D core dump (Visit 5, CoreDump slot 17, `core.HmiMain3D.243.gz`) — analysed read-only with gdb (multi-arch) against the private sysroot:**
+- Signal `SIGABRT` with `si_code = SI_USER` and `si_pid = 266`: the abort was **sent by another process** with `kill()`. It was not raised by HmiMain3D itself (no `abort()`/assert frame) and it was not a fault (no `SIGSEGV`/`SIGBUS`).
+- The reported thread (LWP 243, the main thread) was sleeping in `nanosleep()` called from `libhmibase.so` `threadSleep()` with a 1 s timespec, i.e. inside an ordinary wait loop. All 29 threads were blocked in syscalls (`futex` condition waits in `bmw::Looper::run` / `CHmiTimerSource::run`, `poll`/`select` in glib / `COSSocket::select`, `accept`, `read`, `nanosleep`). None was running user code.
+- Our plugin `/opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay` was mapped (`0x57605000–0x5761a000`), but **no thread's registers or stack contained a return address inside it** (scanned the top 32 KiB of every thread stack and the whole main-thread stack). The same holds for `libEntryAad.so`.
+- PID 266 lies in the range of BMW's early-boot supervisors (in other boots `SystemManager`, `NORDataHandler` and `ResetManager --MWD-threshold=10` started at PIDs 269–276). Together with the CoreDump slot being owned by ResetManager, this points to a lifecycle/watchdog supervisor that aborted HmiMain3D on purpose to get a core, e.g. after a heartbeat or shutdown timeout. Which one could not be determined from the core alone.
+- **Conclusion:** our plugin was not executing and is not implicated. No code change is needed. Visit 8 should list `/var/local/data/ResetMgr/CoreDump/` before and after the session so any new slot can be correlated with our timeline.
+
+**Visit 8 Runbook (English):** package `carplay-visit.tar.gz` (visit-8 build; check `SHA256SUMS` and `BUILD_INFO.txt` first).
+1. **Pre-checks (read-only):**
+   ```sh
+   df -h .
+   tar -xzf carplay-visit.tar.gz && (cd carplay-visit && sha256sum -c SHA256SUMS)
+   scp -r carplay-visit/install-root carplay-visit/deploy carplay-visit/probe root@169.254.1.0:/tmp/carplay-stage
+   ssh root@169.254.1.0 '
+     cat /etc/version; uname -r; grep " / " /proc/mounts; df -h /var/local /tmp /run
+     ls -la /etc/udev/rules.d/99-ipod* /run/entry-carplayd-usbcfg-hold 2>/dev/null || true
+     ls -la /var/local/data/ResetMgr/CoreDump/ 2>/dev/null
+     ls -la /usr/sbin/ip6tables /sbin/ip6tables /usr/bin/ip6tables 2>/dev/null
+     ip6tables -S; ip6tables -L -v -n
+     iptables -S | head -5
+     command -v tcpdump || echo "tcpdump: absent"
+   ' > v8_pre.txt
+   ```
+   Expected: `-P INPUT DROP`, `-P OUTPUT DROP`, no `ENTRYCARPLAY_*` chains.
+2. **Uninstall the Visit 7 build (dry-run first):**
+   ```sh
+   ssh root@169.254.1.0 '
+     sh /var/local/data/CarPlay/.install-backup/uninstall.sh --dry-run &&
+     sh /var/local/data/CarPlay/.install-backup/uninstall.sh
+   '
+   ```
+3. **Install the Visit 8 build (dry-run first), then reboot:**
+   ```sh
+   ssh root@169.254.1.0 '
+     sh /tmp/carplay-stage/deploy/install.sh --stage /tmp/carplay-stage/install-root --mode safe --dry-run &&
+     sh /tmp/carplay-stage/deploy/install.sh --stage /tmp/carplay-stage/install-root --mode safe &&
+     systemctl reboot
+   '
+   ```
+   Wait ~3 minutes; re-upload `probe/` if `/tmp/carplay-stage` was wiped.
+4. **Configure `wired=1` + MFi + DDP handoff and run the compat check:**
+   ```sh
+   ssh root@169.254.1.0 '
+     cp -p /var/local/data/CarPlay/carplay.conf /var/local/data/CarPlay/carplay.conf.bak
+     cat > /var/local/data/CarPlay/carplay.conf <<EOF
+   enabled=1
+   wireless=0
+   wired=1
+   detach_usbfs_driver=0
+   ddp_handoff=1
+   ddp_restore=reboot_prompt
+   mfi_i2c=/dev/i2c-0:0x10
+   usb_cfg_hold=1
+   usb_sysfs_config_fallback=0
+   wired_firewall=1
+   EOF
+     LD_LIBRARY_PATH=/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib XDG_RUNTIME_DIR=/run/system/0 \
+       /opt/carplay/carplayd --compat --wired | tee /tmp/v8_compat.txt
+   '
+   ```
+   Require `@ok|firewall|ip6tables=/... policy INPUT=DROP OUTPUT=DROP; carplayd inserts ENTRYCARPLAY_IN/ENTRYCARPLAY_OUT ...` and `@ok|udev_usbcfg|...`. If `firewall` is `@warn`, stop and send the line back.
+5. **Captures (two SSH sessions, both bounded):**
+   - Session A: `ssh root@169.254.1.0 'sh /tmp/carplay-stage/probe/usb_revert_probe.sh --duration 240 --out-dir /tmp/v8_revert'`
+   - Session B, only if `tcpdump` exists (bounded by count and time; stop it with Ctrl-C at the latest when the probe ends):
+     `ssh root@169.254.1.0 'timeout 240 tcpdump -i carplay0 -n -s 256 -c 5000 -w /tmp/v8_carplay0.pcap'` (without `timeout`: `tcpdump ... -c 5000` and Ctrl-C after 4 minutes). `carplay0` only exists while a session is up, so start it right after `tap: TAP carplay0 up` appears, or simply retry it.
+6. **Plug iPhone + Start CarPlay** (Media -> Start Apple CarPlay; tap Trust if prompted). Watch read-only: `ssh root@169.254.1.0 'tail -f /tmp/entry-carplay-service.log'`. Expected sequence: `firewall: opening ACCEPT hole on carplay0` -> `firewall: exec /usr/sbin/ip6tables -I INPUT 1 -j ENTRYCARPLAY_IN` / `rc=0` ... -> `firewall: ACCEPT hole open` **before** `wired 0x4301 CarPlayStartSession sent`, then AirPlay `/info` / pair-verify on TCP 7000.
+7. **Mid-session snapshot** (while `wired_waiting_airplay` or the AirPlay session is active):
+   ```sh
+   ssh root@169.254.1.0 '
+     date; cat /tmp/entry-carplayd-state 2>/dev/null
+     ip -6 addr show dev carplay0; grep carplay0 /proc/net/dev
+     ip6tables -S; ip6tables -L -v -n
+     cat /proc/net/tcp6 /proc/net/udp6
+   ' > v8_mid.txt
+   ```
+   Decision tree: (a) `ENTRYCARPLAY_IN/OUT` counters rising and carplay0 RX > 0 means the phone talks; look for AirPlay lines in the log. (b) TX > 0 but RX = 0 means the hole works and the phone is still silent; check `usb-bridge: session counters` (`ncm_rx_ntbs=0` = the phone sends nothing on CDC-NCM; `ncm_rx_ntbs>0` with `tap_write_frames=0` = our NCM decode/TAP path drops frames) and the pcap. (c) `firewall: ... rc=` non-zero or `opening the ACCEPT hole failed` means you should send the log lines back.
+8. **Pull logs:**
+   ```sh
+   scp root@169.254.1.0:/tmp/v8_revert.tar.gz root@169.254.1.0:/tmp/entry-carplay-service.log root@169.254.1.0:/var/local/data/CarPlay/app.log root@169.254.1.0:/tmp/v8_compat.txt .
+   scp root@169.254.1.0:/tmp/v8_carplay0.pcap . 2>/dev/null || true
+   ```
+9. **Stop and verify our rules are gone:** select Stop in the CarPlay menu (or `touch /tmp/entry-carplay-service/STOP`), wait ~5 s, then:
+   ```sh
+   ssh root@169.254.1.0 '
+     pidof carplayd || echo "carplayd stopped"
+     ip6tables -S | grep -c ENTRYCARPLAY || true
+     ip6tables -S
+   ' > v8_post_stop.txt
+   ```
+   Expect `0` ENTRYCARPLAY lines and the same rule set as in `v8_pre.txt`. If anything is left: `/opt/carplay/carplayd --firewall-cleanup` (bounded, removes only our chains) and save its output.
+10. **Uninstall / revert and reboot** (restores DDPServer / BT audio):
+    ```sh
+    ssh root@169.254.1.0 '
+      mv /var/local/data/CarPlay/carplay.conf.bak /var/local/data/CarPlay/carplay.conf
+      sh /var/local/data/CarPlay/.install-backup/uninstall.sh --dry-run &&
+      sh /var/local/data/CarPlay/.install-backup/uninstall.sh
+      ip6tables -S | grep ENTRYCARPLAY || echo "no ENTRYCARPLAY rules"
+      ls -la /var/local/data/ResetMgr/CoreDump/
+      systemctl reboot
+    '
+    ```
+    After reboot, check that `/` is `ro`, `/run/entry-carplayd-usbcfg-hold` is absent, and `ip6tables -S` matches `v8_pre.txt`.

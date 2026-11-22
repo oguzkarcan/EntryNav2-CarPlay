@@ -42,6 +42,7 @@
 #include "carplay/platform/usb_host.hpp"
 #include "carplay/platform/wifi_ap.hpp"
 #include "carplay/platform/wifi_link.hpp"
+#include "carplay/platform/wired_firewall.hpp"
 
 namespace carplay {
 namespace platform {
@@ -161,6 +162,9 @@ struct CarPlayConnectivityConfig {
     UsbHostConfig usb_host_config;
     TapConfig tap_config;
     UsbCarPlayBridgeConfig usb_bridge_config;
+    /// Scoped ip6tables ACCEPT hole for the wired TAP (Visit 7; `wired_firewall`, enabled by
+    /// carplay.conf when wired=1). interface_name follows tap_config.interface_name.
+    WiredFirewallConfig wired_firewall_config;
 
     CarPlayConnectivityConfig();
 };
@@ -181,6 +185,7 @@ public:
     void setRfcommSocketOpsForTest(BtSocketOps* ops);
     void setUsbHostForTest(UsbHostInterface* usb);
     void setTapPortForTest(TapPortInterface* tap);
+    void setFirewallExecOpsForTest(FirewallExecOps* ops);
 
     WifiAp& wifiAp() { return wifi_ap_; }
     const WifiAp& wifiAp() const { return wifi_ap_; }
@@ -218,6 +223,7 @@ public:
     const iap2::Session* wirelessIap2Session() const { return wireless_iap2_session_; }
     const iap2::Session* wiredIap2Session() const { return wired_iap2_session_; }
     const UsbCarPlayBridge* usbBridge() const { return usb_bridge_; }
+    const WiredFirewall* wiredFirewall() const { return wired_firewall_; }
     const BtTransport* btTransport() const { return bt_transport_; }
 
     uint64_t rejectedConcurrentAttempts() const { return rejected_concurrent_attempts_; }
@@ -490,6 +496,8 @@ private:
     UsbCarPlayBridge* usb_bridge_;
     UsbBridgeSessionAdapter usb_adapter_;
     iap2::Session* wired_iap2_session_;
+    FirewallExecOps* firewall_ops_override_;
+    WiredFirewall* wired_firewall_;
 
     ConnectivityState state_;
     ActiveTransportMode active_mode_;

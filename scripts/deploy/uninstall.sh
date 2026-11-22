@@ -233,6 +233,54 @@ if [ -e "$USBCFG_HOLD_FLAG" ]; then
     [ "$DRY_RUN" -eq 1 ] || rm -f "$USBCFG_HOLD_FLAG"
 fi
 
+# Wired CarPlay netfilter hole: carplayd removes its ENTRYCARPLAY_IN/OUT chains (and the single
+# jump to each from INPUT/OUTPUT) on exit; this covers a crash. Only our chains are touched, BMW
+# chains and policies never. Live root only (CARPLAY_IP6TABLES / CARPLAY_IPTABLES select a binary
+# explicitly, e.g. a fake for tests). Netfilter rules are not persistent across reboots anyway.
+FW_BINS=""
+if [ -n "${CARPLAY_IP6TABLES:-}${CARPLAY_IPTABLES:-}" ]; then
+    FW_BINS="${CARPLAY_IP6TABLES:-} ${CARPLAY_IPTABLES:-}"
+elif [ "$IS_LIVE_ROOT" -eq 1 ]; then
+    for _fw_name in ip6tables iptables; do
+        for _fw_dir in /usr/sbin /sbin /usr/bin; do
+            if [ -x "$_fw_dir/$_fw_name" ]; then
+                FW_BINS="$FW_BINS $_fw_dir/$_fw_name"
+                break
+            fi
+        done
+    done
+fi
+fw_cleanup_one() {
+    _fwb=$1
+    [ -n "$_fwb" ] && [ -x "$_fwb" ] || return 0
+    if ! "$_fwb" -S 2>/dev/null | grep -Eq -- '^-N ENTRYCARPLAY_(IN|OUT)$'; then
+        log_act "$_fwb: no ENTRYCARPLAY_IN/OUT chains"
+        return 0
+    fi
+    for _fw_pair in INPUT:ENTRYCARPLAY_IN OUTPUT:ENTRYCARPLAY_OUT; do
+        _fw_base=${_fw_pair%%:*}
+        _fw_chain=${_fw_pair#*:}
+        _fw_n=0
+        while [ "$_fw_n" -lt 8 ]; do
+            log_act "$_fwb -D $_fw_base -j $_fw_chain"
+            [ "$DRY_RUN" -eq 0 ] || break
+            "$_fwb" -D "$_fw_base" -j "$_fw_chain" 2>/dev/null || break
+            _fw_n=$((_fw_n + 1))
+        done
+    done
+    for _fw_chain in ENTRYCARPLAY_IN ENTRYCARPLAY_OUT; do
+        log_act "$_fwb -F $_fw_chain; $_fwb -X $_fw_chain"
+        if [ "$DRY_RUN" -eq 0 ]; then
+            "$_fwb" -F "$_fw_chain" 2>/dev/null || true
+            "$_fwb" -X "$_fw_chain" 2>/dev/null ||
+                echo "uninstall.sh: WARNING: $_fwb -X $_fw_chain failed; reboot clears it" >&2
+        fi
+    done
+}
+for _fwb in $FW_BINS; do
+    fw_cleanup_one "$_fwb"
+done
+
 if [ "$UDEV_RULE_REMOVED" -eq 1 ]; then
     if [ "$IS_LIVE_ROOT" -eq 1 ]; then
         log_act "udevadm control --reload-rules (non-fatal)"
