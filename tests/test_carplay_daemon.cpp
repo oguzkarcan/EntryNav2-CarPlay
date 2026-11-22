@@ -19,6 +19,11 @@
 #include "carplay/platform/evo_process.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/hold_machine.hpp"
+#include "carplay/platform/sched_policy.hpp"
+
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include "carplay/platform/net_compat.hpp"
 #include "carplay/platform/peek_timing.hpp"
 #include "carplay/platform/service_contract.hpp"
@@ -2523,6 +2528,29 @@ TEST_CASE(pluginShowsDdpRebootPromptWhenMarkerPresent) {
 }
 
 }  // namespace
+
+TEST_CASE(schedPolicyNeverRealtime) {
+    // carplayd must never run SCHED_FIFO/RR (visit 5 RT throttling); the host test runner is
+    // SCHED_OTHER, so normalization is a no-op that still reports the policy.
+    const plat::SchedPolicyReport r = plat::normalizeProcessScheduling();
+#ifdef __linux__
+    CHECK(r.policy >= 0);
+    CHECK(!plat::isRealtimeSchedPolicy(r.policy));
+    CHECK(!r.reset_attempted);
+    CHECK(plat::isRealtimeSchedPolicy(SCHED_FIFO));
+    CHECK(plat::isRealtimeSchedPolicy(SCHED_RR));
+    CHECK(!plat::isRealtimeSchedPolicy(SCHED_OTHER));
+    CHECK_EQ(std::string("SCHED_FIFO"), std::string(plat::schedPolicyName(SCHED_FIFO)));
+#endif
+    const std::string text = plat::formatSchedPolicyReport(r);
+    CHECK(text.find("inherited ") == 0U);
+    plat::SchedPolicyReport fake;
+    fake.policy = 1;
+    fake.was_realtime = true;
+    fake.reset_attempted = true;
+    fake.reset_ok = true;
+    CHECK(plat::formatSchedPolicyReport(fake).find("reset to SCHED_OTHER") != std::string::npos);
+}
 
 int main(int argc, char** argv) {
     if (argc > 0 && argv != NULL && argv[0] != NULL) {

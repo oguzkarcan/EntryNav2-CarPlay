@@ -114,8 +114,22 @@ enum UsbClaimStatus {
     kUsbClaimOk = 0,
     kUsbClaimBusyUserspace = 1,  // Held by another userspace process ("usbfs", e.g. MediaPlayer/CARPLAY) or EBUSY
     kUsbClaimBusyKernel = 2,     // Held by a kernel driver and detach is disabled/failed
-    kUsbClaimError = 3
+    kUsbClaimError = 3,
+    /// USBDEVFS_SETCONFIGURATION returned 0 (and the device may even answer the new value to a
+    /// raw GET_CONFIGURATION), but the kernel's own view (sysfs bConfigurationValue + interface
+    /// directories) never showed the target configuration, or it was reverted shortly after.
+    kUsbClaimConfigNotApplied = 4
 };
+
+/// Outcome of comparing the kernel's view of the active configuration with a target value.
+enum UsbKernelConfigResult {
+    kKernelConfigUnavailable = 0,  // sysfs path unknown/unreadable: kernel view cannot be checked
+    kKernelConfigApplied = 1,      // bConfigurationValue == target, all target interfaces present, stable
+    kKernelConfigNotApplied = 2,   // target never appeared within the bounded wait
+    kKernelConfigReverted = 3      // target appeared, then changed back within the stability window
+};
+
+const char* usbKernelConfigResultName(UsbKernelConfigResult r);
 
 struct UsbUrbSubmit {
     uint8_t endpoint;
@@ -198,6 +212,37 @@ public:
 
     virtual UsbReapStatus reapUrb(SocketHandle fd, UsbUrbCompletion& out) = 0;
     virtual bool discardUrb(SocketHandle fd, uintptr_t os_token) = 0;
+
+    // ---- Kernel (sysfs) view of the device. Non-pure: the defaults do real file I/O on
+    // `sysfs_path` (e.g. /sys/bus/usb/devices/3-1, or a temp tree in tests) so existing fakes keep
+    // working; fakes may override them to simulate a kernel that ignores or reverts a switch.
+
+    /// Reads `<sysfs_path>/bConfigurationValue` (empty file = unconfigured = 0).
+    virtual bool readKernelConfiguration(const std::string& sysfs_path, uint8_t& value_out);
+    /// Lists interface directories `<port>:<cfg>.<ifno>` below `sysfs_path` (sorted).
+    virtual bool listKernelInterfaces(const std::string& sysfs_path,
+                                      std::vector<std::string>& names_out);
+    /// Reads idVendor/idProduct/busnum/devnum from `sysfs_path`.
+    virtual bool readKernelDeviceIdentity(const std::string& sysfs_path,
+                                          uint16_t& vendor_out,
+                                          uint16_t& product_out,
+                                          uint8_t& bus_out,
+                                          uint8_t& dev_out);
+    /// Writes `value` to `<sysfs_path>/bConfigurationValue` (kernel usb_set_configuration()).
+    virtual bool writeKernelConfiguration(const std::string& sysfs_path, uint8_t value);
+    /// Lists "pid:comm" of other processes holding `dev_path` open (bounded /proc scan).
+    virtual void listDeviceNodeHolders(const std::string& dev_path,
+                                       std::vector<std::string>& holders_out);
+    /// Bounded sleep used between kernel-view polls (poll()-based, never a busy spin).
+    virtual void sleepForMs(uint32_t ms);
+
+protected:
+    int sysfs_errno_;
+
+public:
+    UsbDevfsInterface() : sysfs_errno_(0) {}
+    /// errno of the last failing sysfs helper above (0 when it succeeded).
+    int lastSysfsErrno() const { return sysfs_errno_; }
 };
 
 /// Real Linux sysfs + usbfs implementation. Fails cleanly on non-Linux hosts.
@@ -341,6 +386,15 @@ struct UsbHostConfig {
     size_t claim_max_retries;
     uint32_t claim_retry_delay_ms;
 
+    // Kernel-view verification of SET_CONFIGURATION (visit 5: the raw device GET_CONFIGURATION
+    // said 6 while sysfs bConfigurationValue stayed / went back to 2).
+    uint32_t config_verify_timeout_ms;  // max wait for sysfs to show the target after the ioctl
+    uint32_t config_stable_ms;          // target must stay in sysfs this long (revert detector)
+    uint32_t config_poll_step_ms;       // poll() sleep between sysfs samples
+    bool sysfs_config_fallback;         // conf `usb_sysfs_config_fallback` (default 1)
+    uint32_t sysfs_config_wait_ms;      // max wait for `<port>:<cfg>.*` after the sysfs write
+    bool sysfs_fallback_require_root;   // refuse the sysfs write unless euid == 0 (tests: false)
+
     UsbHostConfig()
         : sysfs_devices_root("/sys/bus/usb/devices"),
           dev_usb_root("/dev/bus/usb"),
@@ -352,7 +406,13 @@ struct UsbHostConfig {
           set_config_max_retries(5U),
           set_config_retry_delay_ms(50U),
           claim_max_retries(3U),
-          claim_retry_delay_ms(20U) {}
+          claim_retry_delay_ms(20U),
+          config_verify_timeout_ms(500U),
+          config_stable_ms(750U),
+          config_poll_step_ms(25U),
+          sysfs_config_fallback(true),
+          sysfs_config_wait_ms(1500U),
+          sysfs_fallback_require_root(true) {}
 };
 
 class UsbHost : public UsbHostInterface, public IoHandler, public TimerHandler {
@@ -449,6 +509,20 @@ private:
     };
 
     void handleUnexpectedDisconnect();
+    /// Polls the kernel view (bounded) until `target` is active with all its interfaces, then
+    /// checks it stays for config_stable_ms. Fills `observed_out` / `ifaces_out` with the last sample.
+    UsbKernelConfigResult waitForKernelConfiguration(uint8_t target,
+                                                     uint32_t wait_ms,
+                                                     uint8_t& observed_out,
+                                                     std::string& ifaces_out,
+                                                     uint32_t& elapsed_ms_out);
+    bool kernelShowsConfiguration(uint8_t target, uint8_t& observed_out, std::string& ifaces_out,
+                                  bool& readable_out);
+    /// Writes the target to sysfs bConfigurationValue after verifying the path is our Apple device.
+    bool trySysfsConfigFallback(uint8_t target, uint8_t active_cfg);
+    void logDeviceNodeHolders(const char* context);
+    /// After an ENOENT on claim/control/URB, logs whether the kernel config changed under us.
+    void logKernelConfigAfterEnoent(const char* context);
     bool tryOpenCandidate(const UsbDeviceInfo& candidate);
     bool isIgnoredDevice(const UsbDeviceInfo& candidate) const;
     void forgetGoneIgnored(const std::vector<UsbDeviceInfo>& present);

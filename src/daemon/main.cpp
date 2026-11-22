@@ -19,6 +19,7 @@
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/net_compat.hpp"
 #include "carplay/platform/safe_mode.hpp"
+#include "carplay/platform/sched_policy.hpp"
 #include "carplay/platform/service_contract.hpp"
 
 namespace {
@@ -327,6 +328,19 @@ int main(int argc, char** argv) {
         fwrite(text.data(), 1U, text.size(), stdout);
         fflush(stdout);
         return report.exitCode();
+    }
+
+    // 0. Never run real-time: drop an RT policy inherited from the spawning HMI thread before any
+    //    worker thread exists (visit 5 RT throttling; carplayd is poll()/reactor driven).
+    {
+        const carplay::platform::SchedPolicyReport sched =
+            carplay::platform::normalizeProcessScheduling();
+        const std::string text = carplay::platform::formatSchedPolicyReport(sched);
+        if (sched.was_realtime) {
+            CARPLAY_LOG_WARN("daemon", "scheduling: %s", text.c_str());
+        } else {
+            CARPLAY_LOG_INFO("daemon", "scheduling: %s", text.c_str());
+        }
     }
 
     // 1. Load persistent configuration file (defaults: wireless=false, wired=false).

@@ -27,6 +27,8 @@ struct DaemonFileConfig {
     bool wireless;
     bool wired;
     bool detach_usbfs_driver;
+    bool usb_sysfs_config_fallback;   // `usb_sysfs_config_fallback` (default 1)
+    uint32_t usb_config_stable_ms;    // `usb_config_stable_ms` (0..5000, default 750)
 
     bool has_control_port;
     uint16_t control_port;
@@ -56,6 +58,8 @@ struct DaemonFileConfig {
           wireless(false),
           wired(false),
           detach_usbfs_driver(false),
+          usb_sysfs_config_fallback(true),
+          usb_config_stable_ms(750U),
           has_control_port(false),
           control_port(7000U),
           has_width(false),

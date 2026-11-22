@@ -336,6 +336,13 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
                     << "' and kernel detach is disabled; leaving device alone";
                 reportError(oss.str());
                 usb_->ignoreCurrentDevice();
+            } else if (cfg_status == kUsbClaimConfigNotApplied) {
+                oss << "USB SET_CONFIGURATION("
+                    << static_cast<unsigned>(selection_.configuration_value)
+                    << ") not applied by the kernel (sysfs bConfigurationValue did not stay at "
+                    << static_cast<unsigned>(selection_.configuration_value)
+                    << "; see usb log for the kernel/device views)";
+                reportError(oss.str());
             } else {
                 oss << "USB SET_CONFIGURATION("
                     << static_cast<unsigned>(selection_.configuration_value) << ") failed";
@@ -398,6 +405,7 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
     consecutive_urb_errors_ = 0;
     iap2_out_inflight_ = 0;
     usbmux_out_inflight_ = 0;
+    usbmux_out_inflight_sizes_.clear();
     ncm_out_inflight_ = 0;
     ncm_out_ready_ = false;
     ncm_out_not_ready_logged_ = false;
@@ -842,6 +850,16 @@ void UsbCarPlayBridge::onUsbUrbComplete(uint64_t urb_id,
         if (usbmux_out_inflight_ > 0U) {
             --usbmux_out_inflight_;
         }
+        if (!usbmux_out_inflight_sizes_.empty()) {
+            const size_t sent = usbmux_out_inflight_sizes_.front();
+            usbmux_out_inflight_sizes_.pop_front();
+            if (status == 0 && usbmux_session_active_) {
+                usbmux_session_.noteUsbTxCompleted(sent);
+                if (session_gen_ != my_gen || !usbmux_session_active_) {
+                    return;
+                }
+            }
+        }
         if (session_gen_ == my_gen && usbmux_session_active_) {
             pumpUsbmuxOut();
         }
@@ -950,6 +968,7 @@ void UsbCarPlayBridge::teardownDevice(bool notify_listener, bool close_usb) {
     iap2_out_inflight_ = 0;
     iap2_tx_queue_.clear();
     usbmux_out_inflight_ = 0;
+    usbmux_out_inflight_sizes_.clear();
     usbmux_tx_queue_.clear();
     ncm_out_inflight_ = 0;
     ncm_out_ready_ = false;
@@ -1022,6 +1041,7 @@ void UsbCarPlayBridge::pumpUsbmuxOut() {
             return;
         }
         ++usbmux_out_inflight_;
+        usbmux_out_inflight_sizes_.push_back(chunk.size());
     }
 }
 

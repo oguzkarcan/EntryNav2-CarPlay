@@ -141,6 +141,18 @@ bool loadDaemonConfigFile(const std::string& path,
                 return false;
             }
             out.detach_usbfs_driver = b;
+        } else if (key == "usb_sysfs_config_fallback") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for usb_sysfs_config_fallback";
+                return false;
+            }
+            out.usb_sysfs_config_fallback = b;
+        } else if (key == "usb_config_stable_ms") {
+            if (!parseUintRange(val, 0UL, 5000UL, u)) {
+                error_out = path + ": invalid usb_config_stable_ms (0..5000)";
+                return false;
+            }
+            out.usb_config_stable_ms = static_cast<uint32_t>(u);
         } else if (key == "port") {
             if (!parseUintRange(val, 1UL, 65535UL, u)) {
                 error_out = path + ": invalid port";
@@ -255,6 +267,9 @@ void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig
     daemon_cfg.connectivity_config.enable_wired = file_cfg.wired;
     daemon_cfg.connectivity_config.usb_host_config.detach_usbfs_driver = file_cfg.detach_usbfs_driver;
     daemon_cfg.connectivity_config.usb_bridge_config.detach_usbfs_driver = file_cfg.detach_usbfs_driver;
+    daemon_cfg.connectivity_config.usb_host_config.sysfs_config_fallback =
+        file_cfg.usb_sysfs_config_fallback;
+    daemon_cfg.connectivity_config.usb_host_config.config_stable_ms = file_cfg.usb_config_stable_ms;
     if (file_cfg.has_control_port) {
         daemon_cfg.control_port = file_cfg.control_port;
     }

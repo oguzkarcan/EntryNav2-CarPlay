@@ -101,8 +101,16 @@ public:
                WiredUsbmuxListener* listener);
     void stop();
 
+    /// Bytes from a *completed* USBMUX Bulk IN URB (status 0). Only these can make the session
+    /// "ready": the VERSION reply must arrive here before lockdownd is contacted.
     void feedUsbRx(const uint8_t* data, size_t len);
+    /// Called by the bridge when a USBMUX Bulk OUT URB completed successfully (byte accounting).
+    void noteUsbTxCompleted(size_t len);
     bool writeCarkit(const uint8_t* data, size_t len);
+
+    uint64_t usbRxBytes() const { return usb_rx_bytes_; }
+    uint64_t usbTxQueuedBytes() const { return usb_tx_queued_bytes_; }
+    uint64_t usbTxCompletedBytes() const { return usb_tx_completed_bytes_; }
 
     State state() const { return state_; }
     bool isReady() const { return state_ == kReady; }
@@ -207,6 +215,11 @@ private:
     bool have_pending_pair_record_;
     bool repaired_stale_record_;
     bool trust_prompt_active_;
+
+    uint64_t usb_rx_bytes_;
+    uint64_t usb_tx_queued_bytes_;
+    uint64_t usb_tx_completed_bytes_;
+    uint32_t usb_rx_chunks_;
 
     TimerBridge timer_bridge_;
     uint32_t step_timer_id_;

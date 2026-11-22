@@ -1887,6 +1887,81 @@ TEST_CASE(wiredUsbmuxLockdownStateMachine) {
     removeTempDirFile(tmp_dir, kLockdownPairingsFileName);
 }
 
+TEST_CASE(wiredUsbmuxReadyOnlyAfterBulkInVersionReply) {
+    g_fake_clock_ns = 1000000000LL;
+    Reactor reactor(&fakeClockNs);
+    REQUIRE(reactor.init());
+
+    // 1. VERSION request queued, but no Bulk IN bytes yet: never "ready", lockdownd untouched,
+    //    and Bulk OUT completions alone never advance the handshake.
+    {
+        FakeIphoneMuxPeer peer;
+        MockCryptoProvider crypto;
+        DeterministicRandom rng;
+        int tls_instances = 0;
+        WiredUsbmuxSession session;
+        session.setCryptoProviderForTest(&crypto);
+        session.setTlsSessionFactoryForTest(&createMockTlsSession, &tls_instances);
+        session.setRandomSourceForTest(&rng);
+        WiredUsbmuxConfig cfg;
+        cfg.mux_handshake_timeout_ms = 3000;
+        SessionProbeListener probe(peer);
+        REQUIRE(session.start(reactor, cfg, &probe));
+
+        CHECK_EQ(WiredUsbmuxSession::kMuxHandshake, session.state());
+        CHECK_EQ(static_cast<uint64_t>(usbmux::kVersionMessageBytes), session.usbTxQueuedBytes());
+        CHECK_EQ(0U, session.usbRxBytes());
+        session.noteUsbTxCompleted(usbmux::kVersionMessageBytes);
+        CHECK_EQ(static_cast<uint64_t>(usbmux::kVersionMessageBytes), session.usbTxCompletedBytes());
+        g_fake_clock_ns += 1000LL * 1000000LL;
+        reactor.runOnce(0);
+        CHECK_EQ(WiredUsbmuxSession::kMuxHandshake, session.state());
+        CHECK_EQ(0U, static_cast<unsigned>(peer.lockdown_port));
+        REQUIRE(!peer.rx_to_host.empty());  // the fake iPhone has a VERSION reply pending
+
+        // A non-VERSION frame on Bulk IN is not a VERSION reply either.
+        const std::vector<uint8_t> stale = buildMuxTcpSegment(
+            usbmux::kRxMagic, 0U, 0U, 999U, 1234U, 1U, 1U, usbmux::kTcpPsh,
+            std::vector<uint8_t>(3U, 0xaaU));
+        session.feedUsbRx(&stale[0], stale.size());
+        CHECK_EQ(WiredUsbmuxSession::kMuxHandshake, session.state());
+        CHECK_EQ(static_cast<uint64_t>(stale.size()), session.usbRxBytes());
+
+        // Deliver the real VERSION reply over Bulk IN -> handshake completes, lockdownd SYN sent.
+        const std::vector<uint8_t> reply = peer.rx_to_host;
+        peer.rx_to_host.clear();
+        session.feedUsbRx(&reply[0], reply.size());
+        CHECK(session.state() != WiredUsbmuxSession::kMuxHandshake);
+        CHECK(session.state() != WiredUsbmuxSession::kFailed);
+        CHECK(session.usbRxBytes() >= static_cast<uint64_t>(stale.size() + reply.size()));
+        CHECK(peer.lockdown_port != 0U);
+        session.stop();
+    }
+
+    // 2. No VERSION reply at all -> bounded handshake timeout, never ready.
+    {
+        FakeIphoneMuxPeer peer;
+        MockCryptoProvider crypto;
+        DeterministicRandom rng;
+        int tls_instances = 0;
+        WiredUsbmuxSession session;
+        session.setCryptoProviderForTest(&crypto);
+        session.setTlsSessionFactoryForTest(&createMockTlsSession, &tls_instances);
+        session.setRandomSourceForTest(&rng);
+        WiredUsbmuxConfig cfg;
+        cfg.mux_handshake_timeout_ms = 500;
+        SessionProbeListener probe(peer);
+        REQUIRE(session.start(reactor, cfg, &probe));
+        g_fake_clock_ns += 600LL * 1000000LL;
+        reactor.runOnce(0);
+        CHECK_EQ(WiredUsbmuxSession::kFailed, session.state());
+        REQUIRE(probe.errors.size() == 1U);
+        CHECK(probe.errors[0].find("MUX_HANDSHAKE") != std::string::npos);
+        CHECK_EQ(0U, session.usbRxBytes());
+        session.stop();
+    }
+}
+
 TEST_CASE(wiredUsbmuxEndToEndFakeIphone) {
     g_fake_clock_ns = 1000000000LL;
     Reactor reactor(&fakeClockNs);

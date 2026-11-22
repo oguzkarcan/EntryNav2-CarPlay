@@ -1106,6 +1106,35 @@ struct RecordingTapListener : public TapListener {
     int errors;
 };
 
+// Synthetic 2-config Apple device:
+//   Config 2 (active): Audio/HID interfaces 0, 1, 2
+//   Config 6 (target): USBMUX iface 1 + CDC-NCM ifaces 3, 4
+std::vector<uint8_t> buildApple2And6ConfigBlob() {
+    std::vector<uint8_t> cfg2_body;
+    for (uint8_t ifno = 0U; ifno < 3U; ++ifno) {
+        cfg2_body.push_back(9U); cfg2_body.push_back(4U); cfg2_body.push_back(ifno);
+        cfg2_body.push_back(0U); cfg2_body.push_back(0U);
+        cfg2_body.push_back(ifno < 2U ? 0x01U : 0x03U); cfg2_body.push_back(0U); cfg2_body.push_back(0U);
+        cfg2_body.push_back(0U);
+    }
+    std::vector<uint8_t> cfg2;
+    cfg2.push_back(9U); cfg2.push_back(2U);
+    pushU16Le(cfg2, static_cast<uint16_t>(9U + cfg2_body.size()));
+    cfg2.push_back(3U); cfg2.push_back(2U); cfg2.push_back(0U); cfg2.push_back(0x80U); cfg2.push_back(250U);
+    cfg2.insert(cfg2.end(), cfg2_body.begin(), cfg2_body.end());
+
+    const std::vector<uint8_t> cfg6_full = buildIos17UsbmuxNcmBlob(true);
+    // Replace the device descriptor's bNumConfigurations (1->2) and bConfigurationValue of cfg6 (5->6)
+    std::vector<uint8_t> cfg6(cfg6_full.begin() + 18U, cfg6_full.end());
+    cfg6[5] = 6U;
+
+    std::vector<uint8_t> blob(cfg6_full.begin(), cfg6_full.begin() + 18U);
+    blob[17] = 2U;
+    blob.insert(blob.end(), cfg2.begin(), cfg2.end());
+    blob.insert(blob.end(), cfg6.begin(), cfg6.end());
+    return blob;
+}
+
 #ifdef __linux__
 bool writeTempTextFile(const std::string& path, const std::string& txt) {
     FILE* f = std::fopen(path.c_str(), "w");
@@ -1992,31 +2021,7 @@ TEST_CASE(usbHostSwitchConfigurationDetachActiveDriversAndEbusyRetry) {
     Reactor reactor;
     REQUIRE(reactor.init());
 
-    // Build a synthetic 2-config Apple device:
-    //   Config 2 (active): Audio/HID interfaces 0, 1, 2
-    //   Config 6 (target): USBMUX iface 1 + CDC-NCM ifaces 3, 4
-    std::vector<uint8_t> cfg2_body;
-    for (uint8_t ifno = 0U; ifno < 3U; ++ifno) {
-        cfg2_body.push_back(9U); cfg2_body.push_back(4U); cfg2_body.push_back(ifno);
-        cfg2_body.push_back(0U); cfg2_body.push_back(0U);
-        cfg2_body.push_back(ifno < 2U ? 0x01U : 0x03U); cfg2_body.push_back(0U); cfg2_body.push_back(0U);
-        cfg2_body.push_back(0U);
-    }
-    std::vector<uint8_t> cfg2;
-    cfg2.push_back(9U); cfg2.push_back(2U);
-    pushU16Le(cfg2, static_cast<uint16_t>(9U + cfg2_body.size()));
-    cfg2.push_back(3U); cfg2.push_back(2U); cfg2.push_back(0U); cfg2.push_back(0x80U); cfg2.push_back(250U);
-    cfg2.insert(cfg2.end(), cfg2_body.begin(), cfg2_body.end());
-
-    const std::vector<uint8_t> cfg6_full = buildIos17UsbmuxNcmBlob(true);
-    // Replace the device descriptor's bNumConfigurations (1->2) and bConfigurationValue of cfg6 (5->6)
-    std::vector<uint8_t> cfg6(cfg6_full.begin() + 18U, cfg6_full.end());
-    cfg6[5] = 6U;
-
-    std::vector<uint8_t> blob(cfg6_full.begin(), cfg6_full.begin() + 18U);
-    blob[17] = 2U;
-    blob.insert(blob.end(), cfg2.begin(), cfg2.end());
-    blob.insert(blob.end(), cfg6.begin(), cfg6.end());
+    const std::vector<uint8_t> blob = buildApple2And6ConfigBlob();
 
     // 1. Apple device on cfg=2 with snd-usb-audio & usbhid bound + 2x EBUSY on SET_CONFIGURATION:
     //    detaches active config's interfaces (0, 1, 2), retries EBUSY, switches to cfg=6.
@@ -2284,6 +2289,411 @@ TEST_CASE(usbHostSwitchConfigurationDetachActiveDriversAndEbusyRetry) {
         CHECK(bl.errors.empty());
         bridge.stop();
     }
+}
+
+#ifdef __linux__
+namespace {
+
+// FakeUsbDevfs whose sysfs side is a real temp tree (default UsbDevfsInterface helpers read it)
+// and whose "kernel" can follow, ignore, or later revert a configuration change.
+class KernelViewUsbDevfs : public FakeUsbDevfs {
+public:
+    KernelViewUsbDevfs()
+        : kernel_follows_ioctl(false),
+          sysfs_write_applies(true),
+          revert_after_sleeps(-1),
+          revert_to(2U),
+          write_calls(0),
+          last_written(0U),
+          slept_ms(0U),
+          sleep_calls(0),
+          holder_scans(0),
+          armed_(false),
+          sleeps_since_apply_(0) {}
+
+    void kernelApply(uint8_t cfg) {
+        for (size_t i = 0; i < iface_dirs_.size(); ++i) {
+            rmdir(iface_dirs_[i].c_str());
+        }
+        iface_dirs_.clear();
+        char txt[8];
+        std::snprintf(txt, sizeof(txt), "%u\n", static_cast<unsigned>(cfg));
+        writeTempTextFile(dev_dir + "/bConfigurationValue", txt);
+        for (size_t c = 0; c < configs.size(); ++c) {
+            if (configs[c].configuration_value != cfg) {
+                continue;
+            }
+            for (size_t k = 0; k < configs[c].interfaces.size(); ++k) {
+                char name[64];
+                std::snprintf(name, sizeof(name), "%s/3-1:%u.%u", dev_dir.c_str(),
+                              static_cast<unsigned>(cfg),
+                              static_cast<unsigned>(configs[c].interfaces[k].number));
+                if (mkdir(name, 0700) == 0) {
+                    iface_dirs_.push_back(name);
+                }
+            }
+        }
+    }
+
+    void cleanupTree() {
+        for (size_t i = 0; i < iface_dirs_.size(); ++i) {
+            rmdir(iface_dirs_[i].c_str());
+        }
+        iface_dirs_.clear();
+    }
+
+    virtual bool setConfiguration(SocketHandle fd, uint8_t cfg) {
+        // The device always accepts (and then answers `cfg` to GET_CONFIGURATION) ...
+        const bool ok = FakeUsbDevfs::setConfiguration(fd, cfg);
+        // ... but the kernel's actconfig only follows when kernel_follows_ioctl is set.
+        if (ok && kernel_follows_ioctl) {
+            kernelApply(cfg);
+            armed_ = true;
+            sleeps_since_apply_ = 0;
+        }
+        return ok;
+    }
+
+    virtual bool writeKernelConfiguration(const std::string& path, uint8_t value) {
+        ++write_calls;
+        last_written = value;
+        written_path = path;
+        if (sysfs_write_applies) {
+            kernelApply(value);
+            present_info.configuration_value = value;
+            armed_ = true;
+            sleeps_since_apply_ = 0;
+        }
+        return true;
+    }
+
+    virtual void listDeviceNodeHolders(const std::string&, std::vector<std::string>& out) {
+        ++holder_scans;
+        out.clear();
+        out.push_back("609:vmostAuxInUSB");
+    }
+
+    virtual void sleepForMs(uint32_t ms) {
+        slept_ms += ms;
+        ++sleep_calls;
+        if (armed_ && revert_after_sleeps >= 0 && ++sleeps_since_apply_ >= revert_after_sleeps) {
+            // Another agent re-selects the iAP configuration through the kernel.
+            kernelApply(revert_to);
+            present_info.configuration_value = revert_to;
+            armed_ = false;
+        }
+    }
+
+    std::string dev_dir;
+    std::vector<usb::ConfigurationDescriptor> configs;
+    bool kernel_follows_ioctl;
+    bool sysfs_write_applies;
+    int revert_after_sleeps;
+    uint8_t revert_to;
+    int write_calls;
+    uint8_t last_written;
+    std::string written_path;
+    uint32_t slept_ms;
+    int sleep_calls;
+    int holder_scans;
+
+private:
+    bool armed_;
+    int sleeps_since_apply_;
+    std::vector<std::string> iface_dirs_;
+};
+
+struct KernelViewFixture {
+    std::string root;
+    std::string dev_dir;
+    std::vector<uint8_t> blob;
+    std::vector<usb::ConfigurationDescriptor> configs;
+    bool ok;
+
+    explicit KernelViewFixture(const char* vid_txt) : ok(false) {
+        char tmpl[] = "/tmp/carplay_kview_XXXXXX";
+        char* r = mkdtemp(tmpl);
+        if (r == NULL) {
+            return;
+        }
+        root = r;
+        dev_dir = root + "/3-1";
+        if (mkdir(dev_dir.c_str(), 0700) != 0) {
+            return;
+        }
+        blob = buildApple2And6ConfigBlob();
+        usb::DeviceDescriptor dd;
+        std::string err;
+        if (!usb::parseUsbfsDescriptors(&blob[0], blob.size(), dd, configs, &err)) {
+            return;
+        }
+        ok = writeTempTextFile(dev_dir + "/idVendor", std::string(vid_txt) + "\n") &&
+             writeTempTextFile(dev_dir + "/idProduct", "12a8\n") &&
+             writeTempTextFile(dev_dir + "/busnum", "3\n") &&
+             writeTempTextFile(dev_dir + "/devnum", "3\n");
+    }
+
+    void setup(KernelViewUsbDevfs& fake) {
+        fake.dev_dir = dev_dir;
+        fake.configs = configs;
+        fake.kernelApply(2U);
+        fake.present_info.sysfs_name = "3-1";
+        fake.present_info.sysfs_path = dev_dir;
+        fake.present_info.vendor_id = usb::kAppleVendorId;
+        fake.present_info.product_id = 0x12a8U;
+        fake.present_info.bus_num = 3U;
+        fake.present_info.dev_num = 3U;
+        fake.present_info.configuration_value = 2U;
+        fake.raw_descriptors = blob;
+        fake.device_present = true;
+    }
+
+    UsbHostConfig hostConfig(bool fallback) const {
+        UsbHostConfig cfg;
+        cfg.sysfs_devices_root = root;
+        cfg.hotplug_poll_ms = 0;
+        cfg.detach_kernel_driver = true;
+        cfg.set_config_max_retries = 2U;
+        cfg.set_config_retry_delay_ms = 0U;
+        cfg.config_verify_timeout_ms = 100U;
+        cfg.config_stable_ms = 100U;
+        cfg.config_poll_step_ms = 25U;
+        cfg.sysfs_config_fallback = fallback;
+        cfg.sysfs_config_wait_ms = 200U;
+        cfg.sysfs_fallback_require_root = false;
+        return cfg;
+    }
+
+    ~KernelViewFixture() {
+        if (root.empty()) {
+            return;
+        }
+        const char* files[] = {"idVendor", "idProduct", "busnum", "devnum", "bConfigurationValue"};
+        for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+            unlink((dev_dir + "/" + files[i]).c_str());
+        }
+        rmdir(dev_dir.c_str());
+        rmdir(root.c_str());
+    }
+};
+
+}  // namespace
+#endif
+
+TEST_CASE(usbHostSwitchVerifiesKernelSysfsViewAndFallback) {
+#ifdef __linux__
+    Reactor reactor;
+    REQUIRE(reactor.init());
+
+    // 0. Default sysfs helpers on a plain temp tree.
+    {
+        KernelViewFixture fx("05ac");
+        REQUIRE(fx.ok);
+        KernelViewUsbDevfs fake;
+        fx.setup(fake);
+        PosixUsbDevfs posix;
+        uint8_t v = 0U;
+        CHECK(posix.readKernelConfiguration(fx.dev_dir, v));
+        CHECK_EQ(2U, v);
+        std::vector<std::string> names;
+        CHECK(posix.listKernelInterfaces(fx.dev_dir, names));
+        REQUIRE(names.size() == 3U);
+        CHECK_EQ(std::string("3-1:2.0"), names[0]);
+        CHECK_EQ(std::string("3-1:2.2"), names[2]);
+        uint16_t vid = 0U, pid = 0U;
+        uint8_t bus = 0U, dev = 0U;
+        CHECK(posix.readKernelDeviceIdentity(fx.dev_dir, vid, pid, bus, dev));
+        CHECK_EQ(0x05acU, vid);
+        CHECK_EQ(3U, dev);
+        CHECK(!posix.readKernelConfiguration(fx.dev_dir + "/missing", v));
+        CHECK(posix.lastSysfsErrno() != 0);
+        CHECK(posix.writeKernelConfiguration(fx.dev_dir, 6U));
+        CHECK(posix.readKernelConfiguration(fx.dev_dir, v));
+        CHECK_EQ(6U, v);
+        fake.cleanupTree();
+    }
+
+    // 1. Visit 5: ioctl rc=0, device answers GET_CONFIGURATION=6, kernel sysfs stays at 2.
+    //    Fallback disabled -> clear failure (kUsbClaimConfigNotApplied), no sysfs write.
+    {
+        KernelViewFixture fx("05ac");
+        REQUIRE(fx.ok);
+        KernelViewUsbDevfs fake;
+        REQUIRE(fake.initWakeFd());
+        fx.setup(fake);
+        UsbHost host(fx.hostConfig(false), &fake);
+        RecordingHostListener hl;
+        REQUIRE(host.start(reactor, &hl));
+        host.pollHotplug();
+        REQUIRE(host.isDeviceOpen());
+
+        UsbClaimStatus st = kUsbClaimOk;
+        std::string drv;
+        CHECK(!host.switchConfiguration(6U, 2U, true, false, st, drv));
+        CHECK_EQ(kUsbClaimConfigNotApplied, st);
+        CHECK_EQ(1, fake.set_config_calls);
+        CHECK_EQ(6U, fake.present_info.configuration_value);  // the device "lies"
+        CHECK_EQ(0, fake.write_calls);
+        CHECK(fake.slept_ms <= 100U);  // bounded by config_verify_timeout_ms
+        CHECK(host.isDeviceOpen());
+        host.stop();
+        fake.cleanupTree();
+    }
+
+    // 2. Same, fallback enabled: sysfs write of 6 is applied by the kernel -> success.
+    {
+        KernelViewFixture fx("05ac");
+        REQUIRE(fx.ok);
+        KernelViewUsbDevfs fake;
+        REQUIRE(fake.initWakeFd());
+        fx.setup(fake);
+        UsbHost host(fx.hostConfig(true), &fake);
+        RecordingHostListener hl;
+        REQUIRE(host.start(reactor, &hl));
+        host.pollHotplug();
+        REQUIRE(host.isDeviceOpen());
+
+        UsbClaimStatus st = kUsbClaimError;
+        std::string drv;
+        CHECK(host.switchConfiguration(6U, 2U, true, false, st, drv));
+        CHECK_EQ(kUsbClaimOk, st);
+        CHECK_EQ(1, fake.write_calls);
+        CHECK_EQ(6U, fake.last_written);
+        CHECK_EQ(fx.dev_dir, fake.written_path);
+        CHECK_EQ(6U, host.currentDevice().configuration_value);
+        uint8_t v = 0U;
+        CHECK(fake.readKernelConfiguration(fx.dev_dir, v));
+        CHECK_EQ(6U, v);
+        CHECK(fake.slept_ms <= 100U + 200U + 100U);
+        host.stop();
+        fake.cleanupTree();
+    }
+
+    // 3. Kernel applies the ioctl, then another agent reverts to 2 within the stability window;
+    //    the sysfs fallback is reverted too -> failure, holder scan logged, no endless retries.
+    {
+        KernelViewFixture fx("05ac");
+        REQUIRE(fx.ok);
+        KernelViewUsbDevfs fake;
+        REQUIRE(fake.initWakeFd());
+        fx.setup(fake);
+        fake.kernel_follows_ioctl = true;
+        fake.revert_after_sleeps = 2;
+        UsbHost host(fx.hostConfig(true), &fake);
+        RecordingHostListener hl;
+        REQUIRE(host.start(reactor, &hl));
+        host.pollHotplug();
+        REQUIRE(host.isDeviceOpen());
+
+        UsbClaimStatus st = kUsbClaimOk;
+        std::string drv;
+        CHECK(!host.switchConfiguration(6U, 2U, true, false, st, drv));
+        CHECK_EQ(kUsbClaimConfigNotApplied, st);
+        CHECK_EQ(1, fake.set_config_calls);
+        CHECK_EQ(1, fake.write_calls);
+        CHECK_EQ(2, fake.holder_scans);
+        uint8_t v = 0U;
+        CHECK(fake.readKernelConfiguration(fx.dev_dir, v));
+        CHECK_EQ(2U, v);
+        host.stop();
+        fake.cleanupTree();
+    }
+
+    // 4. Happy path: kernel follows the ioctl and stays -> success without any sysfs write.
+    {
+        KernelViewFixture fx("05ac");
+        REQUIRE(fx.ok);
+        KernelViewUsbDevfs fake;
+        REQUIRE(fake.initWakeFd());
+        fx.setup(fake);
+        fake.kernel_follows_ioctl = true;
+        UsbHost host(fx.hostConfig(true), &fake);
+        RecordingHostListener hl;
+        REQUIRE(host.start(reactor, &hl));
+        host.pollHotplug();
+        REQUIRE(host.isDeviceOpen());
+
+        UsbClaimStatus st = kUsbClaimError;
+        std::string drv;
+        CHECK(host.switchConfiguration(6U, 2U, true, false, st, drv));
+        CHECK_EQ(kUsbClaimOk, st);
+        CHECK_EQ(0, fake.write_calls);
+        CHECK_EQ(100U, fake.slept_ms);  // exactly the stability window
+        host.stop();
+        fake.cleanupTree();
+    }
+
+    // 5. Pre-existing desync: device already answers 6 but the kernel is on 2 -> must NOT
+    //    early-return "already active"; the ioctl is issued and verified against sysfs.
+    {
+        KernelViewFixture fx("05ac");
+        REQUIRE(fx.ok);
+        KernelViewUsbDevfs fake;
+        REQUIRE(fake.initWakeFd());
+        fx.setup(fake);
+        fake.override_get_config = 6;
+        fake.kernel_follows_ioctl = true;
+        UsbHost host(fx.hostConfig(false), &fake);
+        RecordingHostListener hl;
+        REQUIRE(host.start(reactor, &hl));
+        host.pollHotplug();
+        REQUIRE(host.isDeviceOpen());
+
+        UsbClaimStatus st = kUsbClaimError;
+        std::string drv;
+        CHECK(host.switchConfiguration(6U, 2U, true, false, st, drv));
+        CHECK_EQ(1, fake.set_config_calls);
+        // Now kernel says 6 with all interfaces -> second call is a no-op "already active".
+        CHECK(host.switchConfiguration(6U, 2U, true, false, st, drv));
+        CHECK_EQ(1, fake.set_config_calls);
+        host.stop();
+        fake.cleanupTree();
+    }
+
+    // 6. Sysfs identity mismatch (not Apple at that path) -> fallback refuses to write.
+    {
+        KernelViewFixture fx("18d1");
+        REQUIRE(fx.ok);
+        KernelViewUsbDevfs fake;
+        REQUIRE(fake.initWakeFd());
+        fx.setup(fake);
+        UsbHost host(fx.hostConfig(true), &fake);
+        RecordingHostListener hl;
+        REQUIRE(host.start(reactor, &hl));
+        host.pollHotplug();
+        REQUIRE(host.isDeviceOpen());
+
+        UsbClaimStatus st = kUsbClaimOk;
+        std::string drv;
+        CHECK(!host.switchConfiguration(6U, 2U, true, false, st, drv));
+        CHECK_EQ(kUsbClaimConfigNotApplied, st);
+        CHECK_EQ(0, fake.write_calls);
+        host.stop();
+        fake.cleanupTree();
+    }
+
+    // 7. Sysfs path outside the configured devices root -> refused.
+    {
+        KernelViewFixture fx("05ac");
+        REQUIRE(fx.ok);
+        KernelViewUsbDevfs fake;
+        REQUIRE(fake.initWakeFd());
+        fx.setup(fake);
+        UsbHostConfig hc = fx.hostConfig(true);
+        hc.sysfs_devices_root = "/sys/bus/usb/devices";
+        UsbHost host(hc, &fake);
+        RecordingHostListener hl;
+        REQUIRE(host.start(reactor, &hl));
+        host.pollHotplug();
+        REQUIRE(host.isDeviceOpen());
+        UsbClaimStatus st = kUsbClaimOk;
+        std::string drv;
+        CHECK(!host.switchConfiguration(6U, 2U, true, false, st, drv));
+        CHECK_EQ(0, fake.write_calls);
+        host.stop();
+        fake.cleanupTree();
+    }
+#endif
 }
 
 int main() { return test_support::runAll("test_usb_bridge"); }

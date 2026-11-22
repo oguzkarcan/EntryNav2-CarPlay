@@ -72,6 +72,10 @@ TEST_CASE(safeModeConfigMissingUsesDisabledDefaults) {
     CHECK(!dcfg.connectivity_config.enable_wireless);
     CHECK(!dcfg.connectivity_config.enable_wired);
     CHECK(!dcfg.connectivity_config.usb_host_config.detach_usbfs_driver);
+    // Visit 5: the sysfs SET_CONFIGURATION fallback is on by default, stability window 750 ms.
+    CHECK(cfg.usb_sysfs_config_fallback);
+    CHECK(dcfg.connectivity_config.usb_host_config.sysfs_config_fallback);
+    CHECK_EQ(750U, dcfg.connectivity_config.usb_host_config.config_stable_ms);
     CHECK(!dcfg.mfi_i2c_config.enabled);
     removeTempDir(dir);
 }
@@ -93,7 +97,9 @@ TEST_CASE(safeModeConfigValidAndInvalidParsing) {
         "mfi_i2c = /dev/i2c-0:0x10\n"
         "crash_guard_max = 4\n"
         "crash_guard_window_sec = 90\n"
-        "crash_guard_stable_sec = 60\n";
+        "crash_guard_stable_sec = 60\n"
+        "usb_sysfs_config_fallback = 0\n"
+        "usb_config_stable_ms = 1200\n";
     REQUIRE(plat::writeFileAtomic(
         path, reinterpret_cast<const uint8_t*>(valid.data()), valid.size()));
 
@@ -116,6 +122,14 @@ TEST_CASE(safeModeConfigValidAndInvalidParsing) {
     CHECK_EQ(4, cfg.crash_guard_max);
     CHECK_EQ(90, static_cast<int>(cfg.crash_guard_window_sec));
     CHECK_EQ(60, static_cast<int>(cfg.crash_guard_stable_sec));
+    CHECK(!cfg.usb_sysfs_config_fallback);
+    CHECK_EQ(1200U, cfg.usb_config_stable_ms);
+    {
+        plat::CarPlayDaemonConfig dcfg;
+        plat::applyDaemonFileConfig(cfg, dcfg);
+        CHECK(!dcfg.connectivity_config.usb_host_config.sysfs_config_fallback);
+        CHECK_EQ(1200U, dcfg.connectivity_config.usb_host_config.config_stable_ms);
+    }
 
     plat::CarPlayDaemonConfig dcfg;
     plat::applyDaemonFileConfig(cfg, dcfg);
@@ -141,6 +155,8 @@ TEST_CASE(safeModeConfigValidAndInvalidParsing) {
         "mfi_i2c=/dev/i2c-0:0x99\n",
         "mfi_i2c=/dev/i2c-0:\n",
         "unknown_key=1\n",
+        "usb_sysfs_config_fallback=perhaps\n",
+        "usb_config_stable_ms=9000\n",
         "no_equals_sign\n"
     };
     for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); ++i) {

@@ -282,6 +282,7 @@ private:
     bool usbmux_carkit_ready_;
     bool pending_ncm_ready_;
     size_t usbmux_out_inflight_;
+    std::deque<size_t> usbmux_out_inflight_sizes_;  // byte size of each in-flight USBMUX OUT URB
     std::deque<std::vector<uint8_t> > usbmux_tx_queue_;
     bool has_usbmux_timeouts_override_;
     int64_t usbmux_mux_timeout_ms_;

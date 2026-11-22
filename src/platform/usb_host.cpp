@@ -189,6 +189,260 @@ bool isValidUsbPortName(const std::string& port) {
     }
 }
 
+const char* usbKernelConfigResultName(UsbKernelConfigResult r) {
+    switch (r) {
+    case kKernelConfigUnavailable: return "unavailable";
+    case kKernelConfigApplied: return "applied";
+    case kKernelConfigNotApplied: return "not-applied";
+    case kKernelConfigReverted: return "reverted";
+    }
+    return "unknown";
+}
+
+// ------------------------------------------------------------------------------------------------
+// UsbDevfsInterface default sysfs helpers (kernel view)
+// ------------------------------------------------------------------------------------------------
+
+namespace {
+
+std::string joinSysfs(const std::string& dir, const char* leaf) {
+    if (!dir.empty() && dir[dir.size() - 1U] == '/') {
+        return dir + leaf;
+    }
+    return dir + "/" + leaf;
+}
+
+std::string sysfsBaseName(const std::string& path) {
+    std::string p = path;
+    while (p.size() > 1U && p[p.size() - 1U] == '/') {
+        p.erase(p.size() - 1U);
+    }
+    const size_t slash = p.rfind('/');
+    return slash == std::string::npos ? p : p.substr(slash + 1U);
+}
+
+}  // namespace
+
+bool UsbDevfsInterface::readKernelConfiguration(const std::string& sysfs_path, uint8_t& value_out) {
+    value_out = 0U;
+    sysfs_errno_ = 0;
+#ifndef __linux__
+    (void)sysfs_path;
+    sysfs_errno_ = ENOSYS;
+    return false;
+#else
+    if (sysfs_path.empty()) {
+        sysfs_errno_ = ENOENT;
+        return false;
+    }
+    const std::string path = joinSysfs(sysfs_path, "bConfigurationValue");
+    int fd;
+    do {
+        fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        sysfs_errno_ = errno;
+        return false;
+    }
+    char buf[16];
+    ssize_t r;
+    do {
+        r = read(fd, buf, sizeof(buf) - 1U);
+    } while (r < 0 && errno == EINTR);
+    const int read_err = errno;
+    close(fd);
+    if (r < 0) {
+        sysfs_errno_ = read_err;
+        return false;
+    }
+    buf[r] = '\0';
+    std::string txt(buf, static_cast<size_t>(r));
+    while (!txt.empty() && (txt[txt.size() - 1U] == '\n' || txt[txt.size() - 1U] == ' ' ||
+                            txt[txt.size() - 1U] == '\r' || txt[txt.size() - 1U] == '\t')) {
+        txt.erase(txt.size() - 1U);
+    }
+    if (txt.empty()) {
+        return true;  // unconfigured device: the kernel prints an empty attribute
+    }
+    if (!parseDecU8(txt, value_out)) {
+        sysfs_errno_ = EINVAL;
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool UsbDevfsInterface::listKernelInterfaces(const std::string& sysfs_path,
+                                             std::vector<std::string>& names_out) {
+    names_out.clear();
+    sysfs_errno_ = 0;
+#ifndef __linux__
+    (void)sysfs_path;
+    sysfs_errno_ = ENOSYS;
+    return false;
+#else
+    if (sysfs_path.empty()) {
+        sysfs_errno_ = ENOENT;
+        return false;
+    }
+    const std::string prefix = sysfsBaseName(sysfs_path) + ":";
+    DIR* dir = opendir(sysfs_path.c_str());
+    if (dir == NULL) {
+        sysfs_errno_ = errno;
+        return false;
+    }
+    struct dirent* ent = NULL;
+    while ((ent = readdir(dir)) != NULL && names_out.size() < 64U) {
+        const std::string name(ent->d_name);
+        if (name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0) {
+            names_out.push_back(name);
+        }
+    }
+    closedir(dir);
+    // Simple insertion sort (<= 64 entries) keeps logs deterministic without <algorithm> churn.
+    for (size_t i = 1; i < names_out.size(); ++i) {
+        for (size_t j = i; j > 0U && names_out[j] < names_out[j - 1U]; --j) {
+            names_out[j].swap(names_out[j - 1U]);
+        }
+    }
+    return true;
+#endif
+}
+
+bool UsbDevfsInterface::readKernelDeviceIdentity(const std::string& sysfs_path,
+                                                 uint16_t& vendor_out,
+                                                 uint16_t& product_out,
+                                                 uint8_t& bus_out,
+                                                 uint8_t& dev_out) {
+    vendor_out = 0U;
+    product_out = 0U;
+    bus_out = 0U;
+    dev_out = 0U;
+    sysfs_errno_ = 0;
+#ifndef __linux__
+    (void)sysfs_path;
+    sysfs_errno_ = ENOSYS;
+    return false;
+#else
+    if (sysfs_path.empty()) {
+        sysfs_errno_ = ENOENT;
+        return false;
+    }
+    std::string s_vid, s_pid, s_bus, s_dev;
+    if (!readSmallTextFile(joinSysfs(sysfs_path, "idVendor"), s_vid) ||
+        !readSmallTextFile(joinSysfs(sysfs_path, "idProduct"), s_pid) ||
+        !readSmallTextFile(joinSysfs(sysfs_path, "busnum"), s_bus) ||
+        !readSmallTextFile(joinSysfs(sysfs_path, "devnum"), s_dev)) {
+        sysfs_errno_ = errno != 0 ? errno : ENOENT;
+        return false;
+    }
+    if (!parseHexU16(s_vid, vendor_out) || !parseHexU16(s_pid, product_out) ||
+        !parseDecU8(s_bus, bus_out) || !parseDecU8(s_dev, dev_out)) {
+        sysfs_errno_ = EINVAL;
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool UsbDevfsInterface::writeKernelConfiguration(const std::string& sysfs_path, uint8_t value) {
+    sysfs_errno_ = 0;
+#ifndef __linux__
+    (void)sysfs_path;
+    (void)value;
+    sysfs_errno_ = ENOSYS;
+    return false;
+#else
+    if (sysfs_path.empty()) {
+        sysfs_errno_ = ENOENT;
+        return false;
+    }
+    const std::string path = joinSysfs(sysfs_path, "bConfigurationValue");
+    int fd;
+    do {
+        fd = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOCTTY);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        sysfs_errno_ = errno;
+        return false;
+    }
+    char buf[8];
+    const int n = std::snprintf(buf, sizeof(buf), "%u\n", static_cast<unsigned>(value));
+    ssize_t w;
+    do {
+        w = write(fd, buf, static_cast<size_t>(n));
+    } while (w < 0 && errno == EINTR);
+    const int werr = errno;
+    // The kernel applies the configuration inside write(); close() cannot fail meaningfully.
+    close(fd);
+    if (w != static_cast<ssize_t>(n)) {
+        sysfs_errno_ = (w < 0) ? werr : EIO;
+        return false;
+    }
+    return true;
+#endif
+}
+
+void UsbDevfsInterface::listDeviceNodeHolders(const std::string& dev_path,
+                                              std::vector<std::string>& holders_out) {
+    holders_out.clear();
+#ifndef __linux__
+    (void)dev_path;
+#else
+    if (dev_path.empty()) {
+        return;
+    }
+    DIR* proc = opendir("/proc");
+    if (proc == NULL) {
+        return;
+    }
+    const pid_t self = getpid();
+    size_t pids_scanned = 0U;
+    struct dirent* pent = NULL;
+    // Bounded: at most 1024 processes x 256 fds, executed only after a detected revert.
+    while ((pent = readdir(proc)) != NULL && pids_scanned < 1024U && holders_out.size() < 16U) {
+        unsigned long pid_ul = 0UL;
+        if (!parseUnsignedBase(pent->d_name, 10, pid_ul) || pid_ul == 0UL) {
+            continue;
+        }
+        ++pids_scanned;
+        if (static_cast<pid_t>(pid_ul) == self) {
+            continue;
+        }
+        const std::string fd_dir = std::string("/proc/") + pent->d_name + "/fd";
+        DIR* fds = opendir(fd_dir.c_str());
+        if (fds == NULL) {
+            continue;
+        }
+        bool holds = false;
+        size_t fds_scanned = 0U;
+        struct dirent* fent = NULL;
+        while (!holds && (fent = readdir(fds)) != NULL && fds_scanned < 256U) {
+            if (fent->d_name[0] == '.') {
+                continue;
+            }
+            ++fds_scanned;
+            char target[256];
+            const std::string link = fd_dir + "/" + fent->d_name;
+            const ssize_t n = readlink(link.c_str(), target, sizeof(target) - 1U);
+            if (n > 0) {
+                target[n] = '\0';
+                holds = (dev_path == target);
+            }
+        }
+        closedir(fds);
+        if (holds) {
+            std::string comm;
+            readSmallTextFile(std::string("/proc/") + pent->d_name + "/comm", comm);
+            holders_out.push_back(std::string(pent->d_name) + ":" + (comm.empty() ? "?" : comm));
+        }
+    }
+    closedir(proc);
+#endif
+}
+
+void UsbDevfsInterface::sleepForMs(uint32_t ms) { sleepMs(static_cast<int>(ms)); }
+
 // ------------------------------------------------------------------------------------------------
 // PosixUsbDevfs
 // ------------------------------------------------------------------------------------------------
@@ -1118,18 +1372,48 @@ bool UsbHost::switchConfiguration(uint8_t target_config_value,
 
     uint8_t active_cfg = hint_active_config_value;
     uint8_t queried_cfg = 0U;
+    bool device_cfg_ok = false;
     if (queryActiveConfiguration(queried_cfg)) {
         active_cfg = queried_cfg;
+        device_cfg_ok = true;
     } else if (isDisconnectErrno(backend_->lastErrno())) {
         handleUnexpectedDisconnect();
         return false;
     }
 
-    if (active_cfg == target_config_value) {
-        current_info_.configuration_value = target_config_value;
-        status_out = kUsbClaimOk;
-        last_claim_status_ = kUsbClaimOk;
-        return true;
+    // The kernel's view (sysfs) is authoritative for usbfs: CLAIMINTERFACE / SUBMITURB resolve
+    // interfaces and endpoints against dev->actconfig, never against what the device answers.
+    {
+        uint8_t kernel_cfg = 0U;
+        std::string kernel_ifaces;
+        bool kernel_readable = false;
+        const bool kernel_has_target =
+            kernelShowsConfiguration(target_config_value, kernel_cfg, kernel_ifaces, kernel_readable);
+        if (kernel_readable) {
+            if (device_cfg_ok && kernel_cfg != queried_cfg) {
+                CARPLAY_LOG_WARN("usb",
+                                 "device GET_CONFIGURATION=%u but kernel sysfs bConfigurationValue=%u "
+                                 "(interfaces=[%s]); trusting the kernel view",
+                                 static_cast<unsigned>(queried_cfg),
+                                 static_cast<unsigned>(kernel_cfg), kernel_ifaces.c_str());
+            }
+            if (kernel_cfg != 0U) {
+                active_cfg = kernel_cfg;
+            }
+            if (kernel_has_target) {
+                current_info_.configuration_value = target_config_value;
+                status_out = kUsbClaimOk;
+                last_claim_status_ = kUsbClaimOk;
+                CARPLAY_LOG_INFO("usb", "Apple USB configuration %u already active (kernel interfaces=[%s])",
+                                 static_cast<unsigned>(target_config_value), kernel_ifaces.c_str());
+                return true;
+            }
+        } else if (active_cfg == target_config_value) {
+            current_info_.configuration_value = target_config_value;
+            status_out = kUsbClaimOk;
+            last_claim_status_ = kUsbClaimOk;
+            return true;
+        }
     }
 
     for (size_t i = 0; i < claimed_interfaces_.size(); ++i) {
@@ -1245,8 +1529,83 @@ bool UsbHost::switchConfiguration(uint8_t target_config_value,
         }
 
         if (backend_->setConfiguration(fd_, target_config_value)) {
-            uint8_t verified_cfg = 0U;
-            if (!queryActiveConfiguration(verified_cfg)) {
+            // ioctl rc == 0. Verify against the kernel's view first (visit 5: device answered 6 to
+            // GET_CONFIGURATION while sysfs bConfigurationValue was back at 2 -> ENOENT later).
+            uint8_t dev_cfg = 0U;
+            const bool dev_ok = queryActiveConfiguration(dev_cfg);
+            if (!dev_ok && isDisconnectErrno(backend_->lastErrno())) {
+                handleUnexpectedDisconnect();
+                return false;
+            }
+            char dev_txt[16];
+            if (dev_ok) {
+                std::snprintf(dev_txt, sizeof(dev_txt), "%u", static_cast<unsigned>(dev_cfg));
+            } else {
+                std::snprintf(dev_txt, sizeof(dev_txt), "unreadable");
+            }
+            uint8_t k_obs = 0U;
+            std::string k_ifaces;
+            uint32_t k_ms = 0U;
+            const UsbKernelConfigResult kr = waitForKernelConfiguration(
+                target_config_value, config_.config_verify_timeout_ms, k_obs, k_ifaces, k_ms);
+            if (kr == kKernelConfigApplied) {
+                current_info_.configuration_value = target_config_value;
+                status_out = kUsbClaimOk;
+                last_claim_status_ = kUsbClaimOk;
+                CARPLAY_LOG_INFO("usb",
+                                 "switched Apple USB configuration %u -> %u (ioctl rc=0; kernel sysfs "
+                                 "bConfigurationValue=%u interfaces=[%s] stable for %u ms; device "
+                                 "GET_CONFIGURATION=%s)",
+                                 static_cast<unsigned>(active_cfg),
+                                 static_cast<unsigned>(target_config_value),
+                                 static_cast<unsigned>(k_obs), k_ifaces.c_str(),
+                                 static_cast<unsigned>(config_.config_stable_ms), dev_txt);
+                return true;
+            }
+            if (kr != kKernelConfigUnavailable) {
+                CARPLAY_LOG_ERROR("usb",
+                                  "USBDEVFS_SETCONFIGURATION(%u) rc=0 errno=0 but kernel view %s (%u ms "
+                                  "after the ioctl): sysfs bConfigurationValue=%u (expected %u) interfaces=[%s]; "
+                                  "device GET_CONFIGURATION=%s",
+                                  static_cast<unsigned>(target_config_value),
+                                  usbKernelConfigResultName(kr), static_cast<unsigned>(k_ms),
+                                  static_cast<unsigned>(k_obs),
+                                  static_cast<unsigned>(target_config_value), k_ifaces.c_str(),
+                                  dev_txt);
+                if (kr == kKernelConfigReverted) {
+                    CARPLAY_LOG_WARN("usb",
+                                     "kernel configuration %u was reverted to %u by another agent "
+                                     "(BMW kernel 'use iap configuration' quirk or a userspace daemon "
+                                     "writing bConfigurationValue); usbfs claims on %u.* are lost",
+                                     static_cast<unsigned>(target_config_value),
+                                     static_cast<unsigned>(k_obs),
+                                     static_cast<unsigned>(target_config_value));
+                    logDeviceNodeHolders("after configuration revert");
+                }
+                if (trySysfsConfigFallback(target_config_value, active_cfg)) {
+                    current_info_.configuration_value = target_config_value;
+                    status_out = kUsbClaimOk;
+                    last_claim_status_ = kUsbClaimOk;
+                    CARPLAY_LOG_INFO("usb", "switched Apple USB configuration %u -> %u via sysfs fallback",
+                                     static_cast<unsigned>(active_cfg),
+                                     static_cast<unsigned>(target_config_value));
+                    return true;
+                }
+                if (!device_open_) {
+                    return false;
+                }
+                status_out = kUsbClaimConfigNotApplied;
+                last_claim_status_ = kUsbClaimConfigNotApplied;
+                return false;
+            }
+            CARPLAY_LOG_WARN("usb",
+                             "kernel sysfs view of %s unavailable; verifying SET_CONFIGURATION(%u) via "
+                             "device GET_CONFIGURATION only",
+                             current_info_.sysfs_path.empty() ? "(unknown sysfs path)"
+                                                              : current_info_.sysfs_path.c_str(),
+                             static_cast<unsigned>(target_config_value));
+            uint8_t verified_cfg = dev_cfg;
+            if (!dev_ok) {
                 if (isDisconnectErrno(backend_->lastErrno())) {
                     handleUnexpectedDisconnect();
                     return false;
@@ -1343,6 +1702,249 @@ bool UsbHost::switchConfiguration(uint8_t target_config_value,
     return false;
 }
 
+bool UsbHost::kernelShowsConfiguration(uint8_t target,
+                                       uint8_t& observed_out,
+                                       std::string& ifaces_out,
+                                       bool& readable_out) {
+    observed_out = 0U;
+    ifaces_out.clear();
+    readable_out = false;
+    if (!device_open_ || current_info_.sysfs_path.empty()) {
+        return false;
+    }
+    if (!backend_->readKernelConfiguration(current_info_.sysfs_path, observed_out)) {
+        return false;
+    }
+    readable_out = true;
+    std::vector<std::string> names;
+    (void)backend_->listKernelInterfaces(current_info_.sysfs_path, names);
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (i > 0U) {
+            ifaces_out += ",";
+        }
+        ifaces_out += names[i];
+    }
+    if (observed_out != target) {
+        return false;
+    }
+
+    const std::string port = sysfsBaseName(current_info_.sysfs_path);
+    char cfg_prefix[48];
+    std::snprintf(cfg_prefix, sizeof(cfg_prefix), "%s:%u.", port.c_str(),
+                  static_cast<unsigned>(target));
+    const std::string prefix(cfg_prefix);
+
+    const usb::ConfigurationDescriptor* cd = NULL;
+    for (size_t c = 0; c < configs_.size(); ++c) {
+        if (configs_[c].configuration_value == target) {
+            cd = &configs_[c];
+            break;
+        }
+    }
+    if (cd == NULL || cd->interfaces.empty()) {
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (names[i].compare(0, prefix.size(), prefix) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // usb_set_configuration() registers every interface of the new config before it returns, so
+    // each `<port>:<cfg>.<ifno>` must exist; a partial set means the kernel is mid-change.
+    for (size_t k = 0; k < cd->interfaces.size(); ++k) {
+        char want[64];
+        std::snprintf(want, sizeof(want), "%s%u", prefix.c_str(),
+                      static_cast<unsigned>(cd->interfaces[k].number));
+        bool found = false;
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (names[i] == want) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
+UsbKernelConfigResult UsbHost::waitForKernelConfiguration(uint8_t target,
+                                                          uint32_t wait_ms,
+                                                          uint8_t& observed_out,
+                                                          std::string& ifaces_out,
+                                                          uint32_t& elapsed_ms_out) {
+    observed_out = 0U;
+    ifaces_out.clear();
+    elapsed_ms_out = 0U;
+    const uint32_t step = config_.config_poll_step_ms > 0U ? config_.config_poll_step_ms : 1U;
+    bool readable = false;
+    uint32_t elapsed = 0U;
+
+    // Phase 1: bounded wait for the target configuration + all its interfaces to appear.
+    bool applied = false;
+    for (;;) {
+        if (kernelShowsConfiguration(target, observed_out, ifaces_out, readable)) {
+            applied = true;
+            break;
+        }
+        if (!readable && elapsed == 0U) {
+            return kKernelConfigUnavailable;
+        }
+        if (elapsed >= wait_ms) {
+            break;
+        }
+        const uint32_t chunk = (wait_ms - elapsed) < step ? (wait_ms - elapsed) : step;
+        backend_->sleepForMs(chunk);
+        elapsed += chunk;
+    }
+    elapsed_ms_out = elapsed;
+    if (!applied) {
+        return kKernelConfigNotApplied;
+    }
+
+    // Phase 2: the target must stay put for config_stable_ms (visit 5 saw 6 -> 2 within ms..s).
+    const uint32_t applied_at = elapsed;
+    while (elapsed - applied_at < config_.config_stable_ms) {
+        const uint32_t left = config_.config_stable_ms - (elapsed - applied_at);
+        const uint32_t chunk = left < step ? left : step;
+        backend_->sleepForMs(chunk);
+        elapsed += chunk;
+        elapsed_ms_out = elapsed;
+        if (!kernelShowsConfiguration(target, observed_out, ifaces_out, readable)) {
+            return kKernelConfigReverted;
+        }
+    }
+    return kKernelConfigApplied;
+}
+
+bool UsbHost::trySysfsConfigFallback(uint8_t target, uint8_t active_cfg) {
+    if (!config_.sysfs_config_fallback) {
+        CARPLAY_LOG_INFO("usb", "sysfs configuration fallback disabled (usb_sysfs_config_fallback=0)");
+        return false;
+    }
+    if (!device_open_) {
+        return false;
+    }
+    const std::string& path = current_info_.sysfs_path;
+    const std::string port = sysfsBaseName(path);
+#ifdef __linux__
+    if (config_.sysfs_fallback_require_root && geteuid() != 0) {
+        CARPLAY_LOG_WARN("usb", "sysfs fallback: not root (euid=%u); refusing to write %s/bConfigurationValue",
+                         static_cast<unsigned>(geteuid()), path.c_str());
+        return false;
+    }
+#endif
+    if (path.empty() || !isValidUsbPortName(port) ||
+        path != joinSysfs(config_.sysfs_devices_root, port.c_str())) {
+        CARPLAY_LOG_WARN("usb", "sysfs fallback: refusing unexpected sysfs path '%s' (root %s)",
+                         path.c_str(), config_.sysfs_devices_root.c_str());
+        return false;
+    }
+    uint16_t vid = 0U;
+    uint16_t pid = 0U;
+    uint8_t bus = 0U;
+    uint8_t dev = 0U;
+    if (!backend_->readKernelDeviceIdentity(path, vid, pid, bus, dev)) {
+        const int e = backend_->lastSysfsErrno();
+        CARPLAY_LOG_WARN("usb", "sysfs fallback: cannot read identity of %s: %s (%d)", path.c_str(),
+                         strerror(e), e);
+        return false;
+    }
+    if (vid != usb::kAppleVendorId || vid != dev_desc_.id_vendor || pid != dev_desc_.id_product ||
+        bus != current_info_.bus_num || dev != current_info_.dev_num) {
+        CARPLAY_LOG_WARN("usb",
+                         "sysfs fallback: %s is %04x:%04x bus %u dev %u, expected Apple %04x:%04x bus %u "
+                         "dev %u; refusing to write",
+                         path.c_str(), static_cast<unsigned>(vid), static_cast<unsigned>(pid),
+                         static_cast<unsigned>(bus), static_cast<unsigned>(dev),
+                         static_cast<unsigned>(dev_desc_.id_vendor),
+                         static_cast<unsigned>(dev_desc_.id_product),
+                         static_cast<unsigned>(current_info_.bus_num),
+                         static_cast<unsigned>(current_info_.dev_num));
+        return false;
+    }
+
+    for (size_t i = 0; i < claimed_interfaces_.size(); ++i) {
+        backend_->releaseInterface(fd_, claimed_interfaces_[i]);
+    }
+    claimed_interfaces_.clear();
+
+    CARPLAY_LOG_INFO("usb",
+                     "sysfs fallback: writing %u to %s/bConfigurationValue (current %u; verified "
+                     "%04x:%04x bus %u dev %u; no usbfs claims held)",
+                     static_cast<unsigned>(target), path.c_str(), static_cast<unsigned>(active_cfg),
+                     static_cast<unsigned>(vid), static_cast<unsigned>(pid),
+                     static_cast<unsigned>(bus), static_cast<unsigned>(dev));
+    if (!backend_->writeKernelConfiguration(path, target)) {
+        const int e = backend_->lastSysfsErrno();
+        CARPLAY_LOG_WARN("usb", "sysfs fallback: write of %u to %s/bConfigurationValue failed: %s (%d)",
+                         static_cast<unsigned>(target), path.c_str(), strerror(e), e);
+        return false;
+    }
+    CARPLAY_LOG_INFO("usb", "sysfs fallback: write accepted; waiting <= %u ms for %s:%u.* interfaces",
+                     static_cast<unsigned>(config_.sysfs_config_wait_ms), port.c_str(),
+                     static_cast<unsigned>(target));
+
+    uint8_t obs = 0U;
+    std::string ifaces;
+    uint32_t ms = 0U;
+    const UsbKernelConfigResult kr =
+        waitForKernelConfiguration(target, config_.sysfs_config_wait_ms, obs, ifaces, ms);
+    if (kr == kKernelConfigApplied) {
+        CARPLAY_LOG_INFO("usb",
+                         "sysfs fallback: kernel bConfigurationValue=%u interfaces=[%s] (%u ms total, "
+                         "incl. %u ms stability window)",
+                         static_cast<unsigned>(obs), ifaces.c_str(), static_cast<unsigned>(ms),
+                         static_cast<unsigned>(config_.config_stable_ms));
+        return true;
+    }
+    CARPLAY_LOG_ERROR("usb",
+                      "sysfs fallback: kernel view %s (%u ms after the write): bConfigurationValue=%u (expected %u) "
+                      "interfaces=[%s]",
+                      usbKernelConfigResultName(kr), static_cast<unsigned>(ms),
+                      static_cast<unsigned>(obs), static_cast<unsigned>(target), ifaces.c_str());
+    if (kr == kKernelConfigReverted) {
+        logDeviceNodeHolders("after sysfs fallback revert");
+    }
+    return false;
+}
+
+void UsbHost::logDeviceNodeHolders(const char* context) {
+    if (!device_open_ || current_info_.dev_path.empty()) {
+        return;
+    }
+    std::vector<std::string> holders;
+    backend_->listDeviceNodeHolders(current_info_.dev_path, holders);
+    std::string joined;
+    for (size_t i = 0; i < holders.size(); ++i) {
+        if (i > 0U) {
+            joined += " ";
+        }
+        joined += holders[i];
+    }
+    CARPLAY_LOG_WARN("usb", "%s: other processes holding %s open: %s", context,
+                     current_info_.dev_path.c_str(), joined.empty() ? "none" : joined.c_str());
+}
+
+void UsbHost::logKernelConfigAfterEnoent(const char* context) {
+    if (!device_open_ || current_info_.configuration_value == 0U) {
+        return;
+    }
+    uint8_t obs = 0U;
+    std::string ifaces;
+    bool readable = false;
+    if (kernelShowsConfiguration(current_info_.configuration_value, obs, ifaces, readable) ||
+        !readable) {
+        return;
+    }
+    CARPLAY_LOG_ERROR("usb",
+                      "%s failed with ENOENT: kernel configuration is now %u (expected %u; "
+                      "interfaces=[%s]); it was changed underneath carplayd",
+                      context, static_cast<unsigned>(obs),
+                      static_cast<unsigned>(current_info_.configuration_value), ifaces.c_str());
+}
+
 bool UsbHost::claimInterface(uint8_t interface_number, bool detach_kernel_driver) {
     UsbClaimStatus st = kUsbClaimError;
     std::string drv;
@@ -1426,6 +2028,9 @@ bool UsbHost::claimInterfaceWithStatus(uint8_t interface_number,
         if (isDisconnectErrno(err)) {
             handleUnexpectedDisconnect();
             return false;
+        }
+        if (err == ENOENT) {
+            logKernelConfigAfterEnoent("USBDEVFS_CLAIMINTERFACE");
         }
         if (err == EBUSY) {
             std::string now_drv;
@@ -1515,6 +2120,10 @@ bool UsbHost::controlTransfer(uint8_t request_type,
     int transferred = 0;
     if (!backend_->controlTransfer(fd_, request_type, request, value, index, ptr, wlen,
                                    timeout_ms, transferred)) {
+        if (backend_->lastErrno() == ENOENT && (request_type & 0x1fU) != 0U) {
+            // Interface/endpoint recipient missing from the kernel's active configuration.
+            logKernelConfigAfterEnoent("USBDEVFS_CONTROL");
+        }
         return false;
     }
     if (actual_len_out != NULL) {
@@ -1619,6 +2228,8 @@ uint64_t UsbHost::submitBulkIn(uint8_t endpoint, size_t max_bytes, void* user_ct
     if (!backend_->submitBulkUrb(fd_, req, id, token)) {
         if (isDisconnectErrno(backend_->lastErrno())) {
             handleUnexpectedDisconnect();
+        } else if (backend_->lastErrno() == ENOENT) {
+            logKernelConfigAfterEnoent("USBDEVFS_SUBMITURB");
         }
         return 0;
     }
@@ -1660,6 +2271,8 @@ uint64_t UsbHost::submitBulkOut(uint8_t endpoint,
     if (!backend_->submitBulkUrb(fd_, req, id, token)) {
         if (isDisconnectErrno(backend_->lastErrno())) {
             handleUnexpectedDisconnect();
+        } else if (backend_->lastErrno() == ENOENT) {
+            logKernelConfigAfterEnoent("USBDEVFS_SUBMITURB");
         }
         return 0;
     }

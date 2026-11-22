@@ -527,3 +527,86 @@ Visit 4 (`2026-11-21 visit 4`) exercised the first live wired iPhone (`05ac:12a8
    sh /var/local/data/CarPlay/.install-backup/uninstall.sh
    systemctl reboot
    ```
+
+### 13. Visit 5 Findings & Visit 6 Checklist — Kernel Configuration Revert, USBMUX Accounting & CPU
+Visit 5 (`2026-11-22 visit 5`, same car, kernel `3.12.25-FR21.0`, iPhone `05ac:12a8` on port `3-1`).
+
+**What worked:** `ddp_handoff=1` (DDPServer stopped, `/dev/i2c-0` free), MFi CP read at `0x10` (`dev=0x05`), the `0xc0/0x52` mode switch (4 configs on `003/002` -> 6 configs on `003/003`), and the new backoff (`1/2/4/8/16/30/30 s`, gave up after 8 attempts with `usb_error`).
+
+**Symptom:** every attempt logged `usb: switched Apple USB configuration 2 -> 6`, followed within milliseconds by `USBDEVFS_CLAIMINTERFACE(3)` = `ENOENT`, or (when the claim succeeded) CDC-NCM class requests to interface 3 = `ENOENT` plus dmesg `usbfs: process ... did not claim interface 3 before use`, or `USBDEVFS_SUBMITURB(ep=0x04)` = `ENOENT`. `/sys/bus/usb/devices/3-1/bConfigurationValue` read `2` with only `3-1:2.0..2.2` present in every ~7 s watch sample and in the final snapshot; devnum stayed `3` after the mode-switch re-enumeration (no further disconnect/reset in dmesg).
+
+**Root cause (corrected):** the kernel *did* apply configuration 6, and then something re-selected configuration 2 through the kernel shortly afterwards. Our verification asked the device (`GET_CONFIGURATION` control transfer) right after the ioctl, which was true at that instant, and never looked at the kernel's view or checked that the value stayed. The evidence:
+1. *The ioctl itself succeeded.* `PosixUsbDevfs::setConfiguration()` logs every `USBDEVFS_SETCONFIGURATION` failure with errno; none was logged. dmesg has no `usbfs: interface N claimed by ... while 'carplayd' sets config #6` line, so this was not the Linux 3.12 `proc_setconfig()` `-EBUSY` path. We release our own claims before the ioctl, interfaces 2.0/2.1 had no driver, and no `detaching kernel driver` line was logged.
+2. *We never send SET_CONFIGURATION as a raw control transfer.* The only raw control requests are `GET_CONFIGURATION` (`0x80/0x08`), `GET_DESCRIPTOR(string)`, Apple vendor `0xc0/0x52` and `0xc0/0x45`, and CDC-NCM class requests. Configuration changes go only through `USBDEVFS_SETCONFIGURATION` (`usb_set_configuration()` in the kernel), so we cannot desync device and kernel.
+3. *Configuration 6 was live for a short time.* In several attempts `CLAIMINTERFACE(3)` succeeded, and interface 3 does not exist in configuration 2. Two attempts even completed the USBMUX VERSION exchange over `ep 0x04`/`0x85`, which exist only in configs 3–6: `wired-mux` only reports "ready" after it parses a VERSION reply from a completed Bulk IN URB. The next operation then hit `ENOENT`: the interface had been unregistered, and our usbfs claim was dropped with it.
+4. *The revert went through the kernel.* At the start of each retry the device again answered `2` to `GET_CONFIGURATION`, although nothing reset or re-enumerated it. So some agent issued SET_CONFIGURATION(2). sysfs also read `2`, which rules out a raw control transfer from another process (that would have left sysfs at `6`). The revert also happened while our usbfs claim on interface 3 was held. That bypasses `proc_setconfig()`'s claim check, so it was not another process's `USBDEVFS_SETCONFIGURATION` (that would get `EBUSY`). The remaining candidates are a write to sysfs `bConfigurationValue` (udev rule or daemon) or an in-kernel path. The BMW `use iap configuration` quirk, printed at every enumeration, could call `usb_set_configuration()` / `usb_driver_set_configuration()`.
+5. *Prime suspects (not yet proven):* the BMW kernel quirk itself; `vmostAuxInUSB` (BMW AUX/iAP USB media daemon, alive the whole visit, known since Visit 2 to react to iPhone plug events); a udev rule. The sysfs fallback added below goes through the same `usb_set_configuration()`, so it will most likely be reverted too. Its job on Visit 6 is to prove or disprove that.
+6. *Reference behaviour:* DiPlay (Android) also verifies via a raw `GET_CONFIGURATION` (`IphoneUsbHost.kt`), which is fine on Android because nothing reverts the choice. libusb's Linux backend reports the active configuration from sysfs `bConfigurationValue` (the kernel's view), and usbmuxd uses libusb's get/set configuration. We now follow the kernel-view semantics.
+
+**Fixes in this build:**
+- `UsbHost::switchConfiguration()` now verifies against the **kernel view**: sysfs `bConfigurationValue` plus every `<port>:<cfg>.<if>` interface directory of the target configuration. It waits up to `config_verify_timeout_ms=500` for the target to appear, then requires it to stay for `usb_config_stable_ms` (default `750`, conf key, `0..5000`). Mismatches log one line with the ioctl result, both values and the interface list, e.g. `USBDEVFS_SETCONFIGURATION(6) rc=0 errno=0 but kernel view reverted (N ms after the ioctl): sysfs bConfigurationValue=2 (expected 6) interfaces=[3-1:2.0,...]; device GET_CONFIGURATION=6`. A revert also logs `... was reverted to 2 by another agent ...` and the other processes holding `/dev/bus/usb/003/NNN` open. A device/kernel disagreement before the switch is logged and the kernel view wins: no false "already active".
+- **Sysfs fallback** (`usb_sysfs_config_fallback`, default `1`). If the ioctl did not stick, carplayd writes the target to `<sysfs>/bConfigurationValue`. Preconditions: root, a valid port name directly under `/sys/bus/usb/devices`, and sysfs `idVendor/idProduct/busnum/devnum` equal to the open Apple device. It then waits up to `1500 ms` (25 ms `poll()` steps, never a busy loop) for `3-1:6.*` and applies the same stability check. Every step is logged (`sysfs fallback: writing 6 ...`, `write accepted; waiting ...`, `kernel bConfigurationValue=6 ...` or `kernel view reverted/not-applied ...`). On failure the bridge reports `USB SET_CONFIGURATION(6) not applied by the kernel ...` and the normal backoff applies.
+- After the switch, any `ENOENT` from claim, interface/endpoint control or URB submit re-reads sysfs and logs `... failed with ENOENT: kernel configuration is now 2 (expected 6; ...)`. That catches reverts that happen after the stability window.
+- **USBMUX/Lockdown accounting:** the Visit 5 "ready" lines were genuine: the session only reaches ready after parsing a VERSION reply from completed Bulk IN data. This is now enforced explicitly (ready with 0 Bulk IN bytes fails the session) and logged with byte counts: `USBMUX -> VERSION request v2 (20 bytes queued ...)`, `USBMUX -> Bulk OUT completed N bytes ...`, `USBMUX <- Bulk IN N bytes in state MUX_HANDSHAKE ...`, `USBMUX <- VERSION reply v2 after N Bulk IN bytes (Bulk OUT completed X of Y queued bytes)`, `USBMUX TCP connected ...`, `lockdown -> <Request> (N bytes, plaintext|TLS)`, `lockdown <- N plaintext bytes ...`.
+- **Scheduling:** carplayd never requests RT scheduling. Its wakeups are reactor timers (iAP2 tick 50 ms, daemon tick 100 ms, USB hotplug scan 500 ms, DDP handoff poll only during handoff) and `poll()` timeouts of 50–100 ms in the touch/knob/control threads. carplayd is started by `posix_spawn` from an HmiMain3D thread, though, and Linux children inherit that thread's policy. carplayd now logs `daemon: scheduling: inherited <policy> prio=.. nice=.. cgroup=..` at startup and drops `SCHED_FIFO/RR` to `SCHED_OTHER` before any thread exists.
+
+**Unexpected reboot (~11:42:27 UTC, ~70 s after the capture ended; new ResetMgr CoreDump slot `17`) — assessment:**
+- The 63 `RT throttling activated` lines span uptime ~360.8–375.4 s and name three different BMW cgroups (`cgSystem`, `cgUserThree`, `cgInteraction`). That points to system-wide RT load rather than one task. They stopped ~265 s before the reboot.
+- During and after that window carplayd was sleeping between wired retries and then idle in `usb_error` (hotplug scan + 50/100 ms ticks). The code has no RT calls and no busy loop on these paths. The single `State: R` in the final snapshot is one sample, not a CPU measurement.
+- The captured dmesg shows no oops/panic/watchdog line before the capture ended, and the next boot's logs were not taken. systemd arms the OMAP hardware watchdog with 36 s. A CoreDump slot means ResetManager recorded a process crash or reset reason; which process is unknown.
+- **Conclusion:** there is no evidence that carplayd caused the reboot, and with the code paths involved it is implausible but not excluded. The open question is whether carplayd inherited an RT policy from HmiMain3D. The new startup log line answers that, and the reset closes it either way. Visit 6 must read the slot-17 metadata (read-only listing, see below).
+
+**Visit 6 Checklist (English):**
+1. **Read-only pre-check before installing anything** (prints the kernel's view of the iPhone; run with the iPhone plugged in, before and after starting CarPlay):
+   ```sh
+   ssh root@169.254.1.0 '
+     d=/sys/bus/usb/devices/3-1
+     for f in idVendor idProduct busnum devnum bNumConfigurations bConfigurationValue; do
+       printf "%s=%s\n" "$f" "$(cat $d/$f 2>/dev/null)"
+     done
+     for i in $d/3-1:*; do
+       [ -e "$i" ] || continue
+       drv=$(readlink "$i/driver" 2>/dev/null)
+       printf "%s class=%s alt=%s driver=%s\n" "${i##*/}" "$(cat $i/bInterfaceClass 2>/dev/null)" \
+         "$(cat $i/bAlternateSetting 2>/dev/null)" "${drv##*/}"
+     done
+   '
+   ```
+2. **Identify the reverting agent (read-only):**
+   ```sh
+   ssh root@169.254.1.0 '
+     grep -rln "bConfigurationValue" /etc/udev /lib/udev /usr/lib/udev 2>/dev/null
+     grep -rn "05ac\|bConfigurationValue" /etc/udev/rules.d /lib/udev/rules.d 2>/dev/null | head -40
+     for p in $(pidof vmostAuxInUSB); do
+       echo "pid $p: $(tr "\0" " " < /proc/$p/cmdline)"
+       grep -c bConfigurationValue /proc/$p/exe
+       ls -l /proc/$p/fd 2>/dev/null | grep -i "usb\|sys" | head
+     done
+     command -v udevadm && udevadm --version
+     ls -la /var/local/data/ResetMgr/CoreDump/ /var/local/data/ResetMgr/CoreDump/17 2>/dev/null
+   '
+   ```
+   If `udevadm` exists, keep `udevadm monitor --kernel --udev --property` running in a second SSH session during step 4. Its output shows who writes the configuration and when.
+3. **Install the visit-6 build** exactly as in the Visit 5 runbook (section 12, steps 1–4). Add to `carplay.conf`: `usb_sysfs_config_fallback=1` and `usb_config_stable_ms=1500` (a wider revert detector; worst case the reactor thread waits ≤ ~5 s, poll()-based, only while switching configurations; ~3.5 s with the default 750).
+4. **20 Hz read-only sysfs poll for 60 s while plugging the iPhone and starting CarPlay** (BusyBox `usleep`; ~1200 lines):
+   ```sh
+   ssh root@169.254.1.0 '
+     i=0
+     while [ "$i" -lt 1200 ]; do
+       printf "%s cfg=%s %s\n" "$(cut -d" " -f1 /proc/uptime)" \
+         "$(cat /sys/bus/usb/devices/3-1/bConfigurationValue 2>/dev/null)" \
+         "$(ls -d /sys/bus/usb/devices/3-1/3-1:* 2>/dev/null | sed "s#.*/##" | tr "\n" " ")"
+       usleep 50000 2>/dev/null || sleep 1
+       i=$((i + 1))
+     done > /tmp/v6_cfgpoll.txt
+   '
+   ```
+5. **Read the new log lines (decision tree)** in `/tmp/entry-carplay-service.log`:
+   - `daemon: scheduling: inherited SCHED_OTHER ...` means the RT hypothesis is dead. `inherited SCHED_FIFO/SCHED_RR ... -> reset to SCHED_OTHER` means carplayd *was* RT on Visit 5 and is fixed now.
+   - `switched Apple USB configuration 2 -> 6 (ioctl rc=0; kernel sysfs bConfigurationValue=6 interfaces=[3-1:6.0..6.6] stable for 1500 ms ...)` followed by USBMUX/Lockdown progress means the revert was transient or tied to timing. Continue with the Trust flow from section 12 step 5.
+   - `... kernel view reverted (N ms after the ioctl) ...` + `... reverted to 2 by another agent ...` + `other processes holding ... open: <pid:comm>` means the agent is active. Note N and compare with `/tmp/v6_cfgpoll.txt` and `udevadm monitor`. Then look at the `sysfs fallback:` lines: if the fallback is reverted too, the agent overrides any userspace selection and the next step is to find and neutralise it (udev rule / `vmostAuxInUSB` / kernel quirk). Do **not** kill BMW processes on this visit.
+   - `... kernel view not-applied ...` means the ioctl really had no kernel effect (kernel patch). The `sysfs fallback:` result decides whether sysfs works where the ioctl does not.
+   - `... failed with ENOENT: kernel configuration is now 2 (expected 6 ...)` means the revert happened after the stability window. Record the delay.
+   - USBMUX: `USBMUX <- VERSION reply v2 after N Bulk IN bytes (Bulk OUT completed X of Y ...)` must appear before `USBMUX v2 ready`. Every `lockdown ->` request should be answered by `lockdown <- N plaintext bytes`.
+6. **CPU / reboot watch** (read-only, once per minute during the session): `top -b -n 1 | head -15`, `dmesg | grep -c "RT throttling"`, `cat /proc/loadavg`, plus `grep -i "Cpus_allowed\|voluntary" /proc/$(pidof carplayd)/status`. If the head unit reboots unexpectedly again, run the step 2 `ls -la` of `/var/local/data/ResetMgr/CoreDump/` first after it is back.
+7. **Pull logs and revert** exactly as in section 12, steps 6–7. Also pull `/tmp/v6_cfgpoll.txt` and the `udevadm monitor` output.

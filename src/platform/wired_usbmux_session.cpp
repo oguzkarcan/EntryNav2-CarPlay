@@ -81,6 +81,10 @@ WiredUsbmuxSession::WiredUsbmuxSession()
       have_pending_pair_record_(false),
       repaired_stale_record_(false),
       trust_prompt_active_(false),
+      usb_rx_bytes_(0U),
+      usb_tx_queued_bytes_(0U),
+      usb_tx_completed_bytes_(0U),
+      usb_rx_chunks_(0U),
       timer_bridge_(this),
       step_timer_id_(0U),
       trust_retry_timer_id_(0U),
@@ -186,12 +190,23 @@ bool WiredUsbmuxSession::start(Reactor& reactor,
         }
     }
 
+    usb_rx_bytes_ = 0U;
+    usb_tx_queued_bytes_ = 0U;
+    usb_tx_completed_bytes_ = 0U;
+    usb_rx_chunks_ = 0U;
+
     state_ = kMuxHandshake;
     armStepTimer(config_.mux_handshake_timeout_ms);
     if (!mux_.start(this, this)) {
         failSession("USBMUX v2 handshake start failed");
         return false;
     }
+    CARPLAY_LOG_INFO(kTag,
+                     "USBMUX -> VERSION request v%u (%llu bytes queued for Bulk OUT); waiting <= %lld ms "
+                     "for the VERSION reply on Bulk IN",
+                     static_cast<unsigned>(usbmux::kUsbmuxVersion),
+                     static_cast<unsigned long long>(usb_tx_queued_bytes_),
+                     static_cast<long long>(config_.mux_handshake_timeout_ms));
     return state_ != kFailed;
 }
 
@@ -245,7 +260,27 @@ void WiredUsbmuxSession::feedUsbRx(const uint8_t* data, size_t len) {
     if (state_ == kIdle || state_ == kFailed || data == NULL || len == 0U) {
         return;
     }
+    usb_rx_bytes_ += len;
+    ++usb_rx_chunks_;
+    if (state_ != kReady && usb_rx_chunks_ <= 64U) {
+        CARPLAY_LOG_INFO(kTag, "USBMUX <- Bulk IN %llu bytes in state %s (total %llu)",
+                         static_cast<unsigned long long>(len), stateName(state_),
+                         static_cast<unsigned long long>(usb_rx_bytes_));
+    }
     mux_.feed(data, len);
+}
+
+void WiredUsbmuxSession::noteUsbTxCompleted(size_t len) {
+    if (state_ == kIdle) {
+        return;
+    }
+    usb_tx_completed_bytes_ += len;
+    if (state_ != kReady && state_ != kFailed) {
+        CARPLAY_LOG_INFO(kTag, "USBMUX -> Bulk OUT completed %llu bytes in state %s (total %llu/%llu)",
+                         static_cast<unsigned long long>(len), stateName(state_),
+                         static_cast<unsigned long long>(usb_tx_completed_bytes_),
+                         static_cast<unsigned long long>(usb_tx_queued_bytes_));
+    }
 }
 
 bool WiredUsbmuxSession::writeCarkit(const uint8_t* data, size_t len) {
@@ -273,7 +308,11 @@ bool WiredUsbmuxSession::sendUsbmuxBytes(const uint8_t* data, size_t len) {
     if (listener_ == NULL || state_ == kIdle || state_ == kFailed) {
         return false;
     }
-    return listener_->onUsbmuxTxBytes(data, len);
+    if (!listener_->onUsbmuxTxBytes(data, len)) {
+        return false;
+    }
+    usb_tx_queued_bytes_ += len;
+    return true;
 }
 
 void WiredUsbmuxSession::cancelAllTimers() {
@@ -401,6 +440,19 @@ void WiredUsbmuxSession::onUsbmuxReady() {
     if (state_ != kMuxHandshake) {
         return;
     }
+    // UsbmuxHost only reports ready after parsing a VERSION reply out of feedUsbRx() bytes; keep
+    // an explicit guard so "ready" can never be logged without real Bulk IN traffic.
+    if (usb_rx_bytes_ == 0U) {
+        failSession("USBMUX reported ready without any Bulk IN bytes");
+        return;
+    }
+    CARPLAY_LOG_INFO(kTag,
+                     "USBMUX <- VERSION reply v%u after %llu Bulk IN bytes (Bulk OUT completed %llu of "
+                     "%llu queued bytes); SETUP sent",
+                     static_cast<unsigned>(usbmux::kUsbmuxVersion),
+                     static_cast<unsigned long long>(usb_rx_bytes_),
+                     static_cast<unsigned long long>(usb_tx_completed_bytes_),
+                     static_cast<unsigned long long>(usb_tx_queued_bytes_));
     CARPLAY_LOG_INFO(kTag, "USBMUX v2 ready; connecting to lockdownd:%u",
                      static_cast<unsigned>(usbmux::kLockdownPort));
     lockdown_port_ = mux_.connectTcp(usbmux::kLockdownPort);
@@ -416,7 +468,10 @@ void WiredUsbmuxSession::onUsbmuxDiagnostic(const std::string& text) {
     CARPLAY_LOG_INFO(kTag, "usbmuxd diagnostic: %s", text.c_str());
 }
 
-void WiredUsbmuxSession::onUsbmuxTcpConnected(uint16_t local_port, uint16_t /*remote_port*/) {
+void WiredUsbmuxSession::onUsbmuxTcpConnected(uint16_t local_port, uint16_t remote_port) {
+    CARPLAY_LOG_INFO(kTag, "USBMUX TCP connected: local port %u -> iPhone port %u (state %s)",
+                     static_cast<unsigned>(local_port), static_cast<unsigned>(remote_port),
+                     stateName(state_));
     if (local_port == lockdown_port_ && state_ == kConnectingLockdown) {
         lockdown_framer_.reset();
         sendQueryType();
@@ -656,6 +711,14 @@ bool WiredUsbmuxSession::sendLockdownDict(const lockdown::PlistValue& dict) {
         failSession("Lockdown plist encode failed: " + err);
         return false;
     }
+    {
+        std::string request;
+        dict.getString("Request", request);
+        CARPLAY_LOG_INFO(kTag, "lockdown -> %s (%llu bytes, %s) in state %s",
+                         request.empty() ? "?" : request.c_str(),
+                         static_cast<unsigned long long>(frame.size()),
+                         lockdown_tls_enabled_ ? "TLS" : "plaintext", stateName(state_));
+    }
     if (lockdown_tls_enabled_) {
         if (!sendTlsPlaintext(lockdown_tls_.get(), lockdown_port_, &frame[0], frame.size(), err)) {
             failSession("Lockdown TLS send failed: " + err);
@@ -809,6 +872,8 @@ void WiredUsbmuxSession::beginLockdownTlsOrStartService() {
 }
 
 void WiredUsbmuxSession::handleLockdownPlaintext(const uint8_t* data, size_t len) {
+    CARPLAY_LOG_INFO(kTag, "lockdown <- %llu plaintext bytes in state %s",
+                     static_cast<unsigned long long>(len), stateName(state_));
     lockdown_framer_.append(data, len);
     const uint64_t my_gen = session_gen_;
     for (;;) {
