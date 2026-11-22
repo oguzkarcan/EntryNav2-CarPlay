@@ -28,6 +28,7 @@
 
 #include "carplay/cdc_ncm.hpp"
 #include "carplay/platform/reactor.hpp"
+#include "carplay/platform/usb_config_hold.hpp"
 #include "carplay/platform/tap_iface.hpp"
 #include "carplay/platform/usb_host.hpp"
 #include "carplay/platform/wired_usbmux_session.hpp"
@@ -134,6 +135,10 @@ struct UsbCarPlayBridgeConfig {
     size_t usbmux_in_urb_bytes;
     size_t usbmux_max_out_urbs_inflight;
     size_t usbmux_max_tx_queue_chunks;
+    // Visit 6: hold flag that suppresses BMW's 99-ipod.rules revert (see usb_config_hold.hpp).
+    // Created right before the configuration switch, removed on device teardown / stop.
+    // Empty = disabled (conf `usb_cfg_hold=0`, and the default for host tests).
+    std::string usbcfg_hold_path;
 };
 
 class UsbCarPlayBridgeListener {
@@ -166,6 +171,7 @@ public:
     const UsbBridgeStats& stats() const { return stats_; }
     const usb::CarPlayUsbSelection& selection() const { return selection_; }
     const ncm::NtbParameters& ntbParameters() const { return ntb_params_; }
+    bool usbConfigHoldHeld() const { return usbcfg_hold_.held(); }
     bool hasDeviceNcmMac() const { return has_device_ncm_mac_; }
     void getDeviceNcmMac(uint8_t mac_out[6]) const;
 
@@ -291,6 +297,7 @@ private:
     int64_t usbmux_trust_timeout_ms_;
 
     size_t consecutive_urb_errors_;
+    UsbConfigHold usbcfg_hold_;
 };
 
 }  // namespace platform

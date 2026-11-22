@@ -18,6 +18,7 @@
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/net_compat.hpp"
+#include "carplay/platform/usb_config_hold.hpp"
 #include "carplay/platform/safe_mode.hpp"
 #include "carplay/platform/sched_policy.hpp"
 #include "carplay/platform/service_contract.hpp"
@@ -343,6 +344,14 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 0b. Crash recovery: a USB configuration hold flag left by a previous carplayd that died
+    //     without cleaning up would keep BMW's udev revert rule suppressed (visit 6).
+    const std::string usbcfg_hold_path =
+        cli.has_runtime_dir
+            ? carplay::platform::joinPath(cli.runtime_dir, "entry-carplayd-usbcfg-hold")
+            : std::string(carplay::platform::contract::kUsbCfgHoldFile);
+    carplay::platform::UsbConfigHold::removeStale(usbcfg_hold_path, "carplayd startup");
+
     // 1. Load persistent configuration file (defaults: wireless=false, wired=false).
     carplay::platform::DaemonFileConfig file_cfg;
     std::string cfg_err;
@@ -403,6 +412,9 @@ int main(int argc, char** argv) {
     // 4. Assemble daemon config: safe defaults -> carplay.conf -> explicit CLI overrides.
     carplay::platform::CarPlayDaemonConfig cfg;
     carplay::platform::applyDaemonFileConfig(file_cfg, cfg);
+    if (file_cfg.usb_cfg_hold) {
+        cfg.connectivity_config.usb_bridge_config.usbcfg_hold_path = usbcfg_hold_path;
+    }
 
     if (cli.has_data_dir) {
         cfg.data_dir = cli.data_dir;

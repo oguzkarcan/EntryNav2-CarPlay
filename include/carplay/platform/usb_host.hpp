@@ -391,7 +391,7 @@ struct UsbHostConfig {
     uint32_t config_verify_timeout_ms;  // max wait for sysfs to show the target after the ioctl
     uint32_t config_stable_ms;          // target must stay in sysfs this long (revert detector)
     uint32_t config_poll_step_ms;       // poll() sleep between sysfs samples
-    bool sysfs_config_fallback;         // conf `usb_sysfs_config_fallback` (default 1)
+    bool sysfs_config_fallback;         // conf `usb_sysfs_config_fallback` (default 0, visit 6)
     uint32_t sysfs_config_wait_ms;      // max wait for `<port>:<cfg>.*` after the sysfs write
     bool sysfs_fallback_require_root;   // refuse the sysfs write unless euid == 0 (tests: false)
 
@@ -410,7 +410,7 @@ struct UsbHostConfig {
           config_verify_timeout_ms(500U),
           config_stable_ms(750U),
           config_poll_step_ms(25U),
-          sysfs_config_fallback(true),
+          sysfs_config_fallback(false),
           sysfs_config_wait_ms(1500U),
           sysfs_fallback_require_root(true) {}
 };

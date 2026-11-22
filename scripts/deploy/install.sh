@@ -6,6 +6,9 @@
 #   * /opt/hmi/data/ro/Plugins/EntryCarPlay/ (HMI plugin, manifest, XML, resource zips)
 #   * /var/local/data/CarPlay/carplay.conf (safe defaults: wireless=0, wired=0)
 #   * Optional systemd unit if --with-systemd is passed or <root>/etc/systemd/system exists
+#   * /etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules (USB configuration hold for wired
+#     CarPlay; inert unless carplayd creates /run/entry-carplayd-usbcfg-hold), then
+#     `udevadm control --reload-rules` (non-fatal). BMW's 99-ipod.rules is never modified.
 #
 # Backs up every modified pre-existing file byte-for-byte (with mode) and records all
 # created files/directories in <root>/var/local/data/CarPlay/.install-backup/ so
@@ -23,6 +26,8 @@ DRY_RUN=0
 NO_REMOUNT=0
 WITH_SYSTEMD="auto"
 KEEP_EXISTING_CONF=0
+WITH_UDEV_RULE=1
+UDEV_RULE_NAME="99-ipod_entrycarplay-usbcfg.rules"
 
 usage() {
     cat <<'EOF'
@@ -33,6 +38,8 @@ Usage: install.sh [options]
   --with-systemd       Always install entry-carplay.service into <root>/etc/systemd/system
   --no-systemd         Never install entry-carplay.service
   --keep-config        Do not overwrite existing carplay.conf (still backs up on first install)
+  --no-udev-rule       Do not install the udev USB configuration hold rule (wired CarPlay then
+                       cannot keep configuration 6 against BMW's 99-ipod.rules)
   --no-remount         Skip mount -o remount,rw/ro /
   --dry-run            Print every action without modifying anything
   -h, --help           Show help
@@ -53,6 +60,8 @@ while [ "$#" -gt 0 ]; do
             WITH_SYSTEMD=0; shift ;;
         --keep-config)
             KEEP_EXISTING_CONF=1; shift ;;
+        --no-udev-rule)
+            WITH_UDEV_RULE=0; shift ;;
         --no-remount)
             NO_REMOUNT=1; shift ;;
         --dry-run)
@@ -229,6 +238,9 @@ ddp_handoff=0
 # ddp_restore=reboot_prompt
 # MFi I2C coprocessor (default off; uncomment only after verifying /dev/i2c-0 ownership):
 # mfi_i2c=/dev/i2c-0:0x10
+# Wired: hold flag that suppresses BMW's 99-ipod.rules configuration revert (needs the udev rule
+# installed by install.sh; 0 = BMW behaviour, configuration 6 gets reverted to 2):
+usb_cfg_hold=1
 crash_guard_max=3
 crash_guard_window_sec=120
 crash_guard_stable_sec=120
@@ -304,6 +316,20 @@ fi
 # 5. Safe-mode config file
 install_generated_conf
 
+# 5b. udev USB configuration hold rule (additive; sorts right after BMW's 99-ipod.rules)
+UDEV_RULE_SRC="$SCRIPT_DIR/$UDEV_RULE_NAME"
+UDEV_RULE_INSTALLED=0
+if [ "$WITH_UDEV_RULE" -eq 1 ]; then
+    if [ -f "$UDEV_RULE_SRC" ]; then
+        backup_and_install_file "$UDEV_RULE_SRC" "etc/udev/rules.d/$UDEV_RULE_NAME" "0644"
+        UDEV_RULE_INSTALLED=1
+    else
+        echo "install.sh: WARNING: $UDEV_RULE_SRC missing; wired CarPlay configuration 6 will be reverted by 99-ipod.rules" >&2
+    fi
+else
+    log_act "skip udev rule $UDEV_RULE_NAME (--no-udev-rule)"
+fi
+
 # 6. Persistent uninstall script inside backup dir (survives /tmp wipe on reboot)
 UNINSTALL_SRC="$SCRIPT_DIR/uninstall.sh"
 if [ -f "$UNINSTALL_SRC" ]; then
@@ -320,6 +346,24 @@ if [ "$NO_REMOUNT" -eq 0 ] && [ "$IS_LIVE_ROOT" -eq 1 ]; then
         sync
         mount -o remount,ro /
         REMOUNTED_RW=0
+    fi
+fi
+
+# 7. Make udevd pick up the new rule now (it also notices the rules.d mtime on its own).
+#    Never fatal: the rule is loaded at the next boot at the latest.
+if [ "$UDEV_RULE_INSTALLED" -eq 1 ]; then
+    if [ "$IS_LIVE_ROOT" -eq 1 ]; then
+        log_act "udevadm control --reload-rules (non-fatal)"
+        if [ "$DRY_RUN" -eq 0 ]; then
+            if command -v udevadm >/dev/null 2>&1; then
+                udevadm control --reload-rules 2>/dev/null || udevadm control --reload 2>/dev/null ||
+                    echo "install.sh: WARNING: udevadm control --reload-rules failed; reboot to load $UDEV_RULE_NAME" >&2
+            else
+                echo "install.sh: WARNING: udevadm not found; reboot to load $UDEV_RULE_NAME" >&2
+            fi
+        fi
+    else
+        log_act "skip udevadm reload (root=$ROOT is not the live system)"
     fi
 fi
 

@@ -74,6 +74,7 @@ const char* g_app_key_file = contract::kAppKeyFile;
 const char* g_day_night_file = contract::kDayNightFile;
 const char* g_media_recall_file = contract::kMediaRecallFile;
 const char* g_ddp_needs_reboot_file = contract::kDdpNeedsRebootFile;
+const char* g_usbcfg_hold_file = contract::kUsbCfgHoldFile;
 const char* g_stop_file = contract::kServiceStop;
 const char* g_service_bin = contract::kService;
 const char* g_supervisor_bin = contract::kSupervisor;
@@ -86,6 +87,7 @@ char g_app_key_file_buf[576] = "";
 char g_day_night_file_buf[576] = "";
 char g_media_recall_file_buf[576] = "";
 char g_ddp_needs_reboot_file_buf[576] = "";
+char g_usbcfg_hold_file_buf[576] = "";
 char g_stop_file_buf[576] = "";
 char g_service_bin_buf[576] = "";
 char g_supervisor_bin_buf[576] = "";
@@ -178,6 +180,7 @@ void resetPluginConfigToDefaults() {
     g_day_night_file = contract::kDayNightFile;
     g_media_recall_file = contract::kMediaRecallFile;
     g_ddp_needs_reboot_file = contract::kDdpNeedsRebootFile;
+    g_usbcfg_hold_file = contract::kUsbCfgHoldFile;
     g_stop_file = contract::kServiceStop;
     g_service_bin = contract::kService;
     g_supervisor_bin = contract::kSupervisor;
@@ -466,6 +469,13 @@ void* reapDaemonChild(void* arg) {
                    (WIFEXITED(status) && WEXITSTATUS(status) == 127)
                        ? " : 127 = start refused before/at exec"
                        : "");
+            // carplayd removes its USB configuration hold flag itself on a clean exit; after a
+            // crash it would keep BMW's udev revert rule suppressed until the next start.
+            if (g_usbcfg_hold_file != NULL && g_usbcfg_hold_file[0] != '\0' &&
+                unlink(g_usbcfg_hold_file) == 0) {
+                appLog("launch: removed USB configuration hold flag %s left by pid %d",
+                       g_usbcfg_hold_file, static_cast<int>(pid));
+            }
         }
     } catch (...) {
     }
@@ -1359,6 +1369,9 @@ __attribute__((visibility("default"))) void entryCarPlaySetFrameworkApiForTest(
             snprintf(g_ddp_needs_reboot_file_buf, sizeof(g_ddp_needs_reboot_file_buf),
                      "%s/ddp-needs-reboot", g_data_dir);
             g_ddp_needs_reboot_file = g_ddp_needs_reboot_file_buf;
+            snprintf(g_usbcfg_hold_file_buf, sizeof(g_usbcfg_hold_file_buf),
+                     "%s/usbcfg-hold", g_data_dir);
+            g_usbcfg_hold_file = g_usbcfg_hold_file_buf;
             g_supervisor_bin = "";
             g_service_bin = "";
         }

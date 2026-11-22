@@ -27,6 +27,7 @@
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/lockdown_openssl.hpp"
 #include "carplay/platform/safe_mode.hpp"
+#include "carplay/platform/usb_config_hold.hpp"
 #include "carplay/platform/usb_host.hpp"
 #include "carplay/platform/vmost_client.hpp"
 
@@ -1032,6 +1033,46 @@ CompatReport runCompatChecks(const CompatCheckConfig& config, CompatSystemOps* o
             report.add(kCompatLineWarn, "usbfs", usb_detail + " (not writable)");
         } else {
             report.add(kCompatLineBlock, "usbfs", usb_detail);
+        }
+    }
+
+    // 6b. Visit 6: BMW's 99-ipod.rules reverts the iPhone from configuration 6 to 2 unless our
+    //     udev override rule is installed and carplayd may create its hold flag.
+    {
+        const bool wired_wanted = usb_mode || file_cfg.wired;
+        const CompatLineLevel missing_level = wired_wanted ? kCompatLineWarn : kCompatLineInfo;
+        const bool bmw_rule = ops.pathExists(config.bmw_ipod_rule_file);
+        const bool our_rule = ops.pathExists(config.usbcfg_rule_file);
+        if (!file_cfg.usb_cfg_hold) {
+            report.add(bmw_rule ? missing_level : kCompatLineInfo, "udev_usbcfg",
+                       "usb_cfg_hold=0 in carplay.conf: carplayd will not create " +
+                           config.usbcfg_hold_file +
+                           (bmw_rule ? std::string("; BMW ") + config.bmw_ipod_rule_file +
+                                           " will revert USB configuration 6 -> 2"
+                                     : std::string()));
+        } else if (!bmw_rule) {
+            report.add(kCompatLineInfo, "udev_usbcfg",
+                       config.bmw_ipod_rule_file + " absent (no BMW configuration revert rule)" +
+                           (our_rule ? "; override " + config.usbcfg_rule_file + " installed"
+                                     : std::string()));
+        } else if (our_rule) {
+            report.add(kCompatLineOk, "udev_usbcfg",
+                       config.usbcfg_rule_file + " installed (suppresses the " +
+                           config.bmw_ipod_rule_file + " revert RUN while " +
+                           config.usbcfg_hold_file + " exists)");
+        } else {
+            report.add(missing_level, "udev_usbcfg",
+                       config.usbcfg_rule_file + " missing: BMW " + config.bmw_ipod_rule_file +
+                           " will revert the iPhone from USB configuration 6 to 2 within ~50 ms "
+                           "and wired CarPlay cannot start; reinstall with install.sh (it adds "
+                           "the udev override rule) and reboot or run `udevadm control "
+                           "--reload-rules`");
+        }
+        if (ops.pathExists(config.usbcfg_hold_file)) {
+            report.add(kCompatLineInfo, "udev_usbcfg_hold",
+                       config.usbcfg_hold_file +
+                           " present (a wired session is active, or a stale flag from a crashed "
+                           "carplayd; it is removed at the next carplayd start)");
         }
     }
 

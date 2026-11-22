@@ -1,5 +1,6 @@
 #include "carplay/cdc_ncm.hpp"
 #include "carplay/iap2_wire.hpp"
+#include "carplay/platform/file_util.hpp"
 #include "carplay/platform/reactor.hpp"
 #include "carplay/platform/tap_iface.hpp"
 #include "carplay/platform/usb_carplay_bridge.hpp"
@@ -718,7 +719,9 @@ public:
           reset_calls_(0),
           ignored_count_(0),
           switch_ok_(true),
-          claim_fail_status_(kUsbClaimOk) {
+          claim_fail_status_(kUsbClaimOk),
+          hold_present_at_switch_(0),
+          switch_cfg_fail_(false) {
         ntb_params_ = ncm::NtbParameters::defaults();
         mode_bytes_.push_back(0x01U);
         mode_bytes_.push_back(0x00U);
@@ -758,9 +761,16 @@ public:
                                      UsbClaimStatus& status_out,
                                      std::string& driver_out) {
         ++set_cfg_calls_;
+        if (!hold_probe_path_.empty() && access(hold_probe_path_.c_str(), F_OK) == 0) {
+            ++hold_present_at_switch_;
+        }
+        driver_out.clear();
+        if (switch_cfg_fail_) {
+            status_out = kUsbClaimConfigNotApplied;
+            return false;
+        }
         info_.configuration_value = target_config_value;
         status_out = kUsbClaimOk;
-        driver_out.clear();
         return true;
     }
 
@@ -979,6 +989,9 @@ public:
     int ignored_count_;
     bool switch_ok_;
     UsbClaimStatus claim_fail_status_;
+    std::string hold_probe_path_;   // switchConfiguration() records whether this file exists
+    int hold_present_at_switch_;
+    bool switch_cfg_fail_;
     std::string claim_fail_driver_;
     std::vector<uint8_t> mode_bytes_;
     std::vector<uint8_t> claimed_ifaces_;
@@ -1439,6 +1452,98 @@ TEST_CASE(bridgeArrivalIap2AndNcmBidirectionalRoundTrip) {
     bridge.stop();
     CHECK_EQ(kBridgeStopped, bridge.state());
     CHECK(!fake_tap.isOpen());
+}
+
+TEST_CASE(bridgeUsbConfigHoldFlagLifecycle) {
+#ifdef __linux__
+    char tmpl[] = "/tmp/carplay_hold_XXXXXX";
+    char* root = mkdtemp(tmpl);
+    REQUIRE(root != NULL);
+    const std::string hold = std::string(root) + "/usbcfg-hold";
+
+    Reactor reactor;
+    REQUIRE(reactor.init());
+    FakeUsbHost fake_usb;
+    fake_usb.hold_probe_path_ = hold;
+    FakeTapPort fake_tap;
+    UsbCarPlayBridgeConfig cfg;
+    cfg.usbcfg_hold_path = hold;
+    {
+        UsbCarPlayBridge bridge(fake_usb, fake_tap, cfg);
+        RecordingBridgeListener listener;
+        REQUIRE(bridge.start(reactor, &listener));
+        CHECK(access(hold.c_str(), F_OK) != 0);  // nothing before a device arrives
+
+        // 1. The flag exists BEFORE the configuration switch and while the session runs.
+        fake_usb.simulateArrival(buildSyntheticCarPlayBlob(true), 1U);
+        CHECK_EQ(kBridgeActive, bridge.state());
+        CHECK_EQ(1, fake_usb.set_cfg_calls_);
+        CHECK_EQ(1, fake_usb.hold_present_at_switch_);
+        CHECK(bridge.usbConfigHoldHeld());
+        std::vector<uint8_t> raw;
+        REQUIRE(carplay::platform::readFileBounded(hold, 512U, raw) ==
+                carplay::platform::kFileReadOk);
+        const std::string text(raw.begin(), raw.end());
+        CHECK(text.compare(0, 4, "pid=") == 0);
+        CHECK(text.find("cfg 1 -> 4") != std::string::npos);
+
+        // 2. Device removal (wired session end) removes it.
+        fake_usb.simulateRemoval();
+        CHECK(access(hold.c_str(), F_OK) != 0);
+        CHECK(!bridge.usbConfigHoldHeld());
+
+        // 3. A failed switch (give-up path) removes it too.
+        fake_usb.switch_cfg_fail_ = true;
+        fake_usb.simulateArrival(buildSyntheticCarPlayBlob(true), 1U);
+        CHECK_EQ(2, fake_usb.hold_present_at_switch_);
+        CHECK(access(hold.c_str(), F_OK) != 0);
+        CHECK(!bridge.usbConfigHoldHeld());
+
+        // 4. bridge.stop() during an active session removes it.
+        fake_usb.switch_cfg_fail_ = false;
+        fake_usb.simulateRemoval();
+        fake_usb.simulateArrival(buildSyntheticCarPlayBlob(true), 1U);
+        CHECK(access(hold.c_str(), F_OK) == 0);
+        bridge.stop();
+        CHECK(access(hold.c_str(), F_OK) != 0);
+
+        // 5. Destruction while held ("daemon exit") removes it.
+        REQUIRE(bridge.start(reactor, &listener));
+        fake_usb.simulateRemoval();
+        fake_usb.simulateArrival(buildSyntheticCarPlayBlob(true), 1U);
+        CHECK(access(hold.c_str(), F_OK) == 0);
+    }
+    CHECK(access(hold.c_str(), F_OK) != 0);
+
+    // 6. Disabled (empty path): never created.
+    {
+        UsbCarPlayBridge bridge(fake_usb, fake_tap);
+        RecordingBridgeListener listener;
+        REQUIRE(bridge.start(reactor, &listener));
+        fake_usb.simulateRemoval();
+        const int before = fake_usb.hold_present_at_switch_;
+        fake_usb.simulateArrival(buildSyntheticCarPlayBlob(true), 1U);
+        CHECK_EQ(before, fake_usb.hold_present_at_switch_);
+        CHECK(!bridge.usbConfigHoldHeld());
+        bridge.stop();
+    }
+
+    // 7. Stale flag cleanup at startup: a flag owned by this (non-carplayd) process or a dead pid
+    //    is removed; a missing flag reports false.
+    const std::string stale = "pid=999999 mono_ms=1 stale\n";
+    REQUIRE(carplay::platform::writeFileAtomic(
+        hold, reinterpret_cast<const uint8_t*>(stale.data()), stale.size()));
+    CHECK(carplay::platform::UsbConfigHold::removeStale(hold, "test startup"));
+    CHECK(access(hold.c_str(), F_OK) != 0);
+    CHECK(!carplay::platform::UsbConfigHold::removeStale(hold, "test startup"));
+    const std::string junk = "garbage";
+    REQUIRE(carplay::platform::writeFileAtomic(
+        hold, reinterpret_cast<const uint8_t*>(junk.data()), junk.size()));
+    CHECK(carplay::platform::UsbConfigHold::removeStale(hold, "test startup"));
+    CHECK(access(hold.c_str(), F_OK) != 0);
+
+    rmdir(root);
+#endif
 }
 
 TEST_CASE(bridgeIap2OnlyVendorSwitchAndReplug) {

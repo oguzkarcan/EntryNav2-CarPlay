@@ -54,6 +54,11 @@ static const char* const kWirelessLock = "/tmp/entry-carplayd-wireless.lock";
 static const char* const kMediaRecallFile = "/tmp/entry-carplayd-media-recall";
 static const char* const kDdpNeedsRebootFile = "/tmp/entry-carplayd-ddp-needs-reboot";
 
+// ---- Runtime file in /run (root-only tmpfs, cleared across reboot) ----
+// USB configuration hold flag tested by the installed udev override rule
+// (scripts/deploy/99-ipod_entrycarplay-usbcfg.rules; see usb_config_hold.hpp).
+static const char* const kUsbCfgHoldFile = "/run/entry-carplayd-usbcfg-hold";
+
 // ---- Abstract Unix domain datagram socket name (\0entry-carplayd-control) ----
 static const char* const kControlName = "entry-carplayd-control";
 

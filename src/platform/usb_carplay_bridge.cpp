@@ -107,7 +107,8 @@ UsbCarPlayBridge::UsbCarPlayBridge(UsbHostInterface& usb,
       usbmux_step_timeout_ms_(5000),
       usbmux_trust_retry_ms_(1000),
       usbmux_trust_timeout_ms_(60000),
-      consecutive_urb_errors_(0) {
+      consecutive_urb_errors_(0),
+      usbcfg_hold_(config.usbcfg_hold_path) {
     std::memset(device_ncm_mac_, 0, sizeof(device_ncm_mac_));
 }
 
@@ -137,6 +138,7 @@ void UsbCarPlayBridge::stop() {
         return;
     }
     awaiting_reenum_from_switch_ = false;
+    usbcfg_hold_.release("bridge stopped");
     teardownDevice(false, true);
     usb_->stop();
     reactor_ = NULL;
@@ -306,6 +308,20 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
     }
 
     {
+        if (usbcfg_hold_.enabled()) {
+            // Must exist before the ioctl: the interface remove/add uevents of the switch are
+            // what trigger BMW's 99-ipod.rules RUN (echo 2 > bConfigurationValue).
+            char detail[160];
+            std::snprintf(detail, sizeof(detail),
+                          "wired session: %04x:%04x port=%s bus=%u dev=%u cfg %u -> %u",
+                          static_cast<unsigned>(info.vendor_id),
+                          static_cast<unsigned>(info.product_id),
+                          info.sysfs_name.empty() ? "?" : info.sysfs_name.c_str(),
+                          static_cast<unsigned>(info.bus_num), static_cast<unsigned>(info.dev_num),
+                          static_cast<unsigned>(info.configuration_value),
+                          static_cast<unsigned>(selection_.configuration_value));
+            usbcfg_hold_.acquire(detail);
+        }
         UsbClaimStatus cfg_status = kUsbClaimError;
         std::string cfg_driver;
         if (!usb_->switchConfiguration(selection_.configuration_value,
@@ -959,6 +975,7 @@ void UsbCarPlayBridge::teardownDevice(bool notify_listener, bool close_usb) {
     if (close_usb && usb_->isDeviceOpen()) {
         usb_->closeCurrentDevice();
     }
+    usbcfg_hold_.release("wired session ended");
 
     selection_ = usb::CarPlayUsbSelection();
     ntb_params_ = ncm::NtbParameters();

@@ -22,6 +22,7 @@
 #include "carplay/platform/bt_transport.hpp"
 #include "carplay/platform/mfi_i2c.hpp"
 #include "carplay/platform/service_contract.hpp"
+#include "carplay/platform/usb_config_hold.hpp"
 
 namespace carplay {
 namespace platform {
@@ -85,6 +86,9 @@ struct CompatCheckConfig {
     std::string hmi_lib_dir;
     std::string ilm_ctl_path;
     std::string compositor_conf_path;
+    std::string usbcfg_rule_file;     // our udev override rule (visit 6)
+    std::string bmw_ipod_rule_file;   // BMW's configuration revert rule
+    std::string usbcfg_hold_file;     // hold flag tested by the override rule
     std::vector<std::string> extra_lib_dirs;
 
     CompatCheckConfig()
@@ -100,7 +104,10 @@ struct CompatCheckConfig {
           usbfs_dir("/dev/bus/usb"),
           hmi_lib_dir("/opt/hmi/lib"),
           ilm_ctl_path("LayerManagerControl"),
-          compositor_conf_path("/etc/wayland/compositor.conf") {
+          compositor_conf_path("/etc/wayland/compositor.conf"),
+          usbcfg_rule_file(usbcfg_hold::kRuleFile),
+          bmw_ipod_rule_file(usbcfg_hold::kBmwIpodRuleFile),
+          usbcfg_hold_file(contract::kUsbCfgHoldFile) {
         extra_lib_dirs.push_back("/usr/local/lib");
         extra_lib_dirs.push_back("/opt/hmi/lib");
     }

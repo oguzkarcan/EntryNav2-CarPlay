@@ -451,6 +451,82 @@ TEST_CASE(compatConfigFileAndKillSwitchReporting) {
     removeTempDir(dir);
 }
 
+TEST_CASE(compatUdevUsbcfgHoldRuleStates) {
+    const std::string dir = makeTempDir("compat_udev");
+    const std::string conf_path = plat::joinPath(dir, "carplay.conf");
+    const std::string wired_body = "wireless=0\nwired=1\n";
+    REQUIRE(plat::writeFileAtomic(
+        conf_path, reinterpret_cast<const uint8_t*>(wired_body.data()), wired_body.size()));
+
+    plat::CompatCheckConfig cfg;
+    cfg.data_dir = dir;
+    cfg.config_file = conf_path;
+    cfg.state_file = plat::joinPath(dir, "state");
+    CHECK_EQ(std::string("/etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules"), cfg.usbcfg_rule_file);
+    CHECK_EQ(std::string("/etc/udev/rules.d/99-ipod.rules"), cfg.bmw_ipod_rule_file);
+    CHECK_EQ(std::string("/run/entry-carplayd-usbcfg-hold"), cfg.usbcfg_hold_file);
+
+    {
+        // Wired enabled, BMW rule present, override missing -> @warn with a clear message.
+        FakeCompatSystemOps ops;
+        ops.existing_paths.insert(cfg.bmw_ipod_rule_file);
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        const plat::CompatLine* l = findLine(r, "udev_usbcfg");
+        REQUIRE(l != NULL);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineWarn), static_cast<int>(l->level));
+        CHECK(l->detail.find("missing") != std::string::npos);
+        CHECK(l->detail.find("6 to 2") != std::string::npos);
+        CHECK(!r.hasBlockingFailure());
+        CHECK(findLine(r, "udev_usbcfg_hold") == NULL);
+    }
+    {
+        // Both rules installed, stale flag present -> @ok + @info.
+        FakeCompatSystemOps ops;
+        ops.existing_paths.insert(cfg.bmw_ipod_rule_file);
+        ops.existing_paths.insert(cfg.usbcfg_rule_file);
+        ops.existing_paths.insert(cfg.usbcfg_hold_file);
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineOk),
+                 static_cast<int>(findLine(r, "udev_usbcfg")->level));
+        REQUIRE(findLine(r, "udev_usbcfg_hold") != NULL);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineInfo),
+                 static_cast<int>(findLine(r, "udev_usbcfg_hold")->level));
+    }
+    {
+        // No BMW rule -> informational only.
+        FakeCompatSystemOps ops;
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineInfo),
+                 static_cast<int>(findLine(r, "udev_usbcfg")->level));
+    }
+    {
+        // usb_cfg_hold=0 with the BMW rule and wired=1 -> @warn.
+        const std::string off_body = "wireless=0\nwired=1\nusb_cfg_hold=0\n";
+        REQUIRE(plat::writeFileAtomic(
+            conf_path, reinterpret_cast<const uint8_t*>(off_body.data()), off_body.size()));
+        FakeCompatSystemOps ops;
+        ops.existing_paths.insert(cfg.bmw_ipod_rule_file);
+        ops.existing_paths.insert(cfg.usbcfg_rule_file);
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        const plat::CompatLine* l = findLine(r, "udev_usbcfg");
+        REQUIRE(l != NULL);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineWarn), static_cast<int>(l->level));
+        CHECK(l->detail.find("usb_cfg_hold=0") != std::string::npos);
+    }
+    {
+        // Wireless-only config: a missing override is informational, not a warning.
+        const std::string wl_body = "wireless=1\nwired=0\n";
+        REQUIRE(plat::writeFileAtomic(
+            conf_path, reinterpret_cast<const uint8_t*>(wl_body.data()), wl_body.size()));
+        FakeCompatSystemOps ops;
+        ops.existing_paths.insert(cfg.bmw_ipod_rule_file);
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineInfo),
+                 static_cast<int>(findLine(r, "udev_usbcfg")->level));
+    }
+    removeTempDir(dir);
+}
+
 TEST_CASE(compatRuntimeLibGroupTableCoversManifest) {
     size_t n = 0U;
     const plat::CompatLibGroupSpec* groups = plat::compatRuntimeLibGroups(n);

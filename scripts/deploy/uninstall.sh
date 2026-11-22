@@ -5,6 +5,7 @@
 #   * Restores every backed-up pre-existing file byte-for-byte with original mode
 #   * Removes every file newly added by install.sh
 #   * Removes newly created directories in reverse order (only if empty)
+#   * Removes the udev USB configuration hold rule + the /run hold flag and reloads udev rules
 
 set -eu
 
@@ -58,6 +59,9 @@ MANIFEST="$BACKUP_DIR/manifest.txt"
 DIRS_LOG="$BACKUP_DIR/created_dirs.txt"
 FILES_DIR="$BACKUP_DIR/files"
 DATA_DIR="$R/var/local/data/CarPlay"
+UDEV_RULE_REL="etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules"
+USBCFG_HOLD_FLAG="$R/run/entry-carplayd-usbcfg-hold"
+UDEV_RULE_REMOVED=0
 
 # Runtime files created by carplayd / libEntryCarPlay.so in /var/local/data/CarPlay
 # (not in install manifest; removed on full uninstall unless --keep-data is given).
@@ -133,6 +137,11 @@ if [ ! -f "$MANIFEST" ]; then
             [ "$DRY_RUN" -eq 1 ] || rm -rf "$p"
         fi
     done
+    if [ -e "$R/$UDEV_RULE_REL" ]; then
+        log_act "rm -f $R/$UDEV_RULE_REL"
+        [ "$DRY_RUN" -eq 1 ] || rm -f "$R/$UDEV_RULE_REL"
+        UDEV_RULE_REMOVED=1
+    fi
     if [ "$KEEP_DATA" -eq 0 ] && [ -e "$R/var/local/data/CarPlay" ]; then
         log_act "rm -rf $R/var/local/data/CarPlay"
         [ "$DRY_RUN" -eq 1 ] || rm -rf "$R/var/local/data/CarPlay"
@@ -156,6 +165,9 @@ else
                 if [ -e "$target" ] || [ -L "$target" ]; then
                     log_act "rm -f $target"
                     [ "$DRY_RUN" -eq 1 ] || rm -f "$target"
+                    if [ "$rel" = "$UDEV_RULE_REL" ]; then
+                        UDEV_RULE_REMOVED=1
+                    fi
                 fi
                 ;;
             RESTORE)
@@ -212,6 +224,28 @@ $rev_list"
         if [ "$KEEP_DATA" -eq 0 ] && [ -d "$DATA_DIR" ]; then
             rmdir "$DATA_DIR" 2>/dev/null || true
         fi
+    fi
+fi
+
+# The hold flag only exists while carplayd runs a wired session (tmpfs; gone after reboot).
+if [ -e "$USBCFG_HOLD_FLAG" ]; then
+    log_act "rm -f $USBCFG_HOLD_FLAG"
+    [ "$DRY_RUN" -eq 1 ] || rm -f "$USBCFG_HOLD_FLAG"
+fi
+
+if [ "$UDEV_RULE_REMOVED" -eq 1 ]; then
+    if [ "$IS_LIVE_ROOT" -eq 1 ]; then
+        log_act "udevadm control --reload-rules (non-fatal)"
+        if [ "$DRY_RUN" -eq 0 ]; then
+            if command -v udevadm >/dev/null 2>&1; then
+                udevadm control --reload-rules 2>/dev/null || udevadm control --reload 2>/dev/null ||
+                    echo "uninstall.sh: WARNING: udevadm control --reload-rules failed; reboot to unload the rule" >&2
+            else
+                echo "uninstall.sh: WARNING: udevadm not found; reboot to unload the rule" >&2
+            fi
+        fi
+    else
+        log_act "skip udevadm reload (root=$ROOT is not the live system)"
     fi
 fi
 

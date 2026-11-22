@@ -72,9 +72,13 @@ TEST_CASE(safeModeConfigMissingUsesDisabledDefaults) {
     CHECK(!dcfg.connectivity_config.enable_wireless);
     CHECK(!dcfg.connectivity_config.enable_wired);
     CHECK(!dcfg.connectivity_config.usb_host_config.detach_usbfs_driver);
-    // Visit 5: the sysfs SET_CONFIGURATION fallback is on by default, stability window 750 ms.
-    CHECK(cfg.usb_sysfs_config_fallback);
-    CHECK(dcfg.connectivity_config.usb_host_config.sysfs_config_fallback);
+    // Visit 6: the sysfs SET_CONFIGURATION fallback is OFF by default (it fed the re-add storm);
+    // the udev revert-rule hold flag is on by default. Stability window 750 ms.
+    CHECK(!cfg.usb_sysfs_config_fallback);
+    CHECK(!dcfg.connectivity_config.usb_host_config.sysfs_config_fallback);
+    CHECK(cfg.usb_cfg_hold);
+    CHECK_EQ(std::string(plat::contract::kUsbCfgHoldFile),
+             dcfg.connectivity_config.usb_bridge_config.usbcfg_hold_path);
     CHECK_EQ(750U, dcfg.connectivity_config.usb_host_config.config_stable_ms);
     CHECK(!dcfg.mfi_i2c_config.enabled);
     removeTempDir(dir);
@@ -98,7 +102,8 @@ TEST_CASE(safeModeConfigValidAndInvalidParsing) {
         "crash_guard_max = 4\n"
         "crash_guard_window_sec = 90\n"
         "crash_guard_stable_sec = 60\n"
-        "usb_sysfs_config_fallback = 0\n"
+        "usb_sysfs_config_fallback = 1\n"
+        "usb_cfg_hold = 0\n"
         "usb_config_stable_ms = 1200\n";
     REQUIRE(plat::writeFileAtomic(
         path, reinterpret_cast<const uint8_t*>(valid.data()), valid.size()));
@@ -122,12 +127,14 @@ TEST_CASE(safeModeConfigValidAndInvalidParsing) {
     CHECK_EQ(4, cfg.crash_guard_max);
     CHECK_EQ(90, static_cast<int>(cfg.crash_guard_window_sec));
     CHECK_EQ(60, static_cast<int>(cfg.crash_guard_stable_sec));
-    CHECK(!cfg.usb_sysfs_config_fallback);
+    CHECK(cfg.usb_sysfs_config_fallback);
+    CHECK(!cfg.usb_cfg_hold);
     CHECK_EQ(1200U, cfg.usb_config_stable_ms);
     {
         plat::CarPlayDaemonConfig dcfg;
         plat::applyDaemonFileConfig(cfg, dcfg);
-        CHECK(!dcfg.connectivity_config.usb_host_config.sysfs_config_fallback);
+        CHECK(dcfg.connectivity_config.usb_host_config.sysfs_config_fallback);
+        CHECK(dcfg.connectivity_config.usb_bridge_config.usbcfg_hold_path.empty());
         CHECK_EQ(1200U, dcfg.connectivity_config.usb_host_config.config_stable_ms);
     }
 
@@ -156,6 +163,7 @@ TEST_CASE(safeModeConfigValidAndInvalidParsing) {
         "mfi_i2c=/dev/i2c-0:\n",
         "unknown_key=1\n",
         "usb_sysfs_config_fallback=perhaps\n",
+        "usb_cfg_hold=2\n",
         "usb_config_stable_ms=9000\n",
         "no_equals_sign\n"
     };

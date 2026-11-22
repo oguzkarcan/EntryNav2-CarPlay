@@ -20,7 +20,8 @@
 #                   UTC wall time every 10 s.
 #      udev_monitor.txt  background `udevadm monitor --kernel --udev --property` (if present).
 #   3. dmesg_after.txt, service_usb.txt (usb lines of /tmp/entry-carplay-service.log),
-#      mediaplayer_usbc.txt (tails of vmostAuxInUSB's /tmp/Mediaplayer/*_USBC_* traces), clock.txt.
+#      mediaplayer_usbc.txt (listing of /tmp/Mediaplayer + tails of its USB/iAP/DDPS/CarPlay traces),
+#      clock.txt.
 #
 # carplayd log lines start with "<CLOCK_MONOTONIC s> <UTC wall>", dmesg with kernel seconds and
 # samples.txt with /proc/uptime: on the head unit (no suspend) these three clocks agree to within
@@ -107,6 +108,7 @@ SAMPLES="$OUT_DIR/samples.txt"
 HOLDERS="$OUT_DIR/holders.txt"
 UDEVMON="$OUT_DIR/udev_monitor.txt"
 CLOCKF="$OUT_DIR/clock.txt"
+HOLD_FLAG="$R/run/entry-carplayd-usbcfg-hold"
 
 UDEV_PID=""
 STOPPING=0
@@ -220,23 +222,28 @@ detect_port() {
     return 1
 }
 
-# Prints "pid comm target" for every fd that points at /dev/bus/usb/* or a sysfs
-# bConfigurationValue file. One `ls -l` + awk; comm is read from /proc/<pid>/comm.
+# Prints "pid:comm target" for every fd that points at /dev/bus/usb/* or a sysfs
+# bConfigurationValue file, then "# fd links scanned: N".
+# Visit 6 fix: the old version ran `ls -l /proc/*/fd` and took the pid from BusyBox's
+# "<dir>:" headers; with hundreds of short-lived processes (the udev re-add storm spawns a bash
+# per event) a vanished directory shifted/omitted headers and carplayd's /dev/bus/usb/003/106
+# fd was not attributed. Listing the fd symlinks themselves as operands puts the pid into every
+# output line ("/proc/<pid>/fd/<n> -> <target>"), so nothing depends on headers or ordering.
 holders_scan() {
-    # `ls -l` prints "<dir>:" headers only when given more than one directory.
-    set -- "$R"/proc/[0-9]*/fd
-    _only=""
-    if [ "$#" -eq 1 ]; then
-        _only=${1%/fd}
-        _only=${_only##*/}
-    fi
-    ls -l "$@" 2>/dev/null | awk -v pid="$_only" '
-        /\/proc\/[0-9]+\/fd:$/ {
-            p = $0; sub(/\/fd:$/, "", p); sub(/.*\/proc\//, "", p); pid = p; next
+    ls -l "$R"/proc/[0-9]*/fd/[0-9]* 2>/dev/null | awk '
+        / -> / {
+            n++
+            t = $0; sub(/.* -> /, "", t)
+            if (t !~ /^\/dev\/bus\/usb\// && t !~ /bConfigurationValue/) next
+            l = $0; sub(/ -> .*/, "", l)
+            if (match(l, /\/proc\/[0-9]+\/fd\//) == 0) next
+            p = substr(l, RSTART + 6, RLENGTH - 10)
+            print p, t
         }
-        /-> \/dev\/bus\/usb\// || /bConfigurationValue/ {
-            t = $0; sub(/.*-> /, "", t); print pid, t
-        }' 2>/dev/null | sort -u | while read -r _pid _target; do
+        END { printf "# fd links scanned: %d\n", n }' 2>/dev/null | sort -u | while read -r _pid _target; do
+        case "$_pid" in
+            '#') printf '%s %s\n' "$_pid" "$_target"; continue ;;
+        esac
         _comm=$(read_attr "$R/proc/$_pid/comm")
         printf '%s:%s %s\n' "$_pid" "${_comm:-?}" "$_target"
     done
@@ -274,6 +281,21 @@ aux_pids() {
     if [ -r "$R/etc/udev/udev.conf" ]; then
         echo "--- /etc/udev/udev.conf"
         grep -v '^[[:space:]]*#' "$R/etc/udev/udev.conf" 2>/dev/null | grep -v '^[[:space:]]*$'
+    fi
+
+    hdr "EntryNav2-CarPlay USB configuration hold (udev override rule + flag)"
+    HOLD_RULE_F="$R/etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules"
+    if [ -f "$HOLD_RULE_F" ]; then
+        echo "rule: present ($(wc -c < "$HOLD_RULE_F" 2>/dev/null | tr -d ' ') bytes)"
+        grep -v '^[[:space:]]*#' "$HOLD_RULE_F" 2>/dev/null | grep -v '^[[:space:]]*$'
+    else
+        echo "rule: MISSING (${HOLD_RULE_F#"$R"})"
+    fi
+    echo "rules.d order (99-*): $(ls "$R/etc/udev/rules.d" 2>/dev/null | grep '^99-' | LC_ALL=C sort | tr '\n' ' ')"
+    if [ -e "$HOLD_FLAG" ]; then
+        echo "flag: present: $(cat "$HOLD_FLAG" 2>/dev/null)"
+    else
+        echo "flag: absent (${HOLD_FLAG#"$R"})"
     fi
 
     hdr "udevadm / udevd"
@@ -420,7 +442,7 @@ fi
 
 dmesg 2>/dev/null > "$OUT_DIR/dmesg_before.txt" || true
 
-echo "# <uptime> cfg=<bConfigurationValue> dev=<busnum>/<devnum> port=<port> if=[<interfaces>]" > "$SAMPLES"
+echo "# <uptime> cfg=<bConfigurationValue> dev=<busnum>/<devnum> port=<port> if=[<interfaces>] hold=<usbcfg hold flag 0|1>" > "$SAMPLES"
 : > "$HOLDERS"
 
 read_uptime
@@ -460,7 +482,9 @@ while [ "$i" -lt "$MAX_SAMPLES" ]; do
             ifs="$ifs${ifs:+,}${it##*/}"
         done
     fi
-    state="cfg=$cfg dev=$bus/$dev port=${cur_port:--} if=[$ifs]"
+    hold=0
+    [ -e "$HOLD_FLAG" ] && hold=1
+    state="cfg=$cfg dev=$bus/$dev port=${cur_port:--} if=[$ifs] hold=$hold"
     if [ "$state" != "$prev_state" ]; then
         if [ -n "$prev_state" ]; then
             changes=$((changes + 1))
@@ -502,12 +526,30 @@ if [ -r "$R$SERVICE_LOG" ]; then
 else
     echo "$SERVICE_LOG: not present" > "$OUT_DIR/service_usb.txt"
 fi
+# Visit 6 fix: the old "*_USBC_*" glob matched nothing (that boot only had <pid>_DDPS_<n>.txt and
+# the trace names vary by service instance). List the directory, then tail every USB / iAP /
+# DDPS trace (case-insensitive, one sub-directory level).
 {
-    for f in "$R"/tmp/Mediaplayer/*_USBC_*; do
-        [ -f "$f" ] || continue
-        echo "--- ${f#"$R"} (last 200 lines)"
-        tail -n 200 "$f" 2>/dev/null
-    done
+    MP="$R/tmp/Mediaplayer"
+    if [ -d "$MP" ]; then
+        echo "--- ls -la /tmp/Mediaplayer"
+        ls -la "$MP" 2>/dev/null
+        found=0
+        for f in "$MP"/* "$MP"/*/*; do
+            [ -f "$f" ] || continue
+            b=${f##*/}
+            case "$b" in
+                *[Uu][Ss][Bb]*|*[Ii][Aa][Pp]*|*[Dd][Dd][Pp][Ss]*|*[Cc][Aa][Rr][Pp][Ll][Aa][Yy]*) ;;
+                *) continue ;;
+            esac
+            found=$((found + 1))
+            echo "--- ${f#"$R"} (last 200 lines)"
+            tail -n 200 "$f" 2>/dev/null
+        done
+        echo "--- matching traces: $found"
+    else
+        echo "/tmp/Mediaplayer: not present"
+    fi
 } > "$OUT_DIR/mediaplayer_usbc.txt"
 {
     echo "usb_revert_probe summary"
@@ -517,7 +559,7 @@ fi
     echo "--- dmesg 'use iap configuration' (after)"
     grep -i 'use iap' "$OUT_DIR/dmesg_after.txt" 2>/dev/null | tail -n 10
     echo "--- carplayd SETCONFIGURATION / revert lines"
-    grep -E 'SETCONFIGURATION|reverted|sysfs fallback|kernel configuration is now' \
+    grep -E 'SETCONFIGURATION|reverted|sysfs fallback|kernel configuration is now|usbcfg-hold' \
         "$OUT_DIR/service_usb.txt" 2>/dev/null | tail -n 40
 } > "$OUT_DIR/SUMMARY.txt"
 

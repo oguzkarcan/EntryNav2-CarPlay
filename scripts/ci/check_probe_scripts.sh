@@ -388,6 +388,13 @@ echo "[PASS] car_visit.sh + native_carplay_probe.sh (--native, --watch, redactio
 
 # ---- 3b. usb_revert_probe.sh: static (read-only), capture with a simulated revert, stop file ----
 REVERT_OUT="$TMP_BASE/revert_static"
+# Visit 6 holder regression: carplayd holding /dev/bus/usb/003/106 among other processes,
+# including one whose fd directory is unreadable/vanished.
+mkdir -p "$FAKE_ROOT/proc/106/fd" "$FAKE_ROOT/proc/107"
+printf 'carplayd\n' > "$FAKE_ROOT/proc/106/comm"
+ln -s /dev/null "$FAKE_ROOT/proc/106/fd/0"
+ln -s /dev/bus/usb/003/106 "$FAKE_ROOT/proc/106/fd/12"
+printf 'bash\n' > "$FAKE_ROOT/proc/107/comm"
 BEFORE_REVERT_HASH=$(find "$FAKE_ROOT" -type f -exec sha256sum {} + | sort | sha256sum)
 PATH="$STUB_BIN:$PATH" sh scripts/probe/usb_revert_probe.sh --probe-root "$FAKE_ROOT" \
     --out-dir "$REVERT_OUT" --static-only --no-tar >/dev/null
@@ -403,6 +410,14 @@ grep -q 'cmdline: /usr/local/bin/vmostAuxInUSB -i 12' "$REVERT_OUT/static.txt"
 grep -q "'bConfigurationValue': 1" "$REVERT_OUT/static.txt"
 grep -q '^105:vmostAuxInUSB /dev/bus/usb/001/002' "$REVERT_OUT/static.txt"
 grep -q '^101:BTMedia /dev/bus/usb/001/002' "$REVERT_OUT/static.txt"
+grep -q '^106:carplayd /dev/bus/usb/003/106' "$REVERT_OUT/static.txt"
+grep -q '^# fd links scanned: [1-9]' "$REVERT_OUT/static.txt"
+if grep -q '^106:carplayd /dev/null' "$REVERT_OUT/static.txt"; then
+    echo "FAIL: holders_scan reported a non-usb fd" >&2
+    exit 1
+fi
+grep -q 'rule: MISSING (/etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules)' "$REVERT_OUT/static.txt"
+grep -q 'flag: absent (/run/entry-carplayd-usbcfg-hold)' "$REVERT_OUT/static.txt"
 grep -q 'use iap configuration' "$REVERT_OUT/static.txt"
 grep -q '/usr/local/lib/cinemo/cinemo/libcinemo_iap2.so size=.*bConfigurationValue.=1' "$REVERT_OUT/static.txt"
 grep -q '/dev/bus/usb/001: ' "$REVERT_OUT/static.txt"
@@ -423,8 +438,10 @@ printf '6\n' > "$D11/bConfigurationValue"
 mkdir -p "$D11/1-1:6.0" "$D11/1-1:6.3"
 REVERT_CAP="$TMP_BASE/revert_cap"
 REVERT_STOP="$TMP_BASE/revert.stop"
+mkdir -p "$CAP_ROOT/run"
 (
     sleep 1
+    printf 'pid=106 test\n' > "$CAP_ROOT/run/entry-carplayd-usbcfg-hold"
     printf '2\n' > "$D11/bConfigurationValue"
     mkdir "$D11/1-1:2.0"
     rmdir "$D11/1-1:6.0" "$D11/1-1:6.3"
@@ -435,8 +452,9 @@ PATH="$STUB_BIN:$PATH" sh scripts/probe/usb_revert_probe.sh --probe-root "$CAP_R
     --service-log /tmp/no-such-service.log > "$TMP_BASE/revert_cap.out"
 wait "$FLIP_PID"
 [ -s "$REVERT_CAP.tar.gz" ]
-grep -q ' FIRST cfg=6 dev=1/2 port=1-1 if=\[1-1:6.0,1-1:6.3\]' "$REVERT_CAP/samples.txt"
-grep -q ' CHANGE cfg=2 dev=1/2 port=1-1 if=\[1-1:2.0\] ' "$REVERT_CAP/samples.txt"
+grep -q ' FIRST cfg=6 dev=1/2 port=1-1 if=\[1-1:6.0,1-1:6.3\] hold=0' "$REVERT_CAP/samples.txt"
+grep -q ' CHANGE cfg=2 dev=1/2 port=1-1 if=\[1-1:2.0\] hold=1 ' "$REVERT_CAP/samples.txt"
+grep -q '106:carplayd /dev/bus/usb/003/106' "$REVERT_CAP/holders.txt"
 grep -q '^SYNC ' "$REVERT_CAP/samples.txt"
 grep -q 'holders at change #1' "$REVERT_CAP/holders.txt"
 grep -q '105:vmostAuxInUSB /dev/bus/usb/001/002' "$REVERT_CAP/holders.txt"
@@ -451,6 +469,10 @@ if kill -0 "$UDEV_STUB_PID" 2>/dev/null; then
 fi
 grep -q '104_USBC_1.txt' "$REVERT_CAP/mediaplayer_usbc.txt"
 grep -q 'USB connected iPod' "$REVERT_CAP/mediaplayer_usbc.txt"
+grep -q '103_DDPS_1.txt' "$REVERT_CAP/mediaplayer_usbc.txt"
+grep -q 'NmeIAP2Link' "$REVERT_CAP/mediaplayer_usbc.txt"
+grep -q -- '--- matching traces: 2' "$REVERT_CAP/mediaplayer_usbc.txt"
+grep -q -- '--- ls -la /tmp/Mediaplayer' "$REVERT_CAP/mediaplayer_usbc.txt"
 for f in static.txt samples.txt holders.txt udev_monitor.txt clock.txt dmesg_before.txt dmesg_after.txt service_usb.txt mediaplayer_usbc.txt SUMMARY.txt; do
     [ -f "$REVERT_CAP/$f" ] || { echo "FAIL: usb_revert_probe.sh missing $f" >&2; exit 1; }
 done
@@ -521,6 +543,12 @@ chmod 0640 "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf"
 printf 'ORIGINAL_UNIT_BYTES\n' > "$FAKE_ROOT/etc/systemd/system/entry-carplay.service"
 printf 'KEEP_ME_EXISTING_PLUGIN\n' > "$FAKE_ROOT/opt/hmi/data/ro/Plugins/ExistingBmwPlugin/plugin.xml"
 
+# BMW's revert rule must never be touched by install/uninstall (the hold rule is additive).
+printf 'SUBSYSTEM=="usb", ATTRS{idVendor}=="05ac", ATTRS{bConfigurationValue}!="2", RUN="/bin/true"\n' \
+    > "$FAKE_ROOT/etc/udev/rules.d/99-ipod.rules"
+ORIG_IPOD_HASH=$(sha256sum "$FAKE_ROOT/etc/udev/rules.d/99-ipod.rules" | awk '{print $1}')
+HOLD_RULE="$FAKE_ROOT/etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules"
+
 ORIG_CONF_HASH=$(sha256sum "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf" | awk '{print $1}')
 ORIG_UNIT_HASH=$(sha256sum "$FAKE_ROOT/etc/systemd/system/entry-carplay.service" | awk '{print $1}')
 ORIG_PLUG_HASH=$(sha256sum "$FAKE_ROOT/opt/hmi/data/ro/Plugins/ExistingBmwPlugin/plugin.xml" | awk '{print $1}')
@@ -534,6 +562,12 @@ if [ -e "$FAKE_ROOT/opt/carplay/carplayd" ]; then
 fi
 if [ "$(sha256sum "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf" | awk '{print $1}')" != "$ORIG_CONF_HASH" ]; then
     echo "FAIL: install.sh --dry-run modified carplay.conf!" >&2
+    exit 1
+fi
+printf '%s\n' "$DRY_OUT" | grep -q "install .*99-ipod_entrycarplay-usbcfg.rules -> $HOLD_RULE (mode 0644)"
+printf '%s\n' "$DRY_OUT" | grep -q 'skip udevadm reload (root=.* is not the live system)'
+if [ -e "$HOLD_RULE" ]; then
+    echo "FAIL: install.sh --dry-run created the udev hold rule!" >&2
     exit 1
 fi
 
@@ -550,6 +584,19 @@ grep -q '^wired=0$' "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf"
 grep -q '^detach_usbfs_driver=0$' "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf"
 grep -q '^ddp_handoff=0$' "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf"
 grep -q '^# mfi_i2c=' "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf"
+grep -q '^usb_cfg_hold=1$' "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf"
+# udev hold rule: installed byte-identical, recorded in the manifest, BMW rule untouched.
+cmp -s scripts/deploy/99-ipod_entrycarplay-usbcfg.rules "$HOLD_RULE"
+grep -q '^REMOVE etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules$' \
+    "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/manifest.txt"
+grep -q 'TEST=="/run/entry-carplayd-usbcfg-hold"' "$HOLD_RULE"
+[ "$(sha256sum "$FAKE_ROOT/etc/udev/rules.d/99-ipod.rules" | awk '{print $1}')" = "$ORIG_IPOD_HASH" ]
+# udev 206 orders rules by strcmp(basename): the hold rule must sort right after 99-ipod.rules.
+ORDER=$(ls "$FAKE_ROOT/etc/udev/rules.d" | LC_ALL=C sort | grep -n -E '^99-ipod(\.|_)' | tr '\n' ' ')
+case "$ORDER" in
+    *"99-ipod.rules "*"99-ipod_entrycarplay-usbcfg.rules "*) ;;
+    *) echo "FAIL: udev hold rule does not sort after 99-ipod.rules: $ORDER" >&2; exit 1 ;;
+esac
 
 # Create app-created runtime files before uninstall to verify cleanup
 : > "$FAKE_ROOT/var/local/data/CarPlay/app-guard"
@@ -564,7 +611,15 @@ printf 'lockdown\n' > "$FAKE_ROOT/var/local/data/CarPlay/lockdown_pairings.bin"
 printf 'user note\n' > "$FAKE_ROOT/var/local/data/CarPlay/unrelated_user_file.txt"
 
 # 4c. Uninstall dry-run makes ZERO changes
-sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAKE_ROOT" --dry-run | grep -q '^\[dry-run\]'
+mkdir -p "$FAKE_ROOT/run"
+printf 'pid=1 stale\n' > "$FAKE_ROOT/run/entry-carplayd-usbcfg-hold"
+UNDRY_OUT=$(sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAKE_ROOT" --dry-run)
+printf '%s\n' "$UNDRY_OUT" | grep -q '^\[dry-run\]'
+printf '%s\n' "$UNDRY_OUT" | grep -q "rm -f $HOLD_RULE"
+printf '%s\n' "$UNDRY_OUT" | grep -q "rm -f $FAKE_ROOT/run/entry-carplayd-usbcfg-hold"
+printf '%s\n' "$UNDRY_OUT" | grep -q 'skip udevadm reload'
+[ -f "$HOLD_RULE" ]
+[ -f "$FAKE_ROOT/run/entry-carplayd-usbcfg-hold" ]
 [ -x "$FAKE_ROOT/opt/carplay/carplayd" ]
 [ -e "$FAKE_ROOT/var/local/data/CarPlay/app-guard" ]
 [ -e "$FAKE_ROOT/var/local/data/CarPlay/usb" ]
@@ -573,6 +628,9 @@ sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAK
 # 4d. Uninstall with --keep-data preserves runtime & pairing files & carplay.conf backup restore
 sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAKE_ROOT" --keep-data >/dev/null
 [ ! -e "$FAKE_ROOT/opt/carplay" ]
+[ ! -e "$HOLD_RULE" ]
+[ ! -e "$FAKE_ROOT/run/entry-carplayd-usbcfg-hold" ]
+[ "$(sha256sum "$FAKE_ROOT/etc/udev/rules.d/99-ipod.rules" | awk '{print $1}')" = "$ORIG_IPOD_HASH" ]
 [ ! -e "$FAKE_ROOT/opt/hmi/data/ro/Plugins/EntryCarPlay" ]
 [ -e "$FAKE_ROOT/var/local/data/CarPlay/app-guard" ]
 [ -e "$FAKE_ROOT/var/local/data/CarPlay/usb" ]
@@ -606,6 +664,24 @@ sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAK
 [ "$(sha256sum "$FAKE_ROOT/var/local/data/CarPlay/carplay.conf" | awk '{print $1}')" = "$ORIG_CONF_HASH" ]
 [ "$(sha256sum "$FAKE_ROOT/etc/systemd/system/entry-carplay.service" | awk '{print $1}')" = "$ORIG_UNIT_HASH" ]
 [ "$(sha256sum "$FAKE_ROOT/opt/hmi/data/ro/Plugins/ExistingBmwPlugin/plugin.xml" | awk '{print $1}')" = "$ORIG_PLUG_HASH" ]
+[ ! -e "$HOLD_RULE" ]
+[ "$(sha256sum "$FAKE_ROOT/etc/udev/rules.d/99-ipod.rules" | awk '{print $1}')" = "$ORIG_IPOD_HASH" ]
+
+# 4f. --no-udev-rule skips the rule (and records nothing for it); a pre-existing file with the
+#     rule's name is backed up and restored byte-for-byte.
+sh scripts/deploy/install.sh --root "$FAKE_ROOT" --stage "$STAGE_DIR" --no-udev-rule >/dev/null
+[ ! -e "$HOLD_RULE" ]
+if grep -q '99-ipod_entrycarplay-usbcfg.rules' "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/manifest.txt"; then
+    echo "FAIL: --no-udev-rule still recorded the udev rule" >&2
+    exit 1
+fi
+sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAKE_ROOT" >/dev/null
+printf 'OLD_HOLD_RULE\n' > "$HOLD_RULE"
+sh scripts/deploy/install.sh --root "$FAKE_ROOT" --stage "$STAGE_DIR" >/dev/null
+cmp -s scripts/deploy/99-ipod_entrycarplay-usbcfg.rules "$HOLD_RULE"
+sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAKE_ROOT" >/dev/null
+[ "$(cat "$HOLD_RULE")" = "OLD_HOLD_RULE" ]
+rm -f "$HOLD_RULE"
 
 echo "[PASS] install.sh & uninstall.sh (--dry-run, safe defaults, byte-for-byte restore)"
 echo "check_probe_scripts: all checks passed"

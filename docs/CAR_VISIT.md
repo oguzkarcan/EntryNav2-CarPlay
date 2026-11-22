@@ -730,3 +730,122 @@ Supersedes the §13 checklist steps 2 and 4 (the ad-hoc grep and the 20 Hz loop 
    After the reboot, run the step-1 CoreDump listing once more and note any new slot.
 
 **Reading the result:** in `v6_revert/SUMMARY.txt` take the uptime of the `CHANGE cfg=2` line. Find the carplayd `issuing USBDEVFS_SETCONFIGURATION(6)` / `kernel view reverted (N ms after the ioctl)` lines with the same monotonic seconds. Look up the `holders at change #N` block, the `udev_monitor.txt` events within ±200 ms and the `mediaplayer_usbc.txt` entries at that time. Do **not** stop or kill BMW processes on this visit.
+
+### 15. Visit 6 Findings & Visit 7 Runbook — udev Configuration Hold
+
+Visit 6 (`2026-11-22 visit 6`, same `HU_ENTRYNAV2`, `/etc/version` `202402191339`, kernel `3.12.25-FR21.0`, iPhone `05ac:12a8` on `3-1`) identified the reverting agent with `usb_revert_probe.sh`. Full udev analysis and semantics are in [docs/UDEV_USBCFG_HOLD.md](UDEV_USBCFG_HOLD.md).
+
+**Visit 6 findings:**
+- **Root cause confirmed:** BMW's `/etc/udev/rules.d/99-ipod.rules` line 18 matches every `usb` uevent of an Apple `05ac:12[0-9a][0-9a-f]` device with `ATTRS{bConfigurationValue}!="2"` and runs `/bin/bash -c 'echo 2 > /sys/bus/usb/devices/%b/bConfigurationValue'`. Every `USBDEVFS_SETCONFIGURATION(6)` (and every sysfs fallback write) emits `add 3-1:6.*` interface uevents whose parent has `bConfigurationValue == 6`, so `systemd-udevd` (version 206) immediately runs `echo 2` and reverts the device within ~43–50 ms.
+- **Re-add storm:** across the 120 s capture window this produced 13 device re-enumerations, 652 interface `add` and 649 `remove` uevents (~100 configuration re-selections), driving load average to `7.40`. `vmostAuxInUSB` and the kernel `use iap configuration` quirk were cleared of causing the active revert.
+- **udev 206 override design:** on `systemd-udevd` 206, `RUN:=` is **not** final (it clears the `RUN` list just like `RUN=`, so a `98-*.rules` file cannot stop `99-ipod.rules`). Therefore `scripts/deploy/99-ipod_entrycarplay-usbcfg.rules` is installed to `/etc/udev/rules.d/` (sorting directly after `99-ipod.rules` in `strcmp` order, before `99-security.rules`) and replaces `RUN` with a no-op `/bin/bash -c 'exit 0'` **only** when `/run/entry-carplayd-usbcfg-hold` exists (`TEST=="/run/entry-carplayd-usbcfg-hold"`). BMW's `99-ipod.rules` is never modified; without the flag file, behaviour is identical to BMW's stock unit.
+- **Daemon & installer changes:**
+  - `carplayd` (`UsbConfigHold`) atomically creates `/run/entry-carplayd-usbcfg-hold` right before `switchConfiguration()` only when `wired` is enabled (`usb_cfg_hold=1`, default), removes it on wired session end / give-up / daemon exit / startup stale check, and logs create/remove with timestamps (`usbcfg-hold`). `entry_carplay_app` and `entry-carplay.service` (`ExecStopPost`) also clean up the flag on daemon death. `carplayd --compat` reports `udev_usbcfg` (`@warn` if the override rule is missing when wired is wanted or `usb_cfg_hold=0`).
+  - `usb_sysfs_config_fallback` now defaults to **`0`** (the root sysfs fallback fed the Visit 6 re-add storm).
+  - `scripts/probe/usb_revert_probe.sh` fixes: `holders_scan` now passes fd symlink globs directly to `ls -l` (BusyBox `ls -l /proc/*/fd` dropped/shifted pid headers during the bash-spawn storm when carplayd held `/dev/bus/usb/003/106`), `mediaplayer_usbc.txt` widens its glob to USB/iAP/DDPS/CarPlay traces, `samples.txt` logs `hold=0|1`, and `static.txt` reports rule/flag status.
+- **CoreDump note:** Visit 5's slot `17` contains `/var/local/data/ResetMgr/CoreDump/17/core.HmiMain3D.243.gz` (`38,842,859` bytes, ~37.0 MiB, `Nov 22 12:19`) plus `Coredump_info` (`40` bytes). Visit 6 also showed slots `18` and `19`.
+
+**Visit 7 Runbook (English):**
+1. **Pre-checks (read-only; check free space on laptop/Mac and head unit first):**
+   ```sh
+   df -h .
+   tar -xzf carplay-visit.tar.gz
+   scp -r carplay-visit/install-root carplay-visit/deploy carplay-visit/probe root@169.254.1.0:/tmp/carplay-stage
+   ssh root@169.254.1.0 '
+     cat /etc/version; uname -r; grep " / " /proc/mounts
+     df -h /var/local /tmp /run
+     ls -la /etc/udev/rules.d/99-ipod* /run/entry-carplayd-usbcfg-hold 2>/dev/null || true
+     ls -la /var/local/data/ResetMgr/CoreDump/ /var/local/data/ResetMgr/CoreDump/17/ 2>/dev/null || true
+     sh /tmp/carplay-stage/probe/usb_revert_probe.sh --static-only --out-dir /tmp/v7_static_pre
+   '
+   ```
+2. **Uninstall the previous build (dry-run first, then real uninstall):**
+   ```sh
+   ssh root@169.254.1.0 '
+     if [ -x /var/local/data/CarPlay/.install-backup/uninstall.sh ]; then
+       sh /var/local/data/CarPlay/.install-backup/uninstall.sh --dry-run &&
+       sh /var/local/data/CarPlay/.install-backup/uninstall.sh
+     fi
+   '
+   ```
+3. **Install the Visit 7 build (dry-run first — verify `99-ipod_entrycarplay-usbcfg.rules` is listed — then real install) and reboot:**
+   ```sh
+   ssh root@169.254.1.0 '
+     sh /tmp/carplay-stage/deploy/install.sh --stage /tmp/carplay-stage/install-root --mode safe --dry-run &&
+     sh /tmp/carplay-stage/deploy/install.sh --stage /tmp/carplay-stage/install-root --mode safe &&
+     touch /var/local/data/CarPlay/maintenance &&
+     systemctl reboot
+   '
+   ```
+   Wait ~3 minutes for full reboot. After reboot, re-upload `probe` if `/tmp/carplay-stage/probe` was cleared:
+   ```sh
+   ssh root@169.254.1.0 'mkdir -p /tmp/carplay-stage' && scp -r carplay-visit/probe root@169.254.1.0:/tmp/carplay-stage/
+   ```
+4. **After reboot, verify `/` is `ro`, `udevadm` sees the new rule loaded, and `--compat --wired` passes:**
+   ```sh
+   ssh root@169.254.1.0 '
+     grep " / " /proc/mounts
+     ls -la /etc/udev/rules.d/99-ipod* /run/entry-carplayd-usbcfg-hold 2>/dev/null || true
+     udevadm control --reload-rules
+     LD_LIBRARY_PATH=/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib \
+     XDG_RUNTIME_DIR=/run/system/0 WAYLAND_DISPLAY=wayland-0 \
+     /opt/carplay/carplayd --compat --wired
+   '
+   ```
+   Confirm `@ok|udev_usbcfg|/etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules installed ...`. Once the iPhone is plugged in (step 7) or during a quick pre-test plug, you can also inspect `udevadm` rule parsing with `udevadm test --action=add /sys/bus/usb/devices/3-1 2>&1 | grep -E '99-ipod|RUN'` (dry simulation).
+5. **Back up `carplay.conf` and enable `wired=1` + `mfi_i2c` + `ddp_handoff=1`:**
+   ```sh
+   ssh root@169.254.1.0 '
+     cp -p /var/local/data/CarPlay/carplay.conf /var/local/data/CarPlay/carplay.conf.bak &&
+     cat <<'\''EOF'\'' > /var/local/data/CarPlay/carplay.conf
+   enabled=1
+   wireless=0
+   wired=1
+   detach_usbfs_driver=0
+   ddp_handoff=1
+   ddp_restore=reboot_prompt
+   mfi_i2c=/dev/i2c-0:0x10
+   usb_cfg_hold=1
+   usb_sysfs_config_fallback=0
+   crash_guard_max=3
+   crash_guard_window_sec=120
+   crash_guard_stable_sec=120
+   EOF
+     cat /var/local/data/CarPlay/carplay.conf
+   '
+   ```
+6. **Start the revert probe for 240 s (SSH session A, foreground):**
+   ```sh
+   ssh root@169.254.1.0 'sh /tmp/carplay-stage/probe/usb_revert_probe.sh --duration 240 --out-dir /tmp/v7_revert'
+   ```
+7. **Plug iPhone + Start CarPlay + Trust:**
+   - Plug the unlocked iPhone into center console port `3-1` with a data cable.
+   - Select **Media -> Start Apple CarPlay** on iDrive.
+   - Tap **Trust** on the iPhone if prompted (enter passcode if asked).
+   - Optional read-only watch in SSH session B: `ssh root@169.254.1.0 'tail -f /tmp/entry-carplay-service.log'`.
+   - Expected: `usbcfg-hold: created hold flag /run/entry-carplayd-usbcfg-hold`, configuration 6 stays stable in sysfs (`cfg=6 hold=1` in `samples.txt`, no `99-ipod.rules` revert), USBMUX/Lockdown + `carplay0` + AirPlay proceed.
+8. **Pull Visit 7 logs back to your laptop:**
+   ```sh
+   scp root@169.254.1.0:/tmp/v7_revert.tar.gz .
+   scp root@169.254.1.0:/tmp/entry-carplay-service.log root@169.254.1.0:/var/local/data/CarPlay/app.log .
+   ```
+9. **Read-only copy of slot 17 core dump to the Mac (private, NEVER into the repository):**
+   Check free space on the Mac (`df -h .`) and confirm the file size (~37 MiB / `38,842,859` bytes) first:
+   ```sh
+   df -h .
+   ssh root@169.254.1.0 'ls -la /var/local/data/ResetMgr/CoreDump/17/'
+   mkdir -p ~/Private/entrynav2-coredump-slot17
+   scp root@169.254.1.0:/var/local/data/ResetMgr/CoreDump/17/core.HmiMain3D.243.gz ~/Private/entrynav2-coredump-slot17/
+   ```
+   *(Keep this file outside any git working tree; never commit or upload it.)*
+10. **Revert `carplay.conf` and reboot (restores safe defaults and `DDPServer` / BT audio):**
+    ```sh
+    ssh root@169.254.1.0 '
+      touch /var/local/data/CarPlay/killswitch
+      touch /tmp/entry-carplay-service/STOP
+      mv /var/local/data/CarPlay/carplay.conf.bak /var/local/data/CarPlay/carplay.conf
+      rm -f /var/local/data/CarPlay/killswitch
+      systemctl reboot
+    '
+    ```
+    After reboot, verify `/` is `ro` and `/run/entry-carplayd-usbcfg-hold` is absent.

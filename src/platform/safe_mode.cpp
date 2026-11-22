@@ -1,5 +1,7 @@
 #include "carplay/platform/safe_mode.hpp"
 
+#include "carplay/platform/usb_config_hold.hpp"
+
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -147,6 +149,12 @@ bool loadDaemonConfigFile(const std::string& path,
                 return false;
             }
             out.usb_sysfs_config_fallback = b;
+        } else if (key == "usb_cfg_hold") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for usb_cfg_hold";
+                return false;
+            }
+            out.usb_cfg_hold = b;
         } else if (key == "usb_config_stable_ms") {
             if (!parseUintRange(val, 0UL, 5000UL, u)) {
                 error_out = path + ": invalid usb_config_stable_ms (0..5000)";
@@ -270,6 +278,8 @@ void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig
     daemon_cfg.connectivity_config.usb_host_config.sysfs_config_fallback =
         file_cfg.usb_sysfs_config_fallback;
     daemon_cfg.connectivity_config.usb_host_config.config_stable_ms = file_cfg.usb_config_stable_ms;
+    daemon_cfg.connectivity_config.usb_bridge_config.usbcfg_hold_path =
+        file_cfg.usb_cfg_hold ? std::string(contract::kUsbCfgHoldFile) : std::string();
     if (file_cfg.has_control_port) {
         daemon_cfg.control_port = file_cfg.control_port;
     }
