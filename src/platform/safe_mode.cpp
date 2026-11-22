@@ -180,6 +180,18 @@ bool loadDaemonConfigFile(const std::string& path,
                 return false;
             }
             out.wired_firewall_ip6tables = val;
+        } else if (key == "wired_ncm_class_requests") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for wired_ncm_class_requests";
+                return false;
+            }
+            out.wired_ncm_class_requests = b;
+        } else if (key == "wired_ncm_device_mac") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for wired_ncm_device_mac";
+                return false;
+            }
+            out.wired_ncm_device_mac = b;
         } else if (key == "port") {
             if (!parseUintRange(val, 1UL, 65535UL, u)) {
                 error_out = path + ": invalid port";
@@ -303,6 +315,11 @@ void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig
     daemon_cfg.connectivity_config.wired_firewall_config.ipv4 = file_cfg.wired_firewall_ipv4;
     daemon_cfg.connectivity_config.wired_firewall_config.ip6tables_path =
         file_cfg.wired_firewall_ip6tables;
+    daemon_cfg.connectivity_config.usb_bridge_config.ncm_class_requests =
+        file_cfg.wired_ncm_class_requests;
+    daemon_cfg.connectivity_config.usb_bridge_config.ncm_use_device_mac =
+        file_cfg.wired_ncm_device_mac;
+    daemon_cfg.connectivity_config.wired_device_identifier_from_mac = file_cfg.wired_ncm_device_mac;
     if (file_cfg.has_control_port) {
         daemon_cfg.control_port = file_cfg.control_port;
     }

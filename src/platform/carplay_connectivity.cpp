@@ -198,6 +198,7 @@ CarPlayConnectivityConfig::CarPlayConnectivityConfig()
       wired_failure_retry_max_ms(30000),
       wired_failure_max_attempts(8U),
       start_mdns_on_wireless(true),
+      wired_device_identifier_from_mac(true),
       sdp_socket_path("/var/run/sdp") {
     usb_bridge_config.auto_request_carplay_switch = true;
     usb_host_config.detach_kernel_driver = true;
@@ -281,6 +282,9 @@ CarPlayConnectivity::CarPlayConnectivity(Reactor& reactor, pairing::RandomSource
       wired_trust_prompt_active_(false),
       wired_backoff_(),
       wired_tap_ifindex_(0U),
+      wired_start_sent_ms_(-1),
+      wired_link_opened_ms_(-1),
+      wired_start_repeated_(false),
       rejected_concurrent_attempts_(0U),
       failure_teardowns_(0U) {
     memset(wired_tap_mac_, 0, sizeof(wired_tap_mac_));
@@ -447,6 +451,9 @@ bool CarPlayConnectivity::start(SessionServer& server,
     wireless_station_seen_ = false;
     wired_ncm_ready_ = false;
     pending_wired_start_session_ = false;
+    wired_start_sent_ms_ = -1;
+    wired_link_opened_ms_ = -1;
+    wired_start_repeated_ = false;
     wired_bridge_busy_ = false;
     handleUsbTrustPromptChanged(false);
     wired_gave_up_ = false;
@@ -810,6 +817,9 @@ void CarPlayConnectivity::stop() {
     wireless_station_seen_ = false;
     wired_ncm_ready_ = false;
     pending_wired_start_session_ = false;
+    wired_start_sent_ms_ = -1;
+    wired_link_opened_ms_ = -1;
+    wired_start_repeated_ = false;
     wired_bridge_busy_ = false;
     handleUsbTrustPromptChanged(false);
     wired_gave_up_ = false;
@@ -1338,9 +1348,11 @@ void CarPlayConnectivity::handleUsbNcmReady(const std::string& tap_ifname,
         pending_wired_start_session_ = false;
         iap2::StartSessionConfig scfg;
         if (populateWiredStartSession(scfg)) {
-            if (wired_iap2_session_->sendStartCarPlaySession(scfg) &&
-                state_ != kConnActiveSession) {
-                setState(kConnWiredWaitingAirPlay, "NCM ready & wired 0x4301 sent");
+            if (wired_iap2_session_->sendStartCarPlaySession(scfg)) {
+                wired_start_sent_ms_ = reactor_.now() / 1000000LL;
+                if (state_ != kConnActiveSession) {
+                    setState(kConnWiredWaitingAirPlay, "NCM ready & wired 0x4301 sent");
+                }
             }
         }
     }
@@ -1438,9 +1450,18 @@ bool CarPlayConnectivity::populateWiredStartSession(iap2::StartSessionConfig& ou
     out.wired_ipv6_addresses.push_back(ipv6_str);
     out.has_airplay_port = true;
     out.airplay_port = server_->controlPort();
-    out.device_identifier = !airplay_cfg_.device_id.empty()
-        ? airplay_cfg_.device_id
-        : formatMacAddress(wired_tap_mac_);
+    // Visit 9: deviceIdentifier = the host MAC on the CDC-NCM link (the iMACAddress the TAP now
+    // uses), as DiPlay sends `ncm.hostMac` (CarPlayController.kt). Visit 8 sent the AirPlay
+    // placeholder 02:00:00:00:00:02, which matches no interface of the iPhone.
+    const bool mac_known = (wired_tap_mac_[0] | wired_tap_mac_[1] | wired_tap_mac_[2] |
+                            wired_tap_mac_[3] | wired_tap_mac_[4] | wired_tap_mac_[5]) != 0U;
+    if (config_.wired_device_identifier_from_mac && mac_known) {
+        out.device_identifier = formatMacAddress(wired_tap_mac_);
+    } else {
+        out.device_identifier = !airplay_cfg_.device_id.empty()
+            ? airplay_cfg_.device_id
+            : formatMacAddress(wired_tap_mac_);
+    }
     if (identity_ != NULL) {
         out.public_key = lowercaseHex(identity_->keys.public_key, sizeof(identity_->keys.public_key));
     }
@@ -1465,10 +1486,49 @@ bool CarPlayConnectivity::handleWiredStartSessionRequested(
     if (!populateWiredStartSession(out)) {
         return false;
     }
+    wired_start_sent_ms_ = reactor_.now() / 1000000LL;
     if (state_ != kConnActiveSession) {
         setState(kConnWiredWaitingAirPlay, "wired 0x4301 CarPlayStartSession sent");
     }
     return true;
+}
+
+void CarPlayConnectivity::handleUsbNcmLinkOpened() {
+    if (!started_ || stopping_ || active_mode_ != kActiveWired || wired_link_opened_ms_ >= 0) {
+        return;
+    }
+    wired_link_opened_ms_ = reactor_.now() / 1000000LL;
+    if (wired_start_sent_ms_ >= 0) {
+        CARPLAY_LOG_INFO(kTag, "wired NCM data path opened %lld ms after 0x4301",
+                         static_cast<long long>(wired_link_opened_ms_ - wired_start_sent_ms_));
+    } else {
+        CARPLAY_LOG_INFO(kTag, "wired NCM data path opened before 0x4301");
+    }
+}
+
+// DiPlay WiredStartAgain.kt: an iPhone that still holds an earlier CarPlay session keeps the NCM
+// link NAKed for 15-26 s after `carplay-start-session` and does not retry its AirPlay connection
+// once the link opens; a second request makes it connect at once. A link that was already open
+// when the request went out let the iPhone's own attempt through, so no repeat in that case.
+void CarPlayConnectivity::maybeRepeatWiredStartSession(int64_t now_ms) {
+    static const int64_t kQuietMs = 2000;
+    if (wired_start_repeated_ || state_ != kConnWiredWaitingAirPlay ||
+        active_mode_ != kActiveWired || wired_start_sent_ms_ < 0 || wired_link_opened_ms_ < 0 ||
+        wired_link_opened_ms_ < wired_start_sent_ms_ || now_ms - wired_link_opened_ms_ < kQuietMs ||
+        wired_iap2_session_ == NULL || !wired_iap2_session_->isReady()) {
+        return;
+    }
+    wired_start_repeated_ = true;
+    iap2::StartSessionConfig scfg;
+    if (!populateWiredStartSession(scfg)) {
+        return;
+    }
+    const bool sent = wired_iap2_session_->sendStartCarPlaySession(scfg);
+    CARPLAY_LOG_INFO(kTag,
+                     "wired: no AirPlay connection %lld ms after the NCM link opened; repeated "
+                     "0x4301 CarPlayStartSession (%s)",
+                     static_cast<long long>(now_ms - wired_link_opened_ms_),
+                     sent ? "sent" : "send failed");
 }
 
 void CarPlayConnectivity::teardownWiredSession(const std::string& reason,
@@ -1538,6 +1598,9 @@ void CarPlayConnectivity::teardownWiredSession(const std::string& reason,
 
     wired_ncm_ready_ = false;
     pending_wired_start_session_ = false;
+    wired_start_sent_ms_ = -1;
+    wired_link_opened_ms_ = -1;
+    wired_start_repeated_ = false;
     wired_bridge_busy_ = false;
     handleUsbTrustPromptChanged(false);
     if (!preserve_other_mode) {
@@ -1608,6 +1671,10 @@ void CarPlayConnectivity::handleTimer(uint32_t timer_id) {
          state_ == kConnWirelessWaitingAirPlay ||
          state_ == kConnWiredConfiguring ||
          state_ == kConnWiredWaitingAirPlay)) {
+        maybeRepeatWiredStartSession(now_ms);
+        if (!started_ || stopping_) {
+            return;
+        }
         if (now_ms - state_entered_ms_ >= config_.handoff_timeout_ms) {
             if (active_mode_ == kActiveWireless) {
                 teardownWirelessSession("wireless handoff timeout", true);

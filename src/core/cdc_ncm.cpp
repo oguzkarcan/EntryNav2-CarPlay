@@ -185,6 +185,66 @@ void encodeSetNtbInputSize(uint32_t ntb_in_max_size, std::vector<uint8_t>& out) 
     writeU32Le(&out[0], ntb_in_max_size);
 }
 
+bool parseNcmNotification(const uint8_t* data,
+                          size_t len,
+                          NcmNotification& out,
+                          std::string* error_out) {
+    out = NcmNotification();
+    if (data == NULL || len < kNotificationHeaderBytes) {
+        if (error_out != NULL) {
+            *error_out = "notification shorter than the 8-byte header";
+        }
+        return false;
+    }
+    if (data[0] != kReqTypeClassIn) {
+        if (error_out != NULL) {
+            std::ostringstream oss;
+            oss << "unexpected bmRequestType 0x" << std::hex << static_cast<unsigned>(data[0]);
+            *error_out = oss.str();
+        }
+        return false;
+    }
+    out.request_type = data[0];
+    out.code = data[1];
+    out.value = readU16Le(data + 2);
+    out.index = readU16Le(data + 4);
+    out.length = readU16Le(data + 6);
+    if (out.code == kNotifyConnectionSpeedChange) {
+        if (len < kNotificationHeaderBytes + 8U || out.length < 8U) {
+            if (error_out != NULL) {
+                *error_out = "CONNECTION_SPEED_CHANGE without its 8 data bytes";
+            }
+            return false;
+        }
+        out.has_speed = true;
+        out.downlink_bps = readU32Le(data + 8);
+        out.uplink_bps = readU32Le(data + 12);
+    }
+    return true;
+}
+
+std::string describeNcmNotification(const NcmNotification& n) {
+    std::ostringstream oss;
+    switch (n.code) {
+        case kNotifyNetworkConnection:
+            oss << "NETWORK_CONNECTION " << (n.value != 0U ? "connected" : "disconnected");
+            break;
+        case kNotifyResponseAvailable:
+            oss << "RESPONSE_AVAILABLE";
+            break;
+        case kNotifyConnectionSpeedChange:
+            oss << "CONNECTION_SPEED_CHANGE down=" << n.downlink_bps << " up=" << n.uplink_bps
+                << " bit/s";
+            break;
+        default:
+            oss << "notification 0x" << std::hex << static_cast<unsigned>(n.code) << std::dec
+                << " wValue=" << n.value;
+            break;
+    }
+    oss << " (iface " << n.index << ", wLength " << n.length << ")";
+    return oss.str();
+}
+
 uint32_t crc32Ieee8023(const uint8_t* data, size_t len) {
     uint32_t crc = 0xffffffffU;
     for (size_t i = 0; i < len; ++i) {

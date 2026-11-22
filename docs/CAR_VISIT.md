@@ -984,3 +984,78 @@ Visit 7 (`2026-11-22 visit 7`, same `HU_ENTRYNAV2`, `/etc/version` `202402191339
     '
     ```
     After reboot, check that `/` is `ro`, `/run/entry-carplayd-usbcfg-hold` is absent, and `ip6tables -S` matches `v8_pre.txt`.
+
+### 17. Visit 8 Findings & Visit 9 Runbook — CDC-NCM host bring-up
+
+**What worked (Visit 8, 2026-11-22):** the scoped firewall hole (`ENTRYCARPLAY_IN/OUT` created before `0x4301`, removed cleanly; BMW chains identical afterwards), the udev configuration hold, USBMUX → Lockdown (stored pairing record reused) → carkit TLS → iAP2 identification + MFi authentication → `0x4300` → `0x4301`, `carplay0` up. The iPhone also lists **"BMW EntryNav2"** under *Settings → General → CarPlay → My Cars*, so iOS accepted our identification and registered the accessory as a CarPlay car. The blocker is after `0x4301`.
+
+**What failed:** `wired handoff timeout` (or the iPhone dropping off the bus ~17–20 s after `0x4301`). Final counters: `ncm_rx_ntbs=0`, `tap_read_frames=19`, `ncm_tx_ntbs=5`, `ncm_tx_frames=11`, `ncm_out_not_ready_drops=2` (status `-71`).
+
+**Root cause analysis (evidence first):**
+1. *The iPhone never opened the CDC-NCM data path.* `ncm_tx_ntbs` counts **submitted** URBs, not completed ones. In the 30 s session on device 17 the bridge submitted 2 NTBs (the `ncm_max_out_urbs_inflight=2` limit) and neither completed: no `CDC-NCM bulk-out became ready` line, no not-ready drop, and 8 more TAP frames stuck in the queue (`tap_read_frames=10` vs `ncm_tx_frames=2`). usbfs URBs have no timeout, so a NAKed Bulk OUT URB just stays pending. The two `-71` (EPROTO) completions arrived in the same millisecond as `USBDEVFS_SUBMITURB(ep=0x85) failed: No such device`, i.e. they are the pending URBs failing while the iPhone left the bus, not a protocol error of ours. No Bulk IN data ever arrived. So the iPhone NAKed the NCM data path in both directions for the whole session, which matches DiPlay's description of an iPhone that has not (yet) started a CarPlay session on that link (`NcmUsbBridge.kt`, `WiredStartAgain.kt`).
+2. *Our wired `0x4301` named no interface of the iPhone.* We sent `deviceIdentifier = 02:00:00:00:00:02` (the AirPlay placeholder `deviceID`). DiPlay, which works on real head units, sends the **host MAC of the NCM link** (`deviceIdentifier = ncm.hostMac.macString()`, `CarPlayController.kt`), and for wireless the AP BSSID, i.e. always the accessory's MAC on the CarPlay link. That host MAC is the NCM `iMACAddress` string: in CDC-ECM/NCM it is the address the **host** side uses (Linux `usbnet_get_ethernet_addr()` assigns it to the host's `usb0`; DiPlay `readNcmHostMac()`). Our TAP used a derived MAC (`82:9b:de:3a:04:eb`) and the docs wrongly called the `iMACAddress` "the iPhone's own" address. With two NCM functions in configuration 6 (strings `#0x12` and `#0x15`), an unknown deviceIdentifier gives the iPhone no way to tie the CarPlay session to the link it should open. This is the most likely reason it kept the link NAKed and eventually reset its USB function. *Unproven until Visit 9*; it is the main change of this build.
+3. *Spec-order violation in our NCM setup.* We selected data alternate setting 1 first and sent `GET_NTB_PARAMETERS` / `SET_NTB_INPUT_SIZE` afterwards. CDC-NCM 1.0 resets the function on alternate setting 0 and expects the NTB parameter requests (`SET_NTB_FORMAT`, `SET_NTB_INPUT_SIZE`, `SET_MAX_DATAGRAM_SIZE`, `SET_CRC_MODE`) while the data interface is still at alt 0; Linux `cdc_ncm` does alt 0 → `cdc_ncm_init()` → alt 1. DiPlay sends no class requests at all. The iPhone accepted the requests (no error), so this is a secondary suspect.
+4. *No notification polling.* Neither the `NETWORK_CONNECTION` nor the `CONNECTION_SPEED_CHANGE` notification on interrupt endpoint `0x87` was ever read. DiPlay and Linux read it; an NCM function may wait for its notification to be taken before raising the link.
+5. *Correct function and endpoints.* The raw configuration 6 descriptors from Visit 4 (`iphone_descriptors.bin`) show NCM #1 = control 3 (interrupt `0x87`, `iMACAddress #0x12`, `bmNetworkCapabilities=0x3b`, `wMaxSegmentSize=16014`) + data 4 alt 1 (`0x88`/`0x06`), NCM #2 = control 5 (**no** interrupt endpoint, `#0x15`) + data 6 alt 1 (`0x89`/`0x07`), and Apple Ethernet interface 2 has alt 1/2 with bulk endpoints `0x86`/`0x05`. We used NCM #1 (`ep=0x88`), the same function DiPlay picks (first `02/0d` control). `docs/WIRED_USBMUX.md` §1 had the endpoint table wrong and is corrected.
+6. *Minor:* TAP frames read before the bridge reached `Active` (DAD, RS, MLD during the USBMUX handshake) were dropped uncounted, and stale NAKed frames would have been the first ones through an opened link.
+7. *Identity:* carplayd logged `storage: created new accessory identity` at start because the runbook's `uninstall.sh` (without `--keep-data`) deletes `identity.bin`, `controllers.bin` and `lockdown_pairings.bin`, so every visit presented a new HAP identity and needed a new *Trust*. The iAP2 identification itself (name `BMW EntryNav2`, serial, MFi certificate) is static. From Visit 9 on, upgrades use `--keep-data`, so the identity and Lockdown pairing record from Visit 8 stay with the "My Cars" entry. The TAP MAC is now the `iMACAddress` the iPhone hands out, so it is stable for this iPhone by construction.
+
+**Fixes in this build:**
+- `UsbCarPlayBridge::setupNcm()` follows the spec/Linux order: claim control + data → read `iMACAddress` → `SET_INTERFACE(data, 0)` → `GET_NTB_PARAMETERS` → `SET_NTB_FORMAT(NTB-16)` (only if NTB-32 is offered) → `SET_NTB_INPUT_SIZE` (only if our cap differs from `dwNtbInMaxSize`, as Linux does) → `SET_INTERFACE(data, 1)` → `SET_ETHERNET_PACKET_FILTER` (if capability bit 0) → TAP up. A failed `GET_NTB_PARAMETERS` / `SET_NTB_INPUT_SIZE` is logged and no longer fatal. Conf `wired_ncm_class_requests=0` skips the parameter requests entirely (DiPlay behaviour).
+- The TAP uses the `iMACAddress` as its MAC, and the wired `0x4301` `deviceIdentifier` is that MAC (`wired_ncm_device_mac=1`, default; `0` restores the Visit 8 behaviour).
+- The NCM interrupt endpoint is polled; every notification is logged (`usb-ncm: NCM notification #N: NETWORK_CONNECTION connected (iface 3, ...)`).
+- NCM Bulk IN URBs and notification polling start right after the NCM setup (before USBMUX), and TAP frames are forwarded from that point on.
+- While the iPhone NAKs Bulk OUT, exactly one probe URB is in flight, at most 32 TAP frames wait (oldest dropped, `ncm_pre_ready_drops`), and a probe older than 1 s is cancelled (`USBDEVFS_DISCARDURB`) and replaced by the newest frames (`ncm_out_discarded`). The first accepted OUT NTB or received IN NTB logs `usb-ncm: CDC-NCM data path open (...) N ms after NCM setup` and `conn: wired NCM data path opened N ms after 0x4301`.
+- DiPlay `WiredStartAgain`: if the link opens after `0x4301` and no AirPlay connection arrives within 2 s, `0x4301` is sent once more (`conn: wired: no AirPlay connection ... repeated 0x4301`).
+- Per-step logging: every class request with its rc and returned values, both `SET_INTERFACE` calls, the iMACAddress, the host MAC, a `usb-ncm: NCM link closed (iPhone NAKs the data path) (periodic, ...)` status line every 5 s (max 12 per session) with per-endpoint URB counts, and a final `NCM link ... (session end)` line. The `usb-bridge: session counters` line adds `ncm_in_urbs=ok/submitted`, `ncm_out_urbs=ok/submitted`, `ncm_out_discarded`, `ncm_pre_ready_drops`, `ncm_notifications`.
+
+**Unexpected reboot (~22:02:48 UTC, about 2 min after the last capture) — assessment:**
+- *Timeline.* `v8_after_probe.txt` was taken at 22:00:49 (uptime 306 s) with carplayd still retrying (`connecting`). `v8_post_stop.txt` was in fact captured **after** the reset, early in the next boot: its CoreDump listing shows slot `23` dated `Jan 1 2000` (clock not yet set) and `ip6tables -S` shows only the `lo` rules because BMW's firewall units had not loaded yet. It therefore says nothing about our cleanup; `v8_final_verify.txt` (after the deliberate DDP-restore reboot) shows the BMW rule set intact and no `ENTRYCARPLAY_*` chain. Netfilter state is not persistent, so a reset clears our chains anyway.
+- *The core is a symptom, not the cause.* ResetManager creates one CoreDump slot per reset and writes the cores of processes that died during that reset (every earlier slot, including the deliberate install reboot in slot 22, holds `pclDbusLoop` cores; `pclDbusLoop` is a thread name, so the file is named after the thread that took the signal). `core.pclDbusLoop.241.gz` is 35 MB from a PID in the early-boot range, the same size class and PID range as Visit 5's `core.HmiMain3D.243.gz` (38 MB), which gdb showed was `SIGABRT`ed by another process (a lifecycle supervisor), not crashed. Large low-PID `pclDbusLoop` cores also exist from Visits 1, 2 and 6.
+- *Our code paths at that time:* carplayd was in the wired retry loop (iPhone re-enumerating), the firewall jump rules were being added/removed with bounded `ip6tables` runs, and the hold flag created/removed. None of these run in a BMW process. The HMI plugin's reaper and firewall-cleanup run in detached threads and never block HmiMain3D's threads, and the plugin's stop path did not run (no `stop:` line in `app.log`).
+- *Plausible link (not proven):* both unexpected resets (Visit 5 and Visit 8) happened while **DDPServer had been stopped by `ddp_handoff=1`** for several minutes (Visit 8: since 21:57:00, ~6 min) and while the iPhone kept re-enumerating, which makes BMW's iPod/MediaPlayer stack (`99-ipod.rules`, `vmostAuxInUSB`) react to every attach with DDPServer absent. A BMW lifecycle supervisor escalating a missing DDP node to a reset is consistent with the evidence but cannot be shown from the data we have.
+- *Mitigation in this build:* carplayd writes `/var/local/data/CarPlay/last_run.txt` (UTC time, monotonic seconds, PID, connectivity state, DDP-stopped flag; rewritten atomically every 30 s and on every state change, `clean stop` on exit). After any unexpected reset this file pins carplayd's last state to within 30 s. No behaviour change for DDP handoff yet; Visit 9 keeps the session short after DDPServer is stopped (see step 6).
+
+**Visit 9 Runbook (English):** package `carplay-visit.tar.gz` (visit-9 build; check `SHA256SUMS` and `BUILD_INFO.txt` first). Same flow as Visit 8, with these differences: `--keep-data` on every uninstall, the new `carplay.conf` keys, `usb-ncm` log capture, and the reboot breadcrumb.
+1. **Pre-checks (read-only):** as Visit 8 step 1, plus:
+   ```sh
+   ssh root@169.254.1.0 '
+     ls -la /var/local/data/CarPlay/identity.bin /var/local/data/CarPlay/lockdown_pairings.bin \
+            /var/local/data/CarPlay/controllers.bin /var/local/data/CarPlay/last_run.txt 2>&1
+     ls -la /var/local/data/ResetMgr/CoreDump/
+   ' > v9_pre.txt
+   ```
+   Expected: the three data files from Visit 8 exist (only `ls`, never print their contents).
+2. **Uninstall the Visit 8 build, keeping identity and pairing data (dry-run first):**
+   ```sh
+   ssh root@169.254.1.0 '
+     sh /var/local/data/CarPlay/.install-backup/uninstall.sh --keep-data --dry-run &&
+     sh /var/local/data/CarPlay/.install-backup/uninstall.sh --keep-data
+   '
+   ```
+3. **Install the Visit 9 build (dry-run first), then reboot:** identical to Visit 8 step 3.
+4. **Configure** as Visit 8 step 4 and add two lines to `carplay.conf`:
+   ```
+   wired_ncm_class_requests=1
+   wired_ncm_device_mac=1
+   ```
+   `carplayd --compat --wired` must show `ncm_class_requests=1 ncm_device_mac=1` in the `config` line, plus `@ok|firewall` and `@ok|udev_usbcfg`.
+5. **Captures:** as Visit 8 step 5 (revert probe, optional tcpdump on `carplay0`).
+6. **Plug iPhone + Start CarPlay.** Do **not** tap *Forget This Car* on the iPhone. Watch `tail -f /tmp/entry-carplay-service.log`. Expected order: `usb-ncm: CDC-NCM function: control iface 3 ... data iface 4 ...`, `iMACAddress string #18 = "..." -> host MAC ...`, `SET_INTERFACE(data iface 4, alt 0) rc=ok`, `GET_NTB_PARAMETERS rc=ok ...`, `SET_INTERFACE(data iface 4, alt 1) rc=ok`, `SET_ETHERNET_PACKET_FILTER(0x001e) rc=ok`, `tap: TAP carplay0 up (... mac=<the iMACAddress>)`, possibly `NCM notification #1: NETWORK_CONNECTION ...`, then the USBMUX/Lockdown/iAP2 lines and `wired 0x4301 CarPlayStartSession sent`. Then one of:
+   - (A) `usb-ncm: CDC-NCM data path open (...)` and `conn: wired NCM data path opened N ms after 0x4301` (maybe followed by `repeated 0x4301`): the fix worked; expect AirPlay `/info` / pair-verify on TCP 7000. Let the session run.
+   - (B) Only `usb-ncm: NCM link closed (iPhone NAKs the data path) (periodic, ...)` lines until `wired handoff timeout`: let **one** more retry run, then set `wired_ncm_class_requests=0` in `carplay.conf`, Stop + Start CarPlay (no reboot needed) and try once more (DiPlay mode: no NCM class requests at all). Record which mode, if any, opened the link.
+   - Keep the time between the first Start (DDPServer stop) and step 9 under ~5 minutes unless (A) happened.
+7. **Mid-session snapshot:** as Visit 8 step 7, plus `ip -6 neigh show dev carplay0`; save as `v9_mid.txt`.
+8. **Pull logs:**
+   ```sh
+   ssh root@169.254.1.0 'grep -E "usb-ncm|usb-bridge|conn:|wired-mux: (USBMUX v2 ready|carkit)" /tmp/entry-carplay-service.log' > v9_ncm.txt
+   scp root@169.254.1.0:/tmp/entry-carplay-service.log root@169.254.1.0:/var/local/data/CarPlay/app.log \
+       root@169.254.1.0:/var/local/data/CarPlay/last_run.txt root@169.254.1.0:/tmp/v9_revert.tar.gz .
+   ```
+9. **Stop and verify rules are gone:** as Visit 8 step 9 (`v9_post_stop.txt`), **plus `uptime` and `ls -la /var/local/data/ResetMgr/CoreDump/` at the top**, so a reset before this step is obvious.
+10. **Revert and reboot:** as Visit 8 step 10, but with `uninstall.sh --keep-data` (both the dry run and the real run) so Visit 10 keeps the same identity.
+11. **If the head unit resets unexpectedly at any point:** as soon as SSH works again, before anything else:
+    ```sh
+    ssh root@169.254.1.0 'date; uptime; cat /var/local/data/CarPlay/last_run.txt; ls -la /var/local/data/ResetMgr/CoreDump/' > v9_after_reset.txt
+    ```
+    Note the wall-clock time of the reset as precisely as possible; `last_run.txt` shows carplayd's state at most 30 s before it.

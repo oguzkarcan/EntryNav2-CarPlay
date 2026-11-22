@@ -82,6 +82,7 @@ controllers.bin
 accessory_ltpk.key
 controller_pairings.tsv
 lockdown_pairings.bin
+last_run.txt
 "
 
 remove_runtime_data_files() {

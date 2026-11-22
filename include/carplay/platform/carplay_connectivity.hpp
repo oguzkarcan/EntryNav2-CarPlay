@@ -154,6 +154,9 @@ struct CarPlayConnectivityConfig {
     std::vector<std::string> wireless_ips_override;
     /// Optional explicit IPv6 link-local literal for wired 0x4301 (empty = query TAP / EUI-64).
     std::string wired_ipv6_override;
+    /// Wired 0x4301 deviceIdentifier = the TAP (host) MAC on the CDC-NCM link (visit 9, DiPlay
+    /// `ncm.hostMac`); false = AirPlay deviceID (visit 8 behaviour). Follows `wired_ncm_device_mac`.
+    bool wired_device_identifier_from_mac;
 
     AlpsSppManagerConfig alps_config;
     RfcommBtTransportConfig rfcomm_config;
@@ -275,6 +278,7 @@ private:
                                 const uint8_t tap_mac[6]) {
             owner_->handleUsbNcmReady(tap_ifname, tap_ifindex, tap_mac);
         }
+        virtual void onNcmLinkOpened() { owner_->handleUsbNcmLinkOpened(); }
         virtual void onDeviceRemoved() { owner_->handleUsbDeviceRemoved(); }
         virtual void onBridgeError(const std::string& reason) {
             owner_->handleUsbBridgeError(reason);
@@ -424,6 +428,8 @@ private:
 
     void handleUsbBridgeStateChanged(BridgeState state);
     void handleUsbIap2Ready(const usb::Iap2InterfaceSelection& iap2);
+    void handleUsbNcmLinkOpened();
+    void maybeRepeatWiredStartSession(int64_t now_ms);
     void handleUsbNcmReady(const std::string& tap_ifname,
                            uint32_t tap_ifindex,
                            const uint8_t tap_mac[6]);
@@ -524,6 +530,10 @@ private:
     std::string wired_tap_ifname_;
     uint32_t wired_tap_ifindex_;
     uint8_t wired_tap_mac_[6];
+    // Visit 9: DiPlay WiredStartAgain. -1 = not yet in this wired session.
+    int64_t wired_start_sent_ms_;
+    int64_t wired_link_opened_ms_;
+    bool wired_start_repeated_;
 
     uint64_t rejected_concurrent_attempts_;
     uint64_t failure_teardowns_;

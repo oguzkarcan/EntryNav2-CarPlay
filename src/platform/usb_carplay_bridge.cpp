@@ -27,6 +27,7 @@ int kTagUsbmuxIn = 0;
 int kTagUsbmuxOut = 0;
 int kTagNcmIn = 0;
 int kTagNcmOut = 0;
+int kTagNcmNotify = 0;
 
 static const size_t kMinEthernetFrameBytes = 14U;
 static const size_t kMaxEthernetFrameBytes = 1536U;
@@ -97,6 +98,13 @@ UsbCarPlayBridge::UsbCarPlayBridge(UsbHostInterface& usb,
       ncm_out_ready_(false),
       ncm_out_not_ready_logged_(false),
       ncm_tx_seq_(0),
+      ncm_in_submitted_(false),
+      ncm_notify_inflight_(false),
+      ncm_link_open_(false),
+      ncm_network_connection_(-1),
+      ncm_setup_done_ms_(0),
+      ncm_diag_timer_(Reactor::kNoTimer),
+      ncm_diag_ticks_(0),
       usbmux_listener_bridge_(this),
       usbmux_session_active_(false),
       usbmux_carkit_ready_(false),
@@ -410,6 +418,10 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
     }
 
     bool ncm_ready = false;
+    ncm_in_submitted_ = false;
+    ncm_notify_inflight_ = false;
+    ncm_link_open_ = false;
+    ncm_network_connection_ = -1;
     if (selection_.ncm.found) {
         if (!setupNcm()) {
             teardownDevice(false, true);
@@ -429,6 +441,7 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
     iap2_tx_queue_.clear();
     usbmux_tx_queue_.clear();
     ncm_tx_frames_.clear();
+    ncm_out_urbs_.clear();
     usbmux_carkit_ready_ = false;
     pending_ncm_ready_ = false;
 
@@ -448,6 +461,19 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
             return;
         }
         pending_ncm_ready_ = ncm_ready;
+        usbmux_session_active_ = true;
+        if (ncm_ready) {
+            // Read the NCM data path and its notifications from the start, like DiPlay and Linux
+            // cdc_ncm: the iPhone may report NETWORK_CONNECTION right after SET_INTERFACE(1).
+            submitNcmNotifyUrb();
+            if (!submitNcmInUrbs()) {
+                reportError("failed to submit initial CDC-NCM Bulk IN URBs");
+                teardownDevice(false, true);
+                return;
+            }
+            ncm_in_submitted_ = true;
+            startNcmDiagTimer();
+        }
         WiredUsbmuxConfig mux_cfg;
         mux_cfg.data_dir = config_.lockdown_data_dir;
         mux_cfg.label = config_.lockdown_label;
@@ -457,7 +483,6 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
             mux_cfg.trust_retry_interval_ms = usbmux_trust_retry_ms_;
             mux_cfg.trust_prompt_timeout_ms = usbmux_trust_timeout_ms_;
         }
-        usbmux_session_active_ = true;
         if (!usbmux_session_.start(*reactor_, mux_cfg, &usbmux_listener_bridge_)) {
             const std::string detail = usbmux_session_.lastError();
             reportError(detail.empty() ? std::string("failed to start USBMUX/Lockdown session")
@@ -473,8 +498,15 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
         teardownDevice(false, true);
         return;
     }
+    if (ncm_ready) {
+        ncm_in_submitted_ = true;
+        submitNcmNotifyUrb();
+    }
 
     setState(ncm_ready ? kBridgeActive : kBridgeIap2Only);
+    if (ncm_ready && session_gen_ == my_gen) {
+        startNcmDiagTimer();
+    }
     if (session_gen_ != my_gen || state_ == kBridgeStopped) {
         return;
     }
@@ -494,7 +526,31 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
 }
 
 bool UsbCarPlayBridge::setupNcm() {
+    // Visit 9 order (CDC-NCM 1.0 6.2 / 7.2, Linux cdc_ncm_bind_common()/cdc_ncm_init()):
+    //   claim control + data -> read iMACAddress -> SET_INTERFACE(data, 0)
+    //   -> [GET_NTB_PARAMETERS -> SET_NTB_FORMAT(NTB-16) -> SET_NTB_INPUT_SIZE] (alt 0 only)
+    //   -> SET_INTERFACE(data, 1) -> SET_ETHERNET_PACKET_FILTER -> TAP up with the iMACAddress.
+    // Visit 8 selected alternate setting 1 first and sent the parameter requests afterwards.
     const usb::NcmInterfaceSelection& ncm_sel = selection_.ncm;
+    CARPLAY_LOG_INFO("usb-ncm",
+                     "CDC-NCM function: control iface %u (notify ep 0x%02x mps %u) data iface %u "
+                     "alt %u (idle alt %s) bulk in 0x%02x/%u out 0x%02x/%u bcdNCM=0x%04x "
+                     "bmNetworkCapabilities=0x%02x wMaxSegmentSize=%u iMACAddress=#%u",
+                     static_cast<unsigned>(ncm_sel.control_interface),
+                     static_cast<unsigned>(ncm_sel.has_interrupt_in ? ncm_sel.interrupt_in_ep : 0U),
+                     static_cast<unsigned>(ncm_sel.interrupt_in_max_packet),
+                     static_cast<unsigned>(ncm_sel.data_interface),
+                     static_cast<unsigned>(ncm_sel.data_alt_setting),
+                     ncm_sel.has_idle_alt_setting ? "0" : "none",
+                     static_cast<unsigned>(ncm_sel.bulk_in_ep),
+                     static_cast<unsigned>(ncm_sel.bulk_in_max_packet),
+                     static_cast<unsigned>(ncm_sel.bulk_out_ep),
+                     static_cast<unsigned>(ncm_sel.bulk_out_max_packet),
+                     static_cast<unsigned>(ncm_sel.bcd_ncm_version),
+                     static_cast<unsigned>(ncm_sel.ncm_capabilities),
+                     static_cast<unsigned>(ncm_sel.max_segment_size),
+                     static_cast<unsigned>(ncm_sel.has_mac_string_index ? ncm_sel.mac_string_index
+                                                                        : 0U));
     if (!claimBridgeInterface(ncm_sel.control_interface, "CDC-NCM control")) {
         return false;
     }
@@ -503,28 +559,77 @@ bool UsbCarPlayBridge::setupNcm() {
             return false;
         }
     }
+    CARPLAY_LOG_INFO("usb-ncm", "claimed CDC-NCM control iface %u and data iface %u",
+                     static_cast<unsigned>(ncm_sel.control_interface),
+                     static_cast<unsigned>(ncm_sel.data_interface));
+
+    // iMACAddress = the MAC the host side uses on this link (Linux usbnet_get_ethernet_addr(),
+    // DiPlay NcmUsbBridge.readNcmHostMac()).
+    has_device_ncm_mac_ = false;
+    std::memset(device_ncm_mac_, 0, sizeof(device_ncm_mac_));
+    if (ncm_sel.has_mac_string_index) {
+        std::string mac_str;
+        const bool read_ok = usb_->readStringDescriptor(ncm_sel.mac_string_index, mac_str);
+        if (read_ok && usb::parseUsbMacString(mac_str, device_ncm_mac_)) {
+            has_device_ncm_mac_ = true;
+            CARPLAY_LOG_INFO("usb-ncm", "iMACAddress string #%u = \"%s\" -> host MAC %s",
+                             static_cast<unsigned>(ncm_sel.mac_string_index), mac_str.c_str(),
+                             formatMacAddress(device_ncm_mac_).c_str());
+        } else {
+            CARPLAY_LOG_WARN("usb-ncm", "iMACAddress string #%u unreadable (read=%d value=\"%s\")",
+                             static_cast<unsigned>(ncm_sel.mac_string_index), read_ok ? 1 : 0,
+                             mac_str.c_str());
+        }
+    } else {
+        CARPLAY_LOG_WARN("usb-ncm", "CDC-NCM function has no iMACAddress string descriptor");
+    }
 
     if (ncm_sel.has_idle_alt_setting) {
-        usb_->setInterface(ncm_sel.data_interface, ncm_sel.idle_alt_setting);
-    }
-    if (!usb_->setInterface(ncm_sel.data_interface, ncm_sel.data_alt_setting)) {
-        reportError("failed to activate CDC-NCM data alternate setting");
-        return false;
+        const bool ok = usb_->setInterface(ncm_sel.data_interface, ncm_sel.idle_alt_setting);
+        CARPLAY_LOG_INFO("usb-ncm", "SET_INTERFACE(data iface %u, alt %u) rc=%s (reset NCM function)",
+                         static_cast<unsigned>(ncm_sel.data_interface),
+                         static_cast<unsigned>(ncm_sel.idle_alt_setting), ok ? "ok" : "failed");
     }
 
-    // GET_NTB_PARAMETERS
-    std::vector<uint8_t> ntb_param_buf(ncm::kNtbParametersBytes, 0U);
-    int actual = 0;
-    if (!usb_->controlTransfer(ncm::kReqTypeClassIn, ncm::kReqGetNtbParameters, 0U,
-                               ncm_sel.control_interface, ntb_param_buf, 1000U, &actual)) {
-        reportError("CDC-NCM GET_NTB_PARAMETERS failed");
-        return false;
-    }
-    std::string err;
-    if (!ncm::parseNtbParameters(ntb_param_buf.empty() ? NULL : &ntb_param_buf[0],
-                                 ntb_param_buf.size(), ntb_params_, &err)) {
-        reportError("invalid CDC-NCM NTB parameters: " + err);
-        return false;
+    ntb_params_ = ncm::NtbParameters::defaults();
+    bool have_device_params = false;
+    if (config_.ncm_class_requests) {
+        // GET_NTB_PARAMETERS
+        std::vector<uint8_t> ntb_param_buf(ncm::kNtbParametersBytes, 0U);
+        int actual = 0;
+        const bool get_ok =
+            usb_->controlTransfer(ncm::kReqTypeClassIn, ncm::kReqGetNtbParameters, 0U,
+                                  ncm_sel.control_interface, ntb_param_buf, 1000U, &actual);
+        std::string err;
+        ncm::NtbParameters parsed;
+        if (get_ok && ncm::parseNtbParameters(ntb_param_buf.empty() ? NULL : &ntb_param_buf[0],
+                                               ntb_param_buf.size(), parsed, &err)) {
+            ntb_params_ = parsed;
+            have_device_params = true;
+            CARPLAY_LOG_INFO(
+                "usb-ncm",
+                "GET_NTB_PARAMETERS rc=ok len=%d: formats=0x%04x in_max=%u in_div=%u in_rem=%u "
+                "in_align=%u out_max=%u out_div=%u out_rem=%u out_align=%u out_max_dgrams=%u",
+                actual, static_cast<unsigned>(ntb_params_.formats_supported),
+                static_cast<unsigned>(ntb_params_.ntb_in_max_size),
+                static_cast<unsigned>(ntb_params_.ndp_in_divisor),
+                static_cast<unsigned>(ntb_params_.ndp_in_payload_remainder),
+                static_cast<unsigned>(ntb_params_.ndp_in_alignment),
+                static_cast<unsigned>(ntb_params_.ntb_out_max_size),
+                static_cast<unsigned>(ntb_params_.ndp_out_divisor),
+                static_cast<unsigned>(ntb_params_.ndp_out_payload_remainder),
+                static_cast<unsigned>(ntb_params_.ndp_out_alignment),
+                static_cast<unsigned>(ntb_params_.ntb_out_max_datagrams));
+        } else {
+            CARPLAY_LOG_WARN("usb-ncm",
+                             "GET_NTB_PARAMETERS rc=%s%s%s; continuing with NTB-16 defaults",
+                             get_ok ? "ok" : "failed", err.empty() ? "" : " invalid: ",
+                             err.c_str());
+        }
+    } else {
+        CARPLAY_LOG_INFO("usb-ncm",
+                         "CDC-NCM class requests disabled (wired_ncm_class_requests=0); "
+                         "assuming NTB-16 defaults");
     }
 
     uint32_t in_max = ntb_params_.ntb_in_max_size;
@@ -551,6 +656,36 @@ bool UsbCarPlayBridge::setupNcm() {
     }
     effective_ntb_out_bytes_ = out_max;
 
+    if (config_.ncm_class_requests && have_device_params) {
+        // SET_NTB_FORMAT(NTB-16) only when NTB-32 is also offered (NCM 1.0 6.2.5: alt 0 only).
+        if ((ntb_params_.formats_supported & 0x0002U) != 0U) {
+            std::vector<uint8_t> empty;
+            const bool ok = usb_->controlTransfer(ncm::kReqTypeClassOut, ncm::kReqSetNtbFormat,
+                                                  0x0000U, ncm_sel.control_interface, empty,
+                                                  1000U, NULL);
+            CARPLAY_LOG_INFO("usb-ncm", "SET_NTB_FORMAT(NTB-16) rc=%s", ok ? "ok" : "failed");
+        }
+        // SET_NTB_INPUT_SIZE (4-byte form; the 8-byte form is optional even when D5 is set).
+        if (effective_ntb_in_bytes_ != ntb_params_.ntb_in_max_size) {
+            std::vector<uint8_t> in_size_buf;
+            ncm::encodeSetNtbInputSize(effective_ntb_in_bytes_, in_size_buf);
+            const bool ok = usb_->controlTransfer(ncm::kReqTypeClassOut, ncm::kReqSetNtbInputSize,
+                                                  0U, ncm_sel.control_interface, in_size_buf,
+                                                  1000U, NULL);
+            CARPLAY_LOG_INFO("usb-ncm", "SET_NTB_INPUT_SIZE(%u) rc=%s%s",
+                             static_cast<unsigned>(effective_ntb_in_bytes_), ok ? "ok" : "failed",
+                             ok ? "" : "; Bulk IN URBs stay at the device maximum");
+            if (!ok) {
+                effective_ntb_in_bytes_ = ntb_params_.ntb_in_max_size > ncm::kMaxNtb16BlockSize
+                                              ? ncm::kMaxNtb16BlockSize
+                                              : ntb_params_.ntb_in_max_size;
+            }
+        } else {
+            CARPLAY_LOG_INFO("usb-ncm", "SET_NTB_INPUT_SIZE skipped (device dwNtbInMaxSize=%u is used)",
+                             static_cast<unsigned>(effective_ntb_in_bytes_));
+        }
+    }
+
     ncm::NtbParseOptions parse_opts =
         ncm::NtbParseOptions::fromParameters(ntb_params_, config_.ncm_strict_in_alignment);
     parse_opts.max_ntb_size = effective_ntb_in_bytes_;
@@ -562,48 +697,212 @@ bool UsbCarPlayBridge::setupNcm() {
             : (ncm_sel.bulk_in_max_packet > 0U ? ncm_sel.bulk_in_max_packet : 512U);
     ncm_rx_decoder_.setUsbPacketSize(pkt_sz);
 
-    // SET_NTB_FORMAT (NTB-16) when device advertises NTB-32 too (best-effort).
-    if ((ntb_params_.formats_supported & 0x0002U) != 0U) {
-        std::vector<uint8_t> empty;
-        usb_->controlTransfer(ncm::kReqTypeClassOut, ncm::kReqSetNtbFormat, 0x0000U,
-                              ncm_sel.control_interface, empty, 1000U, NULL);
-    }
-
-    // SET_NTB_INPUT_SIZE
-    std::vector<uint8_t> in_size_buf;
-    ncm::encodeSetNtbInputSize(effective_ntb_in_bytes_, in_size_buf);
-    if (!usb_->controlTransfer(ncm::kReqTypeClassOut, ncm::kReqSetNtbInputSize, 0U,
-                               ncm_sel.control_interface, in_size_buf, 1000U, NULL)) {
-        reportError("CDC-NCM SET_NTB_INPUT_SIZE failed");
+    if (!usb_->setInterface(ncm_sel.data_interface, ncm_sel.data_alt_setting)) {
+        CARPLAY_LOG_ERROR("usb-ncm", "SET_INTERFACE(data iface %u, alt %u) rc=failed",
+                          static_cast<unsigned>(ncm_sel.data_interface),
+                          static_cast<unsigned>(ncm_sel.data_alt_setting));
+        reportError("failed to activate CDC-NCM data alternate setting");
         return false;
     }
+    CARPLAY_LOG_INFO("usb-ncm", "SET_INTERFACE(data iface %u, alt %u) rc=ok (NCM data path selected)",
+                     static_cast<unsigned>(ncm_sel.data_interface),
+                     static_cast<unsigned>(ncm_sel.data_alt_setting));
 
-    // Best-effort SET_ETHERNET_PACKET_FILTER so multicast/IPv6 NDP passes through.
-    if (config_.ncm_set_ethernet_packet_filter) {
+    // SET_ETHERNET_PACKET_FILTER so multicast/IPv6 NDP/mDNS pass (Linux sets it at open, alt 1).
+    if (config_.ncm_set_ethernet_packet_filter &&
+        (ncm_sel.ncm_capabilities == 0U ||
+         (ncm_sel.ncm_capabilities & ncm::kNcapEthernetPacketFilter) != 0U)) {
         const uint16_t filter = ncm::kPacketFilterDirected | ncm::kPacketFilterBroadcast |
                                 ncm::kPacketFilterMulticast | ncm::kPacketFilterAllMulticast;
         std::vector<uint8_t> empty;
-        usb_->controlTransfer(ncm::kReqTypeClassOut, ncm::kReqSetEthernetPacketFilter, filter,
-                              ncm_sel.control_interface, empty, 1000U, NULL);
+        const bool ok = usb_->controlTransfer(ncm::kReqTypeClassOut,
+                                              ncm::kReqSetEthernetPacketFilter, filter,
+                                              ncm_sel.control_interface, empty, 1000U, NULL);
+        CARPLAY_LOG_INFO("usb-ncm", "SET_ETHERNET_PACKET_FILTER(0x%04x) rc=%s",
+                         static_cast<unsigned>(filter), ok ? "ok" : "failed");
     }
 
-    // Best-effort read of the device's iMACAddress string descriptor for diagnostics.
-    has_device_ncm_mac_ = false;
-    std::memset(device_ncm_mac_, 0, sizeof(device_ncm_mac_));
-    if (ncm_sel.has_mac_string_index) {
-        std::string mac_str;
-        if (usb_->readStringDescriptor(ncm_sel.mac_string_index, mac_str)) {
-            if (usb::parseUsbMacString(mac_str, device_ncm_mac_)) {
-                has_device_ncm_mac_ = true;
-            }
+    if (has_device_ncm_mac_ && config_.ncm_use_device_mac) {
+        tap_->setMacOverride(device_ncm_mac_);
+    } else {
+        tap_->setMacOverride(NULL);
+        if (has_device_ncm_mac_) {
+            CARPLAY_LOG_INFO("usb-ncm", "TAP keeps its derived MAC (wired_ncm_device_mac=0)");
         }
     }
-
     if (reactor_ == NULL || !tap_->open(*reactor_, this)) {
         reportError("failed to open/bring up TAP interface");
         return false;
     }
+    {
+        uint8_t tap_mac[6];
+        tap_->getMacAddress(tap_mac);
+        CARPLAY_LOG_INFO("usb-ncm", "host MAC on %s: %s (%s)", tap_->interfaceName().c_str(),
+                         formatMacAddress(tap_mac).c_str(),
+                         (has_device_ncm_mac_ && config_.ncm_use_device_mac)
+                             ? "iMACAddress"
+                             : "derived; not the iMACAddress");
+    }
+    ncm_setup_done_ms_ = reactor_->now() / 1000000LL;
     return true;
+}
+
+bool UsbCarPlayBridge::ncmDataPathLive() const {
+    if (!selection_.ncm.found || !tap_->isOpen()) {
+        return false;
+    }
+    return state_ == kBridgeActive || (state_ == kBridgeConfiguring && usbmux_session_active_);
+}
+
+bool UsbCarPlayBridge::submitNcmNotifyUrb() {
+    if (!config_.ncm_poll_notifications || !selection_.ncm.found ||
+        !selection_.ncm.has_interrupt_in || ncm_notify_inflight_) {
+        return false;
+    }
+    const size_t sz = selection_.ncm.interrupt_in_max_packet > 64U
+                          ? selection_.ncm.interrupt_in_max_packet
+                          : 64U;
+    if (usb_->submitBulkIn(selection_.ncm.interrupt_in_ep, sz, &kTagNcmNotify) == 0U) {
+        CARPLAY_LOG_WARN("usb-ncm", "submit on NCM notification ep 0x%02x failed",
+                         static_cast<unsigned>(selection_.ncm.interrupt_in_ep));
+        return false;
+    }
+    ncm_notify_inflight_ = true;
+    ++stats_.ncm_notify_urbs_submitted;
+    return true;
+}
+
+void UsbCarPlayBridge::handleNcmNotification(const uint8_t* data, size_t len) {
+    ++stats_.ncm_notifications;
+    ncm::NcmNotification n;
+    std::string err;
+    if (!ncm::parseNcmNotification(data, len, n, &err)) {
+        std::vector<uint8_t> raw;
+        if (data != NULL) {
+            raw.assign(data, data + (len > 32U ? 32U : len));
+        }
+        CARPLAY_LOG_WARN("usb-ncm", "NCM notification (%u bytes) not parsed: %s; raw=%s",
+                         static_cast<unsigned>(len), err.c_str(), formatHexBytes(raw).c_str());
+        return;
+    }
+    if (n.code == ncm::kNotifyNetworkConnection) {
+        ncm_network_connection_ = (n.value != 0U) ? 1 : 0;
+    }
+    const int64_t now_ms = reactor_ != NULL ? reactor_->now() / 1000000LL : 0;
+    CARPLAY_LOG_INFO("usb-ncm", "NCM notification #%llu: %s (+%lld ms after NCM setup)",
+                     static_cast<unsigned long long>(stats_.ncm_notifications),
+                     ncm::describeNcmNotification(n).c_str(),
+                     static_cast<long long>(now_ms - ncm_setup_done_ms_));
+}
+
+void UsbCarPlayBridge::noteNcmLinkOpened(const char* how) {
+    if (ncm_link_open_) {
+        return;
+    }
+    ncm_link_open_ = true;
+    const int64_t now_ms = reactor_ != NULL ? reactor_->now() / 1000000LL : 0;
+    CARPLAY_LOG_INFO("usb-ncm",
+                     "CDC-NCM data path open (%s) %lld ms after NCM setup; NAKed OUT frames "
+                     "dropped before: %llu",
+                     how, static_cast<long long>(now_ms - ncm_setup_done_ms_),
+                     static_cast<unsigned long long>(stats_.ncm_pre_ready_drops +
+                                                     stats_.ncm_out_not_ready_drops +
+                                                     stats_.ncm_out_discarded));
+    stopNcmDiagTimer();
+    if (listener_ != NULL) {
+        listener_->onNcmLinkOpened();
+    }
+}
+
+void UsbCarPlayBridge::startNcmDiagTimer() {
+    stopNcmDiagTimer();
+    ncm_diag_ticks_ = 0;
+    if (reactor_ == NULL) {
+        return;
+    }
+    // 250 ms tick: expires NAKed OUT URBs; the status line is printed every
+    // ncm_link_diag_interval_ms.
+    if (config_.ncm_link_diag_interval_ms == 0U && config_.ncm_pre_ready_out_timeout_ms == 0U) {
+        return;
+    }
+    ncm_diag_timer_ = reactor_->startTimer(250, 250, this);
+}
+
+void UsbCarPlayBridge::stopNcmDiagTimer() {
+    if (ncm_diag_timer_ != Reactor::kNoTimer && reactor_ != NULL) {
+        reactor_->cancelTimer(ncm_diag_timer_);
+    }
+    ncm_diag_timer_ = Reactor::kNoTimer;
+}
+
+void UsbCarPlayBridge::logNcmLinkStatus(const char* why) {
+    const int64_t now_ms = reactor_ != NULL ? reactor_->now() / 1000000LL : 0;
+    const int64_t oldest = ncm_out_urbs_.empty() ? -1 : now_ms - ncm_out_urbs_.front().submitted_ms;
+    CARPLAY_LOG_INFO(
+        "usb-ncm",
+        "NCM link %s (%s, +%lld ms): network_connection=%s notifications=%llu "
+        "in_urbs submitted=%llu ok=%llu failed=%llu out_urbs submitted=%llu ok=%llu failed=%llu "
+        "discarded=%llu inflight=%u oldest_out_ms=%lld queued=%u pre_ready_drops=%llu rx_ntbs=%llu",
+        ncm_link_open_ ? "open" : "closed (iPhone NAKs the data path)", why,
+        static_cast<long long>(now_ms - ncm_setup_done_ms_),
+        ncm_network_connection_ < 0 ? "none" : (ncm_network_connection_ ? "connected"
+                                                                          : "disconnected"),
+        static_cast<unsigned long long>(stats_.ncm_notifications),
+        static_cast<unsigned long long>(stats_.ncm_in_urbs_submitted),
+        static_cast<unsigned long long>(stats_.ncm_in_urbs_ok),
+        static_cast<unsigned long long>(stats_.ncm_in_urbs_failed),
+        static_cast<unsigned long long>(stats_.ncm_out_urbs_submitted),
+        static_cast<unsigned long long>(stats_.ncm_out_urbs_ok),
+        static_cast<unsigned long long>(stats_.ncm_out_urbs_failed),
+        static_cast<unsigned long long>(stats_.ncm_out_discarded),
+        static_cast<unsigned>(ncm_out_inflight_), static_cast<long long>(oldest),
+        static_cast<unsigned>(ncm_tx_frames_.size()),
+        static_cast<unsigned long long>(stats_.ncm_pre_ready_drops),
+        static_cast<unsigned long long>(stats_.ncm_rx_ntbs));
+}
+
+void UsbCarPlayBridge::onTimer(uint32_t timer_id) {
+    if (timer_id != ncm_diag_timer_ || reactor_ == NULL) {
+        return;
+    }
+    if (!ncmDataPathLive() || ncm_link_open_) {
+        stopNcmDiagTimer();
+        return;
+    }
+    ++ncm_diag_ticks_;
+    const int64_t now_ms = reactor_->now() / 1000000LL;
+    // Cancel a NAKed OUT URB that is too old: usbfs URBs have no timeout, and DiPlay drops frames
+    // the iPhone does not take within 20 ms. One fresh probe frame stays in flight.
+    if (config_.ncm_pre_ready_out_timeout_ms > 0U && !ncm_out_ready_ && !ncm_out_urbs_.empty() &&
+        !ncm_tx_frames_.empty() &&
+        now_ms - ncm_out_urbs_.front().submitted_ms >=
+            static_cast<int64_t>(config_.ncm_pre_ready_out_timeout_ms)) {
+        const NcmOutUrb stale = ncm_out_urbs_.front();
+        if (usb_->discardUrb(stale.id)) {
+            ncm_out_urbs_.pop_front();
+            if (ncm_out_inflight_ > 0U) {
+                --ncm_out_inflight_;
+            }
+            ++stats_.ncm_out_discarded;
+            if (stats_.ncm_out_discarded == 1U) {
+                CARPLAY_LOG_INFO("usb-ncm",
+                                 "NCM Bulk OUT URB NAKed for %lld ms; cancelled, sending the newest "
+                                 "frame instead (repeats are counted, not logged)",
+                                 static_cast<long long>(now_ms - stale.submitted_ms));
+            }
+            const uint64_t my_gen = session_gen_;
+            pumpNcmOut();
+            if (session_gen_ != my_gen) {
+                return;
+            }
+        }
+    }
+    if (config_.ncm_link_diag_interval_ms > 0U) {
+        const uint32_t every = config_.ncm_link_diag_interval_ms / 250U;
+        if (every > 0U && (ncm_diag_ticks_ % every) == 0U && ncm_diag_ticks_ / every <= 12U) {
+            logNcmLinkStatus("periodic");
+        }
+    }
 }
 
 bool UsbCarPlayBridge::submitOneIap2In() {
@@ -626,7 +925,11 @@ bool UsbCarPlayBridge::submitOneNcmIn() {
     if (!selection_.ncm.found) {
         return false;
     }
-    return usb_->submitBulkIn(selection_.ncm.bulk_in_ep, effective_ntb_in_bytes_, &kTagNcmIn) != 0U;
+    if (usb_->submitBulkIn(selection_.ncm.bulk_in_ep, effective_ntb_in_bytes_, &kTagNcmIn) == 0U) {
+        return false;
+    }
+    ++stats_.ncm_in_urbs_submitted;
+    return true;
 }
 
 bool UsbCarPlayBridge::submitIap2InUrbs() {
@@ -718,7 +1021,10 @@ void UsbCarPlayBridge::pumpNcmOut() {
     build_opts.max_ntb_size = effective_ntb_out_bytes_;
     const uint64_t my_gen = session_gen_;
 
-    while (state_ == kBridgeActive && ncm_out_inflight_ < max_inflight && !ncm_tx_frames_.empty()) {
+    // While the iPhone NAKs the data path keep exactly one probe URB in flight (DiPlay sends one
+    // frame at a time with a 20 ms timeout before the link opens).
+    const size_t cap = (ncm_out_ready_ || ncm_link_open_) ? max_inflight : 1U;
+    while (ncmDataPathLive() && ncm_out_inflight_ < cap && !ncm_tx_frames_.empty()) {
         std::vector<std::vector<uint8_t> > batch_input;
         const size_t max_take = (build_opts.max_datagrams > 0U &&
                                  build_opts.max_datagrams < ncm_tx_frames_.size())
@@ -758,6 +1064,11 @@ void UsbCarPlayBridge::pumpNcmOut() {
         for (size_t i = 0; i < packed; ++i) {
             ncm_tx_frames_.pop_front();
         }
+        NcmOutUrb rec;
+        rec.id = id;
+        rec.submitted_ms = reactor_ != NULL ? reactor_->now() / 1000000LL : 0;
+        ncm_out_urbs_.push_back(rec);
+        ++stats_.ncm_out_urbs_submitted;
         ++ncm_tx_seq_;
         ++ncm_out_inflight_;
         ++stats_.ncm_tx_ntbs;
@@ -779,7 +1090,6 @@ void UsbCarPlayBridge::onUsbUrbComplete(uint64_t urb_id,
                                         const uint8_t* data,
                                         size_t len,
                                         void* user_ctx) {
-    (void)urb_id;
     (void)endpoint;
     (void)is_in;
 
@@ -787,7 +1097,27 @@ void UsbCarPlayBridge::onUsbUrbComplete(uint64_t urb_id,
     if (state_ != kBridgeIap2Only && state_ != kBridgeActive && !configuring_usbmux) {
         return;
     }
+    if (user_ctx == &kTagNcmNotify) {
+        ncm_notify_inflight_ = false;
+    }
+    bool ncm_out_tracked = false;
+    if (user_ctx == &kTagNcmOut) {
+        for (std::deque<NcmOutUrb>::iterator it = ncm_out_urbs_.begin(); it != ncm_out_urbs_.end();
+             ++it) {
+            if (it->id == urb_id) {
+                ncm_out_urbs_.erase(it);
+                ncm_out_tracked = true;
+                break;
+            }
+        }
+        if (!ncm_out_tracked) {
+            return;  // already cancelled and accounted for (NAK expiry) or a stale session
+        }
+    }
     if (isUrbCancelledStatus(status)) {
+        if (ncm_out_tracked && ncm_out_inflight_ > 0U) {
+            --ncm_out_inflight_;
+        }
         return;
     }
     if (isUrbDisconnectStatus(status)) {
@@ -797,6 +1127,18 @@ void UsbCarPlayBridge::onUsbUrbComplete(uint64_t urb_id,
 
     const uint64_t my_gen = session_gen_;
 
+    if (user_ctx == &kTagNcmNotify) {
+        if (status == 0 && data != NULL && len > 0U) {
+            handleNcmNotification(data, len);
+        } else if (status != 0) {
+            CARPLAY_LOG_WARN("usb-ncm", "NCM notification URB status=%d", status);
+        }
+        if (session_gen_ == my_gen && ncmDataPathLive() && status == 0) {
+            submitNcmNotifyUrb();
+        }
+        return;
+    }
+
     // DiPlay NcmUsbBridge.kt: before StartCarPlaySession completes, the iPhone NAKs CDC-NCM Bulk
     // OUT (timeouts / stall / EPROTO). Do not count pre-ready NCM OUT failures as fatal bridge
     // errors; allow later packets and iAP2 handshake traffic to proceed cleanly.
@@ -804,6 +1146,7 @@ void UsbCarPlayBridge::onUsbUrbComplete(uint64_t urb_id,
         if (ncm_out_inflight_ > 0U) {
             --ncm_out_inflight_;
         }
+        ++stats_.ncm_out_urbs_failed;
         ++stats_.ncm_out_not_ready_drops;
         if (!ncm_out_not_ready_logged_) {
             ncm_out_not_ready_logged_ = true;
@@ -811,7 +1154,7 @@ void UsbCarPlayBridge::onUsbUrbComplete(uint64_t urb_id,
                              "CDC-NCM bulk-out not ready yet (status=%d); retaining bridge",
                              status);
         }
-        if (session_gen_ == my_gen && state_ == kBridgeActive) {
+        if (session_gen_ == my_gen && ncmDataPathLive()) {
             pumpNcmOut();
         }
         return;
@@ -883,7 +1226,14 @@ void UsbCarPlayBridge::onUsbUrbComplete(uint64_t urb_id,
     }
 
     if (user_ctx == &kTagNcmIn) {
+        if (status == 0) {
+            ++stats_.ncm_in_urbs_ok;
+        } else {
+            ++stats_.ncm_in_urbs_failed;
+            CARPLAY_LOG_WARN("usb-ncm", "NCM Bulk IN URB status=%d", status);
+        }
         if (status == 0 && len > 0U && data != NULL) {
+            const uint64_t ntbs_before = stats_.ncm_rx_ntbs;
             std::vector<ncm::Ntb16Frame> ntbs;
             ncm::NtbStreamStats delta;
             ncm_rx_decoder_.push(data, len, ntbs, &delta);
@@ -911,25 +1261,40 @@ void UsbCarPlayBridge::onUsbUrbComplete(uint64_t urb_id,
                     }
                 }
             }
+            if (ntbs_before == 0U && stats_.ncm_rx_ntbs > 0U) {
+                noteNcmLinkOpened("first Bulk IN NTB from the iPhone");
+                if (session_gen_ != my_gen) {
+                    return;
+                }
+            }
         }
-        if (session_gen_ == my_gen && state_ == kBridgeActive) {
+        if (session_gen_ == my_gen && ncmDataPathLive()) {
             submitOneNcmIn();
         }
         return;
     }
 
     if (user_ctx == &kTagNcmOut) {
+        if (ncm_out_inflight_ > 0U) {
+            --ncm_out_inflight_;
+        }
+        if (status == 0) {
+            ++stats_.ncm_out_urbs_ok;
+        } else {
+            ++stats_.ncm_out_urbs_failed;
+        }
         if (status == 0 && !ncm_out_ready_) {
             ncm_out_ready_ = true;
             if (ncm_out_not_ready_logged_) {
                 ncm_out_not_ready_logged_ = false;
                 CARPLAY_LOG_INFO("usb-bridge", "CDC-NCM bulk-out became ready");
             }
+            noteNcmLinkOpened("first Bulk OUT NTB accepted");
+            if (session_gen_ != my_gen) {
+                return;
+            }
         }
-        if (ncm_out_inflight_ > 0U) {
-            --ncm_out_inflight_;
-        }
-        if (session_gen_ == my_gen && state_ == kBridgeActive) {
+        if (session_gen_ == my_gen && ncmDataPathLive()) {
             pumpNcmOut();
         }
         return;
@@ -937,7 +1302,9 @@ void UsbCarPlayBridge::onUsbUrbComplete(uint64_t urb_id,
 }
 
 void UsbCarPlayBridge::onTapFrame(const uint8_t* frame, size_t len) {
-    if (state_ != kBridgeActive || frame == NULL) {
+    // Visit 8 dropped every frame read before kBridgeActive (DAD, RS, MLD sent during the USBMUX
+    // handshake) without counting it. They now go out as soon as the TAP is up.
+    if (!ncmDataPathLive() || frame == NULL) {
         return;
     }
     if (len < kMinEthernetFrameBytes || len > kMaxEthernetFrameBytes) {
@@ -945,6 +1312,12 @@ void UsbCarPlayBridge::onTapFrame(const uint8_t* frame, size_t len) {
         return;
     }
     ++stats_.tap_rx_frames;
+    if (!ncm_out_ready_ && !ncm_link_open_ && config_.ncm_pre_ready_max_queue_frames > 0U) {
+        while (ncm_tx_frames_.size() >= config_.ncm_pre_ready_max_queue_frames) {
+            ncm_tx_frames_.pop_front();  // keep the newest frames while the iPhone NAKs
+            ++stats_.ncm_pre_ready_drops;
+        }
+    }
     if (config_.ncm_max_tx_queue_frames > 0U &&
         ncm_tx_frames_.size() >= config_.ncm_max_tx_queue_frames) {
         ++stats_.usb_tx_drops;
@@ -965,6 +1338,10 @@ void UsbCarPlayBridge::teardownDevice(bool notify_listener, bool close_usb) {
     const bool was_connected =
         (state_ == kBridgeConfiguring || state_ == kBridgeIap2Only || state_ == kBridgeActive);
 
+    if (was_connected && selection_.ncm.found && ncm_setup_done_ms_ > 0) {
+        logNcmLinkStatus("session end");
+    }
+    stopNcmDiagTimer();
     ++session_gen_;
     usbmux_session_active_ = false;
     usbmux_carkit_ready_ = false;
@@ -992,6 +1369,13 @@ void UsbCarPlayBridge::teardownDevice(bool notify_listener, bool close_usb) {
     ncm_out_not_ready_logged_ = false;
     ncm_tx_seq_ = 0;
     ncm_tx_frames_.clear();
+    ncm_out_urbs_.clear();
+    ncm_in_submitted_ = false;
+    ncm_notify_inflight_ = false;
+    ncm_link_open_ = false;
+    ncm_network_connection_ = -1;
+    ncm_setup_done_ms_ = 0;
+    tap_->setMacOverride(NULL);
     consecutive_urb_errors_ = 0;
 
     if (was_connected) {
@@ -1002,7 +1386,9 @@ void UsbCarPlayBridge::teardownDevice(bool notify_listener, bool close_usb) {
                          "session counters (cumulative): ncm_rx_ntbs=%llu ncm_rx_frames=%llu "
                          "ncm_rx_errors=%llu tap_write_frames=%llu tap_write_drops=%llu "
                          "tap_read_frames=%llu ncm_tx_ntbs=%llu ncm_tx_frames=%llu "
-                         "ncm_out_not_ready_drops=%llu usb_tx_drops=%llu iap2_rx=%llu iap2_tx=%llu",
+                         "ncm_out_not_ready_drops=%llu usb_tx_drops=%llu iap2_rx=%llu iap2_tx=%llu "
+                         "ncm_in_urbs=%llu/%llu ok ncm_out_urbs=%llu/%llu ok ncm_out_discarded=%llu "
+                         "ncm_pre_ready_drops=%llu ncm_notifications=%llu",
                          static_cast<unsigned long long>(stats_.ncm_rx_ntbs),
                          static_cast<unsigned long long>(stats_.ncm_rx_frames),
                          static_cast<unsigned long long>(stats_.ncm_rx_errors),
@@ -1014,7 +1400,14 @@ void UsbCarPlayBridge::teardownDevice(bool notify_listener, bool close_usb) {
                          static_cast<unsigned long long>(stats_.ncm_out_not_ready_drops),
                          static_cast<unsigned long long>(stats_.usb_tx_drops),
                          static_cast<unsigned long long>(stats_.iap2_rx_bytes),
-                         static_cast<unsigned long long>(stats_.iap2_tx_bytes));
+                         static_cast<unsigned long long>(stats_.iap2_tx_bytes),
+                         static_cast<unsigned long long>(stats_.ncm_in_urbs_ok),
+                         static_cast<unsigned long long>(stats_.ncm_in_urbs_submitted),
+                         static_cast<unsigned long long>(stats_.ncm_out_urbs_ok),
+                         static_cast<unsigned long long>(stats_.ncm_out_urbs_submitted),
+                         static_cast<unsigned long long>(stats_.ncm_out_discarded),
+                         static_cast<unsigned long long>(stats_.ncm_pre_ready_drops),
+                         static_cast<unsigned long long>(stats_.ncm_notifications));
     }
     if (!awaiting_reenum_from_switch_) {
         switch_sent_for_device_ = false;
@@ -1112,10 +1505,13 @@ void UsbCarPlayBridge::handleUsbmuxCarkitReady() {
     const bool ncm_ready = pending_ncm_ready_;
     pending_ncm_ready_ = false;
 
-    if (ncm_ready && !submitNcmInUrbs()) {
-        reportError("failed to submit initial CDC-NCM Bulk IN URBs");
-        teardownDevice(true, true);
-        return;
+    if (ncm_ready && !ncm_in_submitted_) {
+        if (!submitNcmInUrbs()) {
+            reportError("failed to submit initial CDC-NCM Bulk IN URBs");
+            teardownDevice(true, true);
+            return;
+        }
+        ncm_in_submitted_ = true;
     }
 
     usbmux_carkit_ready_ = true;

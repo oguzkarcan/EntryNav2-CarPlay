@@ -393,8 +393,10 @@ TapIface::TapIface(const TapConfig& config, TapOsInterface* os)
       fd_(kInvalidSocket),
       fd_registered_(false),
       open_(false),
-      ifindex_(0) {
+      ifindex_(0),
+      has_mac_override_(false) {
     std::memset(mac_, 0, sizeof(mac_));
+    std::memset(mac_override_, 0, sizeof(mac_override_));
 }
 
 TapIface::~TapIface() { close(); }
@@ -402,6 +404,15 @@ TapIface::~TapIface() { close(); }
 void TapIface::setConfig(const TapConfig& config) {
     if (!open_) {
         config_ = config;
+    }
+}
+
+void TapIface::setMacOverride(const uint8_t* mac) {
+    has_mac_override_ = (mac != NULL);
+    if (mac != NULL) {
+        std::memcpy(mac_override_, mac, 6U);
+    } else {
+        std::memset(mac_override_, 0, sizeof(mac_override_));
     }
 }
 
@@ -420,7 +431,10 @@ bool TapIface::open(Reactor& reactor, TapListener* listener) {
     }
 
     uint8_t mac[6];
-    if (config_.use_explicit_mac) {
+    if (has_mac_override_) {
+        std::memcpy(mac, mac_override_, 6U);
+        mac[0] = static_cast<uint8_t>(mac[0] & 0xfeU);
+    } else if (config_.use_explicit_mac) {
         std::memcpy(mac, config_.explicit_mac, 6U);
         // Ensure unicast even if caller passed an odd octet 0.
         mac[0] = static_cast<uint8_t>(mac[0] & 0xfeU);

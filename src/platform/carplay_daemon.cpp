@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -90,6 +91,9 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       in_call_(false),
       night_mode_(false),
       picture_shown_(false),
+      breadcrumb_state_(-1),
+      breadcrumb_ms_(0),
+      breadcrumb_writes_(0U),
       picture_opacity_(1.0f) {}
 
 CarPlayDaemon::~CarPlayDaemon() {
@@ -390,6 +394,9 @@ void CarPlayDaemon::stop() {
     if (tick_timer_ != Reactor::kNoTimer) {
         reactor_.cancelTimer(tick_timer_);
         tick_timer_ = Reactor::kNoTimer;
+        if (started_) {
+            writeBreadcrumb("clean stop");
+        }
     }
     if (ddp_handoff_ != NULL) {
         ddp_handoff_->cancel();
@@ -646,6 +653,47 @@ void CarPlayDaemon::applyDayNight(int val) {
 
 void CarPlayDaemon::onTimer(uint32_t /*timer_id*/) {
     stepVisibility();
+    const int st = static_cast<int>(connectivity_.state());
+    const int64_t now_ms = reactor_.now() / 1000000LL;
+    if (st != breadcrumb_state_ || now_ms - breadcrumb_ms_ >= 30000) {
+        writeBreadcrumb(st != breadcrumb_state_ ? "state change" : "periodic");
+    }
+}
+
+void CarPlayDaemon::writeBreadcrumb(const char* note) {
+    if (config_.data_dir.empty()) {
+        return;
+    }
+    const int st = static_cast<int>(connectivity_.state());
+    const int64_t now_ms = reactor_.now() / 1000000LL;
+    breadcrumb_state_ = st;
+    breadcrumb_ms_ = now_ms;
+    ++breadcrumb_writes_;
+    char utc[32] = "unknown";
+#ifndef _WIN32
+    const time_t t = time(NULL);
+    struct tm tmv;
+    if (gmtime_r(&t, &tmv) != NULL) {
+        strftime(utc, sizeof(utc), "%Y-%m-%dT%H:%M:%SZ", &tmv);
+    }
+    const long pid = static_cast<long>(getpid());
+#else
+    const long pid = static_cast<long>(_getpid());
+#endif
+    char buf[512];
+    const int n = snprintf(buf, sizeof(buf),
+                           "# carplayd breadcrumb: rewritten every 30 s and on each state change\n"
+                           "utc=%s\nmonotonic_s=%lld\npid=%ld\nconn_state=%s\nnote=%s\n"
+                           "ddp_stopped=%d\nwrites=%llu\n",
+                           utc, static_cast<long long>(now_ms / 1000LL), pid,
+                           connectivityStateName(connectivity_.state()),
+                           note != NULL ? note : "", ddp_was_stopped_ ? 1 : 0,
+                           static_cast<unsigned long long>(breadcrumb_writes_));
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) {
+        return;
+    }
+    writeFileAtomic(config_.data_dir + "/last_run.txt", reinterpret_cast<const uint8_t*>(buf),
+                    static_cast<size_t>(n));
 }
 
 void CarPlayDaemon::activateSessionFocus() {

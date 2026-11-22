@@ -70,7 +70,7 @@ Because the kernel cannot create a `usb0` network device for CDC-NCM, this modul
 
 ### TAP IPv6 Link-Local Address Assignment
 
-`TapIface` sets a deterministic locally-administered unicast MAC (`(octet0 | 0x02) & 0xfe`) derived from `TapConfig::mac_seed` (distinct from the iPhone's own `iMACAddress` to avoid duplicate-MAC collisions) and raises `IFF_UP | IFF_RUNNING` via `SIOCSIFFLAGS`. Once up, Linux automatically assigns a `fe80::/64` link-local address on that interface unless `net.ipv6.conf.<ifname>.disable_ipv6` is `1`. `TapIface::queryIpv6LinkLocal()` reads `/proc/net/if_inet6` to retrieve the active `fe80::...%<ifindex>` address for iAP2 `CarPlayStartSession (0x4301)`.
+`TapIface` uses the CDC-NCM `iMACAddress` as its MAC when the bridge passes it (`setMacOverride()`, default since Visit 9, conf `wired_ncm_device_mac=1`): in CDC-ECM/NCM that string is the MAC the **host** uses on the link (Linux `usbnet_get_ethernet_addr()`, DiPlay `NcmUsbBridge.hostMac`), not the iPhone's own address, and the wired `0x4301` `deviceIdentifier` carries the same MAC. Without it, the TAP falls back to a deterministic locally-administered unicast MAC (`(octet0 | 0x02) & 0xfe`) derived from `TapConfig::mac_seed`. It raises `IFF_UP | IFF_RUNNING` via `SIOCSIFFLAGS`. Once up, Linux automatically assigns a `fe80::/64` link-local address on that interface unless `net.ipv6.conf.<ifname>.disable_ipv6` is `1`. `TapIface::queryIpv6LinkLocal()` reads `/proc/net/if_inet6` to retrieve the active `fe80::...%<ifindex>` address for iAP2 `CarPlayStartSession (0x4301)`.
 
 ---
 

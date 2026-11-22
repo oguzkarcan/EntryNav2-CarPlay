@@ -178,6 +178,9 @@ public:
 
     /// Evaluates one visibility/peek/ownership/state-file turn immediately on the Reactor thread.
     void stepVisibility();
+    // Visit 9: <data_dir>/last_run.txt survives a head-unit reset, so an unexpected reboot can be
+    // timed against carplayd's last state (rewritten every 30 s and on each state change).
+    void writeBreadcrumb(const char* note);
 
     /// Injects a control command directly on the Reactor thread (or via submitControlCommand).
     void handleControlCommand(const ControlCommand& cmd);
@@ -318,6 +321,9 @@ private:
     bool in_call_;
     bool night_mode_;
     bool picture_shown_;
+    int breadcrumb_state_;
+    int64_t breadcrumb_ms_;
+    uint64_t breadcrumb_writes_;
     float picture_opacity_;
 };
 

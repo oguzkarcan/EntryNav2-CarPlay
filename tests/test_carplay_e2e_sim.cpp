@@ -828,6 +828,23 @@ public:
         REQUIRE(false);
     }
 
+    // Completes the first pending IN URB on `ep` with `payload` (e.g. an NTB on CDC-NCM Bulk IN).
+    bool deliverIn(uint8_t ep, const Bytes& payload) {
+        for (size_t i = 0U; i < pending_in.size(); ++i) {
+            if (pending_in[i].ep == ep) {
+                const PendingUrb u = pending_in[i];
+                pending_in.erase(pending_in.begin() + static_cast<ptrdiff_t>(i));
+                if (listener_ != NULL) {
+                    listener_->onUsbUrbComplete(u.id, u.ep, true, 0,
+                                                payload.empty() ? NULL : &payload[0],
+                                                payload.size(), u.ctx);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
     void simulateRemoval() {
         closeCurrentDevice();
         if (listener_ != NULL) {
@@ -1583,6 +1600,38 @@ TEST_CASE(wiredE2eSimulationAndTeardown) {
     REQUIRE(ss_params.readU32(2U, ss_port));
     CHECK_EQ(static_cast<uint32_t>(daemon.controlPort()), ss_port);
     CHECK_EQ(plat::kConnWiredWaitingAirPlay, daemon.connectivity().state());
+    // Visit 9: deviceIdentifier is the host MAC on the CDC-NCM link (the TAP MAC), not the
+    // AirPlay placeholder deviceID 02:00:00:00:00:02 that Visit 8 sent.
+    std::string ss_device_id;
+    REQUIRE(ss_params.readString(3U, ss_device_id));
+    CHECK_EQ(std::string("02:aa:bb:cc:dd:ee"), ss_device_id);
+
+    // Visit 9 (DiPlay WiredStartAgain): the NCM link opens after 0x4301 (first Bulk IN NTB) and
+    // the iPhone stays quiet -> exactly one repeated 0x4301 about 2 s later.
+    {
+        std::vector<Bytes> eth(1U, Bytes(60U, 0x33U));
+        Bytes ntb;
+        REQUIRE(ncm::buildNtb16(eth, 0U, ncm::NtbBuildOptions(), ntb));
+        REQUIRE(sim_usb.deliverIn(0x83U, ntb));
+        size_t starts = 0U;
+        for (int i = 0; i < 160 && starts < 2U; ++i) {
+            daemon.reactor().runOnce(20);
+            sim_usb.flushOut();
+            iap2_phone.consumeFromAccessory(sim_usb.iap2_out);
+            if (!iap2_phone.tx_to_accessory.empty()) {
+                deliverUsb(iap2_phone.tx_to_accessory);
+                iap2_phone.tx_to_accessory.clear();
+            }
+            starts = 0U;
+            for (size_t f = 0U; f < iap2_phone.rx_frames.size(); ++f) {
+                if (iap2_phone.rx_frames[f].message_id == iap2::msg::kCarPlayStartSession) {
+                    ++starts;
+                }
+            }
+        }
+        CHECK_EQ(2U, starts);
+        CHECK_EQ(plat::kConnWiredWaitingAirPlay, daemon.connectivity().state());
+    }
 
     // Step 4: iPhone connects over TCP to SessionServer -> active wired session.
     SimAirPlayPhone airplay_phone(daemon.reactor(), "USB-PHONE-001");

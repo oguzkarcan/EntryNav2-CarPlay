@@ -131,6 +131,11 @@ public:
 
     virtual TapWriteResult writeFrame(const uint8_t* data, size_t len) = 0;
     virtual bool queryIpv6LinkLocal(Address& out) const = 0;
+
+    /// MAC to use for the next open() instead of the configured/derived one (NULL clears it).
+    /// CDC-NCM: the device's iMACAddress string is the MAC the HOST side must use (Linux
+    /// usbnet_get_ethernet_addr(), DiPlay NcmUsbBridge.hostMac); visit 8 used a derived MAC.
+    virtual void setMacOverride(const uint8_t* mac) { (void)mac; }
 };
 
 class TapIface : public TapPortInterface, public IoHandler {
@@ -150,6 +155,7 @@ public:
 
     virtual TapWriteResult writeFrame(const uint8_t* data, size_t len);
     virtual bool queryIpv6LinkLocal(Address& out) const;
+    virtual void setMacOverride(const uint8_t* mac);
 
     size_t queuedTxFrames() const { return tx_queue_.size(); }
     void setConfig(const TapConfig& config);
@@ -178,6 +184,8 @@ private:
     std::string actual_name_;
     uint32_t ifindex_;
     uint8_t mac_[6];
+    bool has_mac_override_;
+    uint8_t mac_override_[6];
     std::vector<uint8_t> rx_buf_;
     std::deque<std::vector<uint8_t> > tx_queue_;
 };

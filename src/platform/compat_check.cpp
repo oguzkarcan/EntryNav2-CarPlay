@@ -906,6 +906,8 @@ CompatReport runCompatChecks(const CompatCheckConfig& config, CompatSystemOps* o
                 << " usb_sysfs_cfg=" << (file_cfg.usb_sysfs_config_fallback ? "1" : "0")
                 << " ddp_handoff=" << (file_cfg.ddp_handoff ? "1" : "0")
                 << " wired_firewall=" << (file_cfg.wired_firewall ? "1" : "0")
+                << " ncm_class_requests=" << (file_cfg.wired_ncm_class_requests ? "1" : "0")
+                << " ncm_device_mac=" << (file_cfg.wired_ncm_device_mac ? "1" : "0")
                 << " mfi_i2c="
                 << (file_cfg.mfi_i2c_config.enabled ? file_cfg.mfi_i2c_config.device_path
                                                     : std::string("off"))

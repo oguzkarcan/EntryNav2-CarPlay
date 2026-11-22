@@ -811,6 +811,10 @@ public:
     virtual bool releaseInterface(uint8_t) { return true; }
     virtual bool setInterface(uint8_t iface, uint8_t alt) {
         set_ifaces_.push_back(std::make_pair(iface, alt));
+        char ev[32];
+        std::snprintf(ev, sizeof(ev), "setif %u/%u", static_cast<unsigned>(iface),
+                      static_cast<unsigned>(alt));
+        events_.push_back(ev);
         return true;
     }
 
@@ -828,6 +832,12 @@ public:
                                  int* actual_len_out) {
         (void)value;
         (void)index;
+        {
+            char ev[32];
+            std::snprintf(ev, sizeof(ev), "ctrl %02x/%02x", static_cast<unsigned>(request_type),
+                          static_cast<unsigned>(request));
+            events_.push_back(ev);
+        }
         if (request_type == ncm::kReqTypeClassIn && request == ncm::kReqGetNtbParameters) {
             ncm::encodeNtbParameters(ntb_params_, data_io);
             if (actual_len_out != NULL) {
@@ -1000,11 +1010,30 @@ public:
     std::vector<uint16_t> packet_filters_;
     std::vector<SentBulkOut> sent_out_;
     std::vector<InflightUrb> inflight_;
+    std::vector<std::string> events_;  // ordered SET_INTERFACE / control requests
+
+    int eventIndex(const std::string& ev) const {
+        for (size_t i = 0; i < events_.size(); ++i) {
+            if (events_[i] == ev) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    }
+    uint64_t firstUrbIdOnEp(uint8_t ep) const {
+        for (size_t i = 0; i < inflight_.size(); ++i) {
+            if (inflight_[i].ep == ep) {
+                return inflight_[i].id;
+            }
+        }
+        return 0U;
+    }
 };
 
 class FakeTapPort : public TapPortInterface {
 public:
-    FakeTapPort() : listener_(NULL), open_(false), ifindex_(9U), name_("carplay0") {
+    FakeTapPort()
+        : mac_overrides(0), listener_(NULL), open_(false), ifindex_(9U), name_("carplay0") {
         deriveLocallyAdministeredMac(12345ULL, mac_);
     }
 
@@ -1021,6 +1050,15 @@ public:
     virtual const std::string& interfaceName() const { return name_; }
     virtual uint32_t ifIndex() const { return ifindex_; }
     virtual void getMacAddress(uint8_t mac_out[6]) const { std::memcpy(mac_out, mac_, 6U); }
+    virtual void setMacOverride(const uint8_t* mac) {
+        if (mac != NULL) {
+            std::memcpy(mac_, mac, 6U);
+            ++mac_overrides;
+        } else {
+            deriveLocallyAdministeredMac(12345ULL, mac_);
+        }
+    }
+    int mac_overrides;
 
     virtual TapWriteResult writeFrame(const uint8_t* data, size_t len) {
         if (!open_) {
@@ -1054,7 +1092,7 @@ public:
 
 struct RecordingBridgeListener : public UsbCarPlayBridgeListener {
     RecordingBridgeListener()
-        : iap2_ready_count(0), ncm_ready_count(0), removed_count(0) {}
+        : link_opened_count(0), iap2_ready_count(0), ncm_ready_count(0), removed_count(0) {}
 
     virtual void onBridgeStateChanged(BridgeState s) { states.push_back(s); }
     virtual void onIap2Ready(const usb::Iap2InterfaceSelection&) { ++iap2_ready_count; }
@@ -1068,8 +1106,10 @@ struct RecordingBridgeListener : public UsbCarPlayBridgeListener {
     }
     virtual void onDeviceRemoved() { ++removed_count; }
     virtual void onBridgeError(const std::string& reason) { errors.push_back(reason); }
+    virtual void onNcmLinkOpened() { ++link_opened_count; }
 
     std::vector<BridgeState> states;
+    int link_opened_count;
     int iap2_ready_count;
     int ncm_ready_count;
     int removed_count;
@@ -1362,7 +1402,9 @@ TEST_CASE(bridgeArrivalIap2AndNcmBidirectionalRoundTrip) {
     REQUIRE(bridge.start(reactor, &listener));
     CHECK_EQ(kBridgeWaiting, bridge.state());
 
-    // 1. Device arrival with iAP2 + CDC-NCM (initially on config 1, selector chooses config 4)
+    // 1. Device arrival with iAP2 + CDC-NCM (initially on config 1, selector chooses config 4).
+    // The device offers a larger dwNtbInMaxSize than our 16 KiB cap -> SET_NTB_INPUT_SIZE.
+    fake_usb.ntb_params_.ntb_in_max_size = 32768U;
     fake_usb.simulateArrival(buildSyntheticCarPlayBlob(true), 1U);
     CHECK_EQ(kBridgeActive, bridge.state());
     CHECK_EQ(1, fake_usb.set_cfg_calls_);
@@ -2799,6 +2841,221 @@ TEST_CASE(usbHostSwitchVerifiesKernelSysfsViewAndFallback) {
         fake.cleanupTree();
     }
 #endif
+}
+
+// ---------------------------------------------------------------------------------------------
+// Visit 9: CDC-NCM host bring-up (fake NCM device)
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+int64_t g_v9_now_ns = 0;
+int64_t v9Clock() { return g_v9_now_ns; }
+
+std::vector<uint8_t> makeNotification(uint8_t code, uint16_t value, uint16_t iface,
+                                      const std::vector<uint8_t>& data) {
+    std::vector<uint8_t> n;
+    n.push_back(0xa1U);
+    n.push_back(code);
+    pushU16Le(n, value);
+    pushU16Le(n, iface);
+    pushU16Le(n, static_cast<uint16_t>(data.size()));
+    n.insert(n.end(), data.begin(), data.end());
+    return n;
+}
+}  // namespace
+
+TEST_CASE(bridgeNcmSetupOrderParametersBeforeDataAltAndHostMac) {
+    Reactor reactor;
+    REQUIRE(reactor.init());
+    FakeUsbHost fake_usb;
+    FakeTapPort fake_tap;
+    UsbCarPlayBridge bridge(fake_usb, fake_tap);
+    RecordingBridgeListener listener;
+    REQUIRE(bridge.start(reactor, &listener));
+
+    fake_usb.ntb_params_.ntb_in_max_size = 65536U;  // > our 16 KiB cap -> SET_NTB_INPUT_SIZE
+    fake_usb.simulateArrival(buildSyntheticCarPlayBlob(true), 1U);
+    REQUIRE(kBridgeActive == bridge.state());
+
+    // NCM 1.0 7.2 / Linux cdc_ncm: alt 0, parameter requests, then alt 1, then packet filter.
+    const int alt0 = fake_usb.eventIndex("setif 2/0");
+    const int get_params = fake_usb.eventIndex("ctrl a1/80");
+    const int set_in = fake_usb.eventIndex("ctrl 21/86");
+    const int alt1 = fake_usb.eventIndex("setif 2/1");
+    const int filter = fake_usb.eventIndex("ctrl 21/43");
+    CHECK(alt0 >= 0);
+    CHECK(get_params > alt0);
+    CHECK(set_in > get_params);
+    CHECK(alt1 > set_in);
+    CHECK(filter > alt1);
+    REQUIRE(fake_usb.set_ntb_input_sizes_.size() == 1U);
+    std::vector<uint8_t> expect_in;
+    ncm::encodeSetNtbInputSize(16384U, expect_in);
+    CHECK_BYTES_EQ(expect_in, fake_usb.set_ntb_input_sizes_[0]);
+    // NTB-32 not offered -> no SET_NTB_FORMAT.
+    CHECK_EQ(-1, fake_usb.eventIndex("ctrl 21/84"));
+
+    // iMACAddress "02AABBCCDDEE" is the host MAC on the link.
+    CHECK_EQ(1, fake_tap.mac_overrides);
+    uint8_t tap_mac[6];
+    fake_tap.getMacAddress(tap_mac);
+    CHECK_EQ(std::string("02:aa:bb:cc:dd:ee"), formatMacAddress(tap_mac));
+
+    // Bulk IN URBs on the NCM data endpoint + one notification URB on the interrupt endpoint.
+    CHECK_EQ(4U, fake_usb.inflightCountOnEp(0x83U));
+    CHECK_EQ(1U, fake_usb.inflightCountOnEp(0x82U));
+    CHECK_EQ(1U, bridge.stats().ncm_notify_urbs_submitted);
+    bridge.stop();
+}
+
+TEST_CASE(bridgeNcmClassRequestsCanBeDisabledLikeDiPlay) {
+    Reactor reactor;
+    REQUIRE(reactor.init());
+    FakeUsbHost fake_usb;
+    FakeTapPort fake_tap;
+    UsbCarPlayBridgeConfig cfg;
+    cfg.ncm_class_requests = false;
+    cfg.ncm_use_device_mac = false;
+    UsbCarPlayBridge bridge(fake_usb, fake_tap, cfg);
+    RecordingBridgeListener listener;
+    REQUIRE(bridge.start(reactor, &listener));
+    fake_usb.ntb_params_.ntb_in_max_size = 65536U;
+    fake_usb.simulateArrival(buildSyntheticCarPlayBlob(true), 1U);
+    REQUIRE(kBridgeActive == bridge.state());
+    CHECK_EQ(-1, fake_usb.eventIndex("ctrl a1/80"));
+    CHECK_EQ(-1, fake_usb.eventIndex("ctrl 21/86"));
+    CHECK(fake_usb.eventIndex("setif 2/1") >= 0);
+    CHECK_EQ(0, fake_tap.mac_overrides);
+    CHECK(bridge.hasDeviceNcmMac());  // still read for diagnostics
+    bridge.stop();
+}
+
+TEST_CASE(bridgeNcmNotificationsParsedAndResubmitted) {
+    Reactor reactor;
+    REQUIRE(reactor.init());
+    FakeUsbHost fake_usb;
+    FakeTapPort fake_tap;
+    UsbCarPlayBridge bridge(fake_usb, fake_tap);
+    RecordingBridgeListener listener;
+    REQUIRE(bridge.start(reactor, &listener));
+    fake_usb.simulateArrival(buildSyntheticCarPlayBlob(true), 1U);
+    REQUIRE(kBridgeActive == bridge.state());
+    CHECK_EQ(-1, bridge.ncmNetworkConnection());
+
+    CHECK(fake_usb.completeFirstUrbOnEp(
+        0x82U, 0, makeNotification(ncm::kNotifyNetworkConnection, 1U, 1U, std::vector<uint8_t>())));
+    CHECK_EQ(1, bridge.ncmNetworkConnection());
+    CHECK_EQ(1U, fake_usb.inflightCountOnEp(0x82U));  // resubmitted
+
+    std::vector<uint8_t> speed;
+    pushU32Le(speed, 480000000U);
+    pushU32Le(speed, 480000000U);
+    CHECK(fake_usb.completeFirstUrbOnEp(
+        0x82U, 0, makeNotification(ncm::kNotifyConnectionSpeedChange, 0U, 1U, speed)));
+    CHECK_EQ(2U, bridge.stats().ncm_notifications);
+    CHECK_EQ(1U, fake_usb.inflightCountOnEp(0x82U));
+
+    // A malformed notification is counted and logged, never fatal.
+    CHECK(fake_usb.completeFirstUrbOnEp(0x82U, 0, std::vector<uint8_t>(3U, 0xeeU)));
+    CHECK_EQ(3U, bridge.stats().ncm_notifications);
+    CHECK_EQ(kBridgeActive, bridge.state());
+    CHECK_EQ(1U, fake_usb.inflightCountOnEp(0x82U));
+
+    CHECK(fake_usb.completeFirstUrbOnEp(
+        0x82U, 0, makeNotification(ncm::kNotifyNetworkConnection, 0U, 1U, std::vector<uint8_t>())));
+    CHECK_EQ(0, bridge.ncmNetworkConnection());
+    bridge.stop();
+}
+
+TEST_CASE(bridgeNcmOutNakProbeExpiryAndLinkOpen) {
+    g_v9_now_ns = 1000000000LL;
+    Reactor reactor(&v9Clock);
+    REQUIRE(reactor.init());
+    FakeUsbHost fake_usb;
+    FakeTapPort fake_tap;
+    UsbCarPlayBridgeConfig cfg;
+    cfg.ncm_pre_ready_max_queue_frames = 3U;
+    cfg.ncm_pre_ready_out_timeout_ms = 1000U;
+    UsbCarPlayBridge bridge(fake_usb, fake_tap, cfg);
+    RecordingBridgeListener listener;
+    REQUIRE(bridge.start(reactor, &listener));
+    fake_usb.simulateArrival(buildSyntheticCarPlayBlob(true), 1U);
+    REQUIRE(kBridgeActive == bridge.state());
+    CHECK(!bridge.ncmLinkOpen());
+
+    // The iPhone NAKs: exactly one probe URB in flight, the queue keeps the newest 3 frames.
+    for (uint8_t i = 0; i < 6U; ++i) {
+        fake_tap.injectFromKernel(makeEthFrame(static_cast<uint8_t>(0x60U + i), 40U));
+    }
+    CHECK_EQ(1U, fake_usb.inflightCountOnEp(0x03U));
+    CHECK_EQ(1U, fake_usb.sent_out_.size());
+    CHECK_EQ(2U, bridge.stats().ncm_pre_ready_drops);  // 5 queued behind the probe, cap 3
+
+    // Not yet expired.
+    g_v9_now_ns += 500000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(0U, bridge.stats().ncm_out_discarded);
+    const uint64_t stale_id = fake_usb.firstUrbIdOnEp(0x03U);
+
+    // Expired: the stale probe is cancelled and the queued frames go out as one fresh NTB.
+    g_v9_now_ns += 800000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(1U, bridge.stats().ncm_out_discarded);
+    CHECK_EQ(1U, fake_usb.inflightCountOnEp(0x03U));
+    REQUIRE(fake_usb.sent_out_.size() == 2U);
+    ncm::Ntb16Frame batch;
+    REQUIRE(ncm::parseNtb16(&fake_usb.sent_out_[1].data[0], fake_usb.sent_out_[1].data.size(),
+                            ncm::NtbParseOptions(), batch));
+    REQUIRE(batch.datagrams.size() == 3U);
+    CHECK_EQ(0x63U, batch.datagrams[0][11]);  // makeEthFrame tag = source MAC octet 5
+
+    // A late -ENOENT for the cancelled URB must not corrupt the in-flight accounting.
+    REQUIRE(fake_usb.listener_ != NULL);
+    fake_usb.listener_->onUsbUrbComplete(stale_id, 0x03U, false, -ENOENT, NULL, 0U, NULL);
+    CHECK_EQ(1U, fake_usb.inflightCountOnEp(0x03U));
+
+    // The iPhone accepts the NTB: link open, listener told once, normal pipelining (2 in flight).
+    CHECK(fake_usb.completeFirstUrbOnEp(0x03U, 0, std::vector<uint8_t>()));
+    CHECK(bridge.ncmLinkOpen());
+    CHECK_EQ(1, listener.link_opened_count);
+    fake_tap.injectFromKernel(makeEthFrame(0x70U, 40U));
+    fake_tap.injectFromKernel(makeEthFrame(0x71U, 40U));
+    CHECK_EQ(2U, fake_usb.inflightCountOnEp(0x03U));
+    CHECK(fake_usb.completeFirstUrbOnEp(0x03U, 0, std::vector<uint8_t>()));
+    CHECK_EQ(1, listener.link_opened_count);
+    CHECK_EQ(2U, bridge.stats().ncm_out_urbs_ok);
+    CHECK_EQ(4U, bridge.stats().ncm_out_urbs_submitted);
+    bridge.stop();
+}
+
+TEST_CASE(bridgeNcmFirstInNtbOpensLinkAndInUrbsResubmitOnError) {
+    Reactor reactor;
+    REQUIRE(reactor.init());
+    FakeUsbHost fake_usb;
+    FakeTapPort fake_tap;
+    UsbCarPlayBridge bridge(fake_usb, fake_tap);
+    RecordingBridgeListener listener;
+    REQUIRE(bridge.start(reactor, &listener));
+    fake_usb.simulateArrival(buildSyntheticCarPlayBlob(true), 1U);
+    REQUIRE(kBridgeActive == bridge.state());
+
+    // A transient IN error (e.g. -EPROTO) is counted and the URB resubmitted on the same endpoint.
+    CHECK(fake_usb.completeFirstUrbOnEp(0x83U, -EPROTO, std::vector<uint8_t>()));
+    CHECK_EQ(4U, fake_usb.inflightCountOnEp(0x83U));
+    CHECK_EQ(1U, bridge.stats().ncm_in_urbs_failed);
+    CHECK(!bridge.ncmLinkOpen());
+
+    std::vector<std::vector<uint8_t> > eth;
+    eth.push_back(makeEthFrame(9U, 60U));
+    std::vector<uint8_t> ntb;
+    REQUIRE(ncm::buildNtb16(eth, 0U, ncm::NtbBuildOptions(), ntb));
+    CHECK(fake_usb.completeFirstUrbOnEp(0x83U, 0, ntb));
+    CHECK(bridge.ncmLinkOpen());
+    CHECK_EQ(1, listener.link_opened_count);
+    CHECK_EQ(4U, fake_usb.inflightCountOnEp(0x83U));
+    CHECK_EQ(6U, bridge.stats().ncm_in_urbs_submitted);
+    REQUIRE(fake_tap.rx_from_usb.size() == 1U);
+    bridge.stop();
 }
 
 int main() { return test_support::runAll("test_usb_bridge"); }

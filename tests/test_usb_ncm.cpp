@@ -930,4 +930,42 @@ TEST_CASE(syntheticSixConfigCarPlaySelectionAndNoCountShortcut) {
     CHECK(!sel_none.is_carplay_mode);
 }
 
+TEST_CASE(ncmNotificationParsing) {
+    // NETWORK_CONNECTION connected, iface 3 (iPhone NCM #1 control interface).
+    const uint8_t conn[8] = {0xa1U, 0x00U, 0x01U, 0x00U, 0x03U, 0x00U, 0x00U, 0x00U};
+    carplay::ncm::NcmNotification n;
+    std::string err;
+    REQUIRE(carplay::ncm::parseNcmNotification(conn, sizeof(conn), n, &err));
+    CHECK_EQ(carplay::ncm::kNotifyNetworkConnection, n.code);
+    CHECK_EQ(1U, n.value);
+    CHECK_EQ(3U, n.index);
+    CHECK(!n.has_speed);
+    CHECK_EQ(std::string("NETWORK_CONNECTION connected (iface 3, wLength 0)"),
+             carplay::ncm::describeNcmNotification(n));
+
+    // CONNECTION_SPEED_CHANGE 480 Mbit/s both directions.
+    const uint8_t speed[16] = {0xa1U, 0x2aU, 0x00U, 0x00U, 0x03U, 0x00U, 0x08U, 0x00U,
+                               0x00U, 0x38U, 0x9cU, 0x1cU, 0x00U, 0x38U, 0x9cU, 0x1cU};
+    REQUIRE(carplay::ncm::parseNcmNotification(speed, sizeof(speed), n, &err));
+    CHECK(n.has_speed);
+    CHECK_EQ(480000000U, n.downlink_bps);
+    CHECK_EQ(480000000U, n.uplink_bps);
+
+    // Speed change without its data stage, short header, wrong bmRequestType: rejected.
+    CHECK(!carplay::ncm::parseNcmNotification(speed, 8U, n, &err));
+    CHECK(!carplay::ncm::parseNcmNotification(conn, 7U, n, &err));
+    CHECK(!carplay::ncm::parseNcmNotification(NULL, 0U, n, &err));
+    uint8_t bad[8];
+    memcpy(bad, conn, sizeof(bad));
+    bad[0] = 0x21U;
+    CHECK(!carplay::ncm::parseNcmNotification(bad, sizeof(bad), n, &err));
+
+    // Unknown codes parse (callers only log them).
+    uint8_t unknown[8];
+    memcpy(unknown, conn, sizeof(unknown));
+    unknown[1] = 0x7fU;
+    REQUIRE(carplay::ncm::parseNcmNotification(unknown, sizeof(unknown), n, &err));
+    CHECK_EQ(0x7fU, n.code);
+}
+
 int main() { return test_support::runAll("test_usb_ncm"); }

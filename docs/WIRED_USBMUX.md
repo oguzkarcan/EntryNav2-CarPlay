@@ -12,9 +12,11 @@ On older iOS USB configurations, iAP2 ran over a dedicated vendor bulk interface
 |---|---|---|---|
 | `0` | `06/01/01` | PTP / Still Image | `0x81`, `0x02`, `0x83` |
 | `1` | `ff/fe/02` | **USBMUX** | Bulk OUT `0x04` (512), Bulk IN `0x85` (512) |
-| `2` | `ff/fd/01` | Apple Ethernet | (0 endpoints) |
-| `3` + `4` | `02/0d/00` + `0a/00/01` alt `1` | CDC-NCM #1 | Int `0x87`, Bulk IN `0x86`, OUT `0x05` |
-| `5` + `6` | `02/0d/00` + `0a/00/01` alt `1` | CDC-NCM #2 | Int `0x89`, Bulk IN `0x88`, OUT `0x06` |
+| `2` | `ff/fd/01` | Apple Ethernet | alt 0: none; alt 1 and alt 2: Bulk IN `0x86`, OUT `0x05` |
+| `3` + `4` | `02/0d/00` + `0a/00/01` alt `1` | CDC-NCM #1 (used, like DiPlay) | Int `0x87` (16 B), Bulk IN `0x88`, OUT `0x06`; `iMACAddress` #`0x12` |
+| `5` + `6` | `02/0d/00` + `0a/00/01` alt `1` | CDC-NCM #2 | no interrupt endpoint, Bulk IN `0x89`, OUT `0x07`; `iMACAddress` #`0x15` |
+
+*(Corrected after Visit 8 from the raw Visit 4 descriptor dump; both NCM functions report `bmNetworkCapabilities=0x3b` and `wMaxSegmentSize=16014`.)*
 
 There is **no** `ff/f0` bulk iAP2 interface in Configuration 6. Previously, `UsbCarPlayBridge` emitted `onNcmReady()` without `onIap2Ready()`, and `CarPlayConnectivity::handleUsbNcmReady()` discarded `onNcmReady()` because `active_mode_ != kActiveWired`. Consequently, iAP2 identification, MFi authentication, and CarPlay start (`0x4301`) never ran.
 

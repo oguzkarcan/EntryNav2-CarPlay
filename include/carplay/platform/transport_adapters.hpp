@@ -109,6 +109,7 @@ public:
     virtual void onNcmReady(const std::string& tap_ifname,
                             uint32_t tap_ifindex,
                             const uint8_t tap_mac[6]);
+    virtual void onNcmLinkOpened();
     virtual void onDeviceRemoved();
     virtual void onBridgeError(const std::string& reason);
 

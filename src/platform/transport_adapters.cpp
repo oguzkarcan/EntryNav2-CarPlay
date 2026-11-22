@@ -122,6 +122,12 @@ void UsbBridgeSessionAdapter::onNcmReady(const std::string& tap_ifname,
     }
 }
 
+void UsbBridgeSessionAdapter::onNcmLinkOpened() {
+    if (downstream_ != NULL) {
+        downstream_->onNcmLinkOpened();
+    }
+}
+
 void UsbBridgeSessionAdapter::onDeviceRemoved() {
     if (session_ != NULL && session_->state() != iap2::kSessionIdle) {
         session_->reset(false);

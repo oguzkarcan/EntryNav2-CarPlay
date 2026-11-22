@@ -61,6 +61,17 @@ struct UsbBridgeStats {
     uint64_t tap_tx_frames;
     uint64_t tap_tx_drops;
     uint64_t usb_tx_drops;
+    // Visit 9: per-endpoint URB accounting for the CDC-NCM data path and its notifications.
+    uint64_t ncm_in_urbs_submitted;
+    uint64_t ncm_in_urbs_ok;
+    uint64_t ncm_in_urbs_failed;
+    uint64_t ncm_out_urbs_submitted;
+    uint64_t ncm_out_urbs_ok;
+    uint64_t ncm_out_urbs_failed;
+    uint64_t ncm_notify_urbs_submitted;
+    uint64_t ncm_notifications;
+    uint64_t ncm_pre_ready_drops;   // TAP frames dropped while the iPhone NAKs NCM Bulk OUT
+    uint64_t ncm_out_discarded;     // stale NCM OUT URBs cancelled while NAKed
 
     UsbBridgeStats()
         : device_arrivals(0),
@@ -77,7 +88,17 @@ struct UsbBridgeStats {
           tap_rx_frames(0),
           tap_tx_frames(0),
           tap_tx_drops(0),
-          usb_tx_drops(0) {}
+          usb_tx_drops(0),
+          ncm_in_urbs_submitted(0),
+          ncm_in_urbs_ok(0),
+          ncm_in_urbs_failed(0),
+          ncm_out_urbs_submitted(0),
+          ncm_out_urbs_ok(0),
+          ncm_out_urbs_failed(0),
+          ncm_notify_urbs_submitted(0),
+          ncm_notifications(0),
+          ncm_pre_ready_drops(0),
+          ncm_out_discarded(0) {}
 };
 
 struct UsbCarPlayBridgeConfig {
@@ -101,6 +122,24 @@ struct UsbCarPlayBridgeConfig {
     size_t ncm_max_tx_queue_frames;
     bool ncm_set_ethernet_packet_filter;
     bool ncm_strict_in_alignment;
+    // Visit 9 (conf `wired_ncm_class_requests`, default 1): issue the CDC-NCM parameter requests
+    // (GET_NTB_PARAMETERS, SET_NTB_FORMAT, SET_NTB_INPUT_SIZE) while the data interface is in
+    // alternate setting 0, before selecting alternate setting 1 (NCM 1.0 7.2, Linux cdc_ncm).
+    // 0 = DiPlay behaviour: claim + SET_INTERFACE(data, 1) only, NTB defaults assumed.
+    bool ncm_class_requests;
+    // Visit 9 (conf `wired_ncm_device_mac`, default 1): use the NCM iMACAddress string as the
+    // TAP (host) MAC and hence as the wired 0x4301 deviceIdentifier (DiPlay ncm.hostMac).
+    bool ncm_use_device_mac;
+    // Poll the NCM interrupt IN endpoint and log NETWORK_CONNECTION / CONNECTION_SPEED_CHANGE.
+    bool ncm_poll_notifications;
+    // While the iPhone NAKs NCM Bulk OUT (before StartCarPlaySession), keep at most one OUT URB
+    // in flight and at most this many queued TAP frames (oldest dropped first).
+    size_t ncm_pre_ready_max_queue_frames;
+    // A NAKed NCM OUT URB older than this is cancelled and its NTB dropped (0 = never), so the
+    // first frame through an opened link is current, not a stale DAD/RS from link-up.
+    uint32_t ncm_pre_ready_out_timeout_ms;
+    // Periodic "NCM link" status line while the data path stays closed (0 = off).
+    uint32_t ncm_link_diag_interval_ms;
     size_t max_consecutive_urb_errors;
 
     UsbCarPlayBridgeConfig()
@@ -120,6 +159,12 @@ struct UsbCarPlayBridgeConfig {
           ncm_max_tx_queue_frames(256U),
           ncm_set_ethernet_packet_filter(true),
           ncm_strict_in_alignment(false),
+          ncm_class_requests(true),
+          ncm_use_device_mac(true),
+          ncm_poll_notifications(true),
+          ncm_pre_ready_max_queue_frames(32U),
+          ncm_pre_ready_out_timeout_ms(1000U),
+          ncm_link_diag_interval_ms(5000U),
           max_consecutive_urb_errors(8U),
           enable_usbmux_iap2(true),
           lockdown_label("EntryNav2CarPlay"),
@@ -152,11 +197,14 @@ public:
     virtual void onNcmReady(const std::string& /*tap_ifname*/,
                             uint32_t /*tap_ifindex*/,
                             const uint8_t /*tap_mac*/[6]) {}
+    /// First successful CDC-NCM Bulk OUT completion or first Bulk IN NTB of this device session:
+    /// the iPhone stopped NAKing the NCM data path (DiPlay NcmUsbBridge.linkOpenedAtNanos).
+    virtual void onNcmLinkOpened() {}
     virtual void onDeviceRemoved() {}
     virtual void onBridgeError(const std::string& /*reason*/) {}
 };
 
-class UsbCarPlayBridge : public UsbHostListener, public TapListener {
+class UsbCarPlayBridge : public UsbHostListener, public TapListener, public TimerHandler {
 public:
     /// Caller retains ownership of `usb` and `tap` (must outlive the bridge).
     UsbCarPlayBridge(UsbHostInterface& usb,
@@ -173,6 +221,9 @@ public:
     const ncm::NtbParameters& ntbParameters() const { return ntb_params_; }
     bool usbConfigHoldHeld() const { return usbcfg_hold_.held(); }
     bool hasDeviceNcmMac() const { return has_device_ncm_mac_; }
+    bool ncmLinkOpen() const { return ncm_link_open_; }
+    /// Last NETWORK_CONNECTION value: -1 = none received, 0 = disconnected, 1 = connected.
+    int ncmNetworkConnection() const { return ncm_network_connection_; }
     void getDeviceNcmMac(uint8_t mac_out[6]) const;
 
     /// Queues raw iAP2 bytes onto the USB iAP2 Bulk OUT endpoint.
@@ -206,6 +257,9 @@ public:
     virtual void onTapFrame(const uint8_t* frame, size_t len);
     virtual void onTapError();
 
+    // TimerHandler (Reactor thread): NCM link diagnostics / NAKed OUT URB expiry.
+    virtual void onTimer(uint32_t timer_id);
+
 private:
     UsbCarPlayBridge(const UsbCarPlayBridge&) = delete;
     UsbCarPlayBridge& operator=(const UsbCarPlayBridge&) = delete;
@@ -218,6 +272,13 @@ private:
     bool submitOneIap2In();
     bool submitOneUsbmuxIn();
     bool submitOneNcmIn();
+    bool submitNcmNotifyUrb();
+    bool ncmDataPathLive() const;
+    void handleNcmNotification(const uint8_t* data, size_t len);
+    void noteNcmLinkOpened(const char* how);
+    void startNcmDiagTimer();
+    void stopNcmDiagTimer();
+    void logNcmLinkStatus(const char* why);
     void pumpUsbmuxOut();
     bool handleUsbmuxTxBytes(const uint8_t* data, size_t len);
     void handleUsbmuxTrustPromptChanged(bool required);
@@ -258,6 +319,18 @@ private:
     bool ncm_out_not_ready_logged_;
     uint16_t ncm_tx_seq_;
     std::deque<std::vector<uint8_t> > ncm_tx_frames_;
+    struct NcmOutUrb {
+        uint64_t id;
+        int64_t submitted_ms;
+    };
+    std::deque<NcmOutUrb> ncm_out_urbs_;  // in submission order
+    bool ncm_in_submitted_;
+    bool ncm_notify_inflight_;
+    bool ncm_link_open_;
+    int ncm_network_connection_;
+    int64_t ncm_setup_done_ms_;
+    uint32_t ncm_diag_timer_;
+    uint32_t ncm_diag_ticks_;
 
     class UsbmuxListenerBridge : public WiredUsbmuxListener {
     public:

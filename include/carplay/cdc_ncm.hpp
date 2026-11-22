@@ -31,6 +31,20 @@ static const uint8_t kReqGetMaxDatagramSize = 0x87U;
 static const uint8_t kReqSetMaxDatagramSize = 0x88U;
 static const uint8_t kReqSetEthernetPacketFilter = 0x43U;
 
+// CDC 1.2 PSTN/ECM/NCM notifications on the interrupt IN endpoint (CDC 1.2 Table 20 / NCM 1.0 7.1).
+static const uint8_t kNotifyNetworkConnection = 0x00U;
+static const uint8_t kNotifyResponseAvailable = 0x01U;
+static const uint8_t kNotifyConnectionSpeedChange = 0x2aU;
+static const size_t kNotificationHeaderBytes = 8U;
+
+// bmNetworkCapabilities bits of the NCM functional descriptor (NCM 1.0 Table 5-2).
+static const uint8_t kNcapEthernetPacketFilter = 0x01U;
+static const uint8_t kNcapNetAddress = 0x02U;
+static const uint8_t kNcapEncapsulatedCommand = 0x04U;
+static const uint8_t kNcapMaxDatagramSize = 0x08U;
+static const uint8_t kNcapCrcMode = 0x10U;
+static const uint8_t kNcapNtbInputSize8Byte = 0x20U;
+
 // bmRequestType values for CDC class interface control transfers.
 static const uint8_t kReqTypeClassIn = 0xa1U;   // Device-to-Host | Class | Interface
 static const uint8_t kReqTypeClassOut = 0x21U;  // Host-to-Device | Class | Interface
@@ -182,6 +196,32 @@ private:
     bool in_resync_;
     NtbStreamStats stats_;
 };
+
+struct NcmNotification {
+    uint8_t request_type;   // expected 0xa1
+    uint8_t code;           // bNotification
+    uint16_t value;         // wValue (NETWORK_CONNECTION: 1 = connected, 0 = disconnected)
+    uint16_t index;         // wIndex (control interface number)
+    uint16_t length;        // wLength of the data stage that follows the 8-byte header
+    bool has_speed;
+    uint32_t downlink_bps;  // CONNECTION_SPEED_CHANGE DLBitRate
+    uint32_t uplink_bps;    // CONNECTION_SPEED_CHANGE ULBitRate
+
+    NcmNotification()
+        : request_type(0), code(0), value(0), index(0), length(0), has_speed(false),
+          downlink_bps(0), uplink_bps(0) {}
+};
+
+/// Parses one CDC notification read from the NCM interrupt IN endpoint. Rejects buffers shorter
+/// than the 8-byte header, a wrong bmRequestType and a CONNECTION_SPEED_CHANGE without its 8 data
+/// bytes. Unknown notification codes parse successfully (callers only log them).
+bool parseNcmNotification(const uint8_t* data,
+                          size_t len,
+                          NcmNotification& out,
+                          std::string* error_out = NULL);
+
+/// Human-readable one-line description, e.g. "NETWORK_CONNECTION connected (iface 3)".
+std::string describeNcmNotification(const NcmNotification& n);
 
 /// Parses a 28-byte GET_NTB_PARAMETERS response and validates divisor/remainder/alignment fields.
 bool parseNtbParameters(const uint8_t* data,
