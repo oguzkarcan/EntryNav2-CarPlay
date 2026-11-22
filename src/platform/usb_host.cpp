@@ -1528,6 +1528,11 @@ bool UsbHost::switchConfiguration(uint8_t target_config_value,
             }
         }
 
+        // Timestamped marker for correlating with the visit-6 revert probe (sysfs sampling and
+        // udevadm monitor): the kernel view is sampled relative to this line.
+        CARPLAY_LOG_INFO("usb", "issuing USBDEVFS_SETCONFIGURATION(%u) on %s (active %u)",
+                         static_cast<unsigned>(target_config_value),
+                         current_info_.dev_path.c_str(), static_cast<unsigned>(active_cfg));
         if (backend_->setConfiguration(fd_, target_config_value)) {
             // ioctl rc == 0. Verify against the kernel's view first (visit 5: device answered 6 to
             // GET_CONFIGURATION while sysfs bConfigurationValue was back at 2 -> ENOENT later).

@@ -10,6 +10,8 @@
 #   6. Process / systemd / init / mount / kernel / module inventory
 #   7. I2C / MFi hardware inventory (/dev/i2c-*, /sys/bus/i2c/devices/*/name, modalias)
 #   8. carplayd --compat output (if carplayd binary is available)
+#   9. usb_revert_probe.sh static inventory (udev rules, vmostAuxIn*, usb-node holders,
+#      CoreDump slot metadata); with --usb-revert SECS also a timed sysfs capture window
 #
 # Writes ONLY inside one output directory (default /tmp/carplay-visit-<timestamp>),
 # creates SUMMARY.txt mapping every "Unverified (needs car)" row in docs/VEHICLE_FACTS.md
@@ -27,6 +29,7 @@ MAKE_TAR=1
 MFI_READ=0
 NATIVE_PROBE=0
 WATCH_SECS=0
+USB_REVERT_SECS=0
 
 usage() {
     cat <<'EOF'
@@ -39,6 +42,8 @@ Usage: car_visit.sh [options]
                        (RISK: may contend with BMW MediaPlayer/CARPLAY on /dev/i2c-0)
   --native             Run Visit 2 native CARPLAY/DDPServer/MediaPlayer probe (native_carplay_probe.sh)
   --watch SECS         Implies --native; sample USB/proc FDs every 2s for SECS seconds (max 120s)
+  --usb-revert SECS    Visit 6: also run a SECS-long (max 300) 100 ms bConfigurationValue capture
+                       (usb_revert_probe.sh); the static part always runs
   --no-tar             Skip creating the .tar.gz / .tar archive
   -h, --help           Show help
 EOF
@@ -60,6 +65,8 @@ while [ "$#" -gt 0 ]; do
             NATIVE_PROBE=1; shift ;;
         --watch)
             WATCH_SECS=$2; NATIVE_PROBE=1; shift 2 ;;
+        --usb-revert)
+            USB_REVERT_SECS=$2; shift 2 ;;
         --no-tar)
             MAKE_TAR=0; shift ;;
         -h|--help)
@@ -76,6 +83,12 @@ case "$WATCH_SECS" in
 esac
 if [ "$WATCH_SECS" -gt 120 ]; then
     WATCH_SECS=120
+fi
+case "$USB_REVERT_SECS" in
+    ''|*[!0-9]*) USB_REVERT_SECS=0 ;;
+esac
+if [ "$USB_REVERT_SECS" -gt 300 ]; then
+    USB_REVERT_SECS=300
 fi
 
 TS=$(date '+%Y%m%d-%H%M%S' 2>/dev/null || echo 'unknown-time')
@@ -527,6 +540,21 @@ if [ "$NATIVE_PROBE" -eq 1 ]; then
     fi
 fi
 
+# ---- 8c. Visit 6 USB configuration-revert probe (static always; capture with --usb-revert) ----
+REVERT_DIR="$WORK_DIR/usb_revert"
+if [ -r "$SCRIPT_DIR/usb_revert_probe.sh" ]; then
+    if [ "$USB_REVERT_SECS" -gt 0 ]; then
+        run_to "$((CMD_TIMEOUT * 6 + USB_REVERT_SECS + 15))" sh "$SCRIPT_DIR/usb_revert_probe.sh" \
+            --probe-root "$R" --out-dir "$REVERT_DIR" --duration "$USB_REVERT_SECS" --no-tar >/dev/null
+    else
+        run_to "$((CMD_TIMEOUT * 6))" sh "$SCRIPT_DIR/usb_revert_probe.sh" \
+            --probe-root "$R" --out-dir "$REVERT_DIR" --static-only --no-tar >/dev/null
+    fi
+else
+    mkdir -p "$REVERT_DIR"
+    printf 'usb_revert_probe.sh not found at %s\n' "$SCRIPT_DIR/usb_revert_probe.sh" > "$REVERT_DIR/static.txt"
+fi
+
 # ---- 9. Human-readable SUMMARY.txt mapped to docs/VEHICLE_FACTS.md ----
 SUMMARY_FILE="$WORK_DIR/SUMMARY.txt"
 {
@@ -574,6 +602,16 @@ SUMMARY_FILE="$WORK_DIR/SUMMARY.txt"
         printf '  N.4 Journal/dmesg/DDPS logs             -> %s\n' "$(find_match_line "$NATIVE_FILE" 'journalctl|NmeIAP2|DDPS|i2c')"
         printf '  N.5 Live --watch samples                -> %s\n\n' "$(find_match_line "$NATIVE_FILE" 'WATCH SAMPLE|Live Plug/Unplug')"
     fi
+
+    printf '[USB configuration revert (usb_revert/)]\n'
+    printf '  R.1 udev rules (Apple/iap/bConfigurationValue) -> %s\n' "$(find_match_line "$REVERT_DIR/static.txt" '05ac|[Aa]pple|iap|bConfigurationValue')"
+    printf '  R.2 vmostAuxIn* processes                       -> %s\n' "$(find_match_line "$REVERT_DIR/static.txt" '^--- pid [0-9]+ comm=vmostAux')"
+    printf '  R.3 usb-node holders                            -> %s\n' "$(find_match_line "$REVERT_DIR/static.txt" '^[0-9]+:.* /dev/bus/usb/')"
+    printf '  R.4 CoreDump slot metadata                      -> %s\n' "$(find_match_line "$REVERT_DIR/static.txt" 'ResetMgr/CoreDump')"
+    if [ "$USB_REVERT_SECS" -gt 0 ]; then
+        printf '  R.5 configuration changes in capture            -> %s\n' "$(find_match_line "$REVERT_DIR/samples.txt" ' CHANGE ')"
+    fi
+    printf '\n'
 
     printf '[Daemon --compat Summary]\n'
     cat "$COMPAT_FILE" 2>/dev/null || true

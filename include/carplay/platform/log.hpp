@@ -7,7 +7,9 @@
 //
 // * Messages are formatted into a bounded stack buffer (kLogMaxMessage bytes; longer messages are
 //   truncated and end with "..."), then handed to the sink. Default sink: one fputs to stderr per
-//   line ("[I] net: text\n").
+//   line, prefixed with CLOCK_MONOTONIC seconds and UTC wall time so service logs can be merged
+//   with dmesg / /proc/uptime-stamped probe output:
+//   "307.400123 2026-11-22T11:36:53.123Z [I] net: text\n".
 // * printf format checking via the GCC format attribute (gnu_printf on MinGW, where the logger is
 //   built with the MinGW ANSI stdio so %zu / %lld behave like glibc).
 // * Debug logging is compiled out when CARPLAY_LOG_STRIP_DEBUG is defined (arguments are still
@@ -19,6 +21,7 @@
 
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdint.h>
 
 namespace carplay {
 namespace platform {
@@ -38,6 +41,11 @@ LogLevel logLevel();
 bool logEnabled(LogLevel level);
 /// One-letter level name: E W I D.
 char logLevelChar(LogLevel level);
+
+static const size_t kLogTimestampMax = 64;
+/// Formats "<mono_s>.<us> <YYYY-MM-DD>T<HH:MM:SS>.<ms>Z" (monotonic seconds, then UTC wall clock)
+/// into `out`; returns the length written (truncated to cap-1). Used by the default stderr sink.
+size_t formatLogTimestamp(char* out, size_t cap, int64_t mono_ns, int64_t wall_us);
 
 #if defined(__GNUC__) && defined(__MINGW32__)
 #define CARPLAY_PRINTF_ATTR(fmt, first) __attribute__((format(gnu_printf, fmt, first)))

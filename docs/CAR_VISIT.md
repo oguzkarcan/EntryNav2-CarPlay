@@ -610,3 +610,123 @@ Visit 5 (`2026-11-22 visit 5`, same car, kernel `3.12.25-FR21.0`, iPhone `05ac:1
    - USBMUX: `USBMUX <- VERSION reply v2 after N Bulk IN bytes (Bulk OUT completed X of Y ...)` must appear before `USBMUX v2 ready`. Every `lockdown ->` request should be answered by `lockdown <- N plaintext bytes`.
 6. **CPU / reboot watch** (read-only, once per minute during the session): `top -b -n 1 | head -15`, `dmesg | grep -c "RT throttling"`, `cat /proc/loadavg`, plus `grep -i "Cpus_allowed\|voluntary" /proc/$(pidof carplayd)/status`. If the head unit reboots unexpectedly again, run the step 2 `ls -la` of `/var/local/data/ResetMgr/CoreDump/` first after it is back.
 7. **Pull logs and revert** exactly as in section 12, steps 6–7. Also pull `/tmp/v6_cfgpoll.txt` and the `udevadm monitor` output.
+
+### 14. Visit 6 Preparation — Static Findings on the Revert Agent & Runbook
+Supersedes the §13 checklist steps 2 and 4 (the ad-hoc grep and the 20 Hz loop are now `scripts/probe/usb_revert_probe.sh`). Main goal of Visit 6: identify **what** switches the iPhone from configuration 6 back to 2.
+
+**Static findings (offline, from the extracted `202402191339` firmware tree; nothing proprietary is copied here beyond identifiers):**
+1. **The kernel quirk is a build option.** The kernel's embedded config (IKCONFIG inside the `configs.ko` module) has `CONFIG_USB_IAP_CONFIGURATION=y`, plus `CONFIG_USB_OTG=y`, `CONFIG_USB_OTG_WHITELIST=y` and `CONFIG_USB_PET_NORESPONSE_DETECT=y`. `USB_IAP_CONFIGURATION` and `USB_PET_NORESPONSE_DETECT` are not mainline options. They are supplier patches to usbcore. `usbcore` is built in (`modules.builtin`), so the code and the `use iap configuration` string are only in the zImage, which is not in the extracted tree. Its exact behaviour cannot be read statically. `CONFIG_USB_NET_CDC_NCM` and `CONFIG_USB_CONFIGFS` are not set, which matches §12.
+2. **Weak evidence against the quirk's enumeration path:** in Visit 5, `use iap configuration` appears only once per enumeration (devnum 2 and devnum 3). The revert itself printed nothing, and there was no reset and no devnum change. If the quirk reverted through the same code that prints the line, a second print would be expected at the revert. An in-kernel revert through another path (for example the OTG whitelist or PET code) is not excluded.
+3. **udev:** the 19 rule files under `/lib/udev/rules.d` (systemd-udevd 206) contain no rule that writes `bConfigurationValue`. The only Apple (`05ac`) matches are udisks presentation rules for an SD reader and iPods (`ENV{...}` only). `/etc/udev/rules.d` is not part of the extracted tree. Visit 6 must read it on the car (the probe does).
+4. **No other userspace writer in the extracted tree:** apart from `libusb-1.0.so.0.1.0` (which *reads* sysfs `bConfigurationValue` to report the active config), only the gadget module `libcomposite.ko` contains the string. `vmostAuxInUSB`, the `libauxin-*.so` libraries and the Cinemo plugins live under `/opt/app/usr/MediaPlayer` and `/usr/local/lib/cinemo`. Those trees are not in the extracted tree (the `/usr/local/lib/libauxin-*` symlinks dangle), so their strings are checked on the car by the probe.
+5. **`vmostAuxInUSB` profile (from the Visit 1–5 logs):** started by `vmostAuxInUSB12.service` as `/usr/local/bin/vmostAuxInUSB -i 12` (`Type=notify`, `WatchdogSec=75`, `KillMode=none`). It runs as **`User=auxusb`** (group `mplayer`), not root, and loads the Cinemo media framework (`CINEMO_PLUGIN_INIT=/usr/local/lib/cinemo/cinemo`). It writes `/tmp/Mediaplayer/<pid>_USBC_*.txt` traces. The `vmostAuxInUSB13/15` instances fail to start. Consequences:
+   - As non-root it cannot write sysfs `bConfigurationValue` (root-only, mode 0644) unless a udev rule changed the mode. It can only change configurations through usbfs, if `/dev/bus/usb/003/*` is accessible to `auxusb`/`mplayer` (the probe records the node modes).
+   - A usbfs `USBDEVFS_SETCONFIGURATION` from another process returns `EBUSY` while carplayd holds a claim on that configuration, but it succeeds in the gap between our ioctl and our first claim. Several Visit 5 attempts lost the configuration right after the claim, so that gap is a candidate. A Cinemo iAP2 transport that sees "its" iAP interfaces vanish and re-selects configuration 2 fits the symptom.
+   - **Leading hypothesis:** the Cinemo/`vmostAuxInUSB` USB stack re-selects configuration 2. The supplier kernel patch is the second candidate. Visit 6 decides between them.
+6. **What the Visit 6 data will show:**
+   - The probe's holder snapshot at the moment of the change names who has `/dev/bus/usb/003/NNN` open (`pid:comm`).
+   - `udevadm monitor` timestamps the kernel `change`/`remove`/`add` uevents for `3-1:6.*` and `3-1:2.*`.
+   - The `mediaplayer_usbc.txt` traces show whether `vmostAuxInUSB` acted at the same moment.
+   - carplayd's `issuing USBDEVFS_SETCONFIGURATION(6)` line gives the start of the race.
+   - A revert that also hits the root-only sysfs fallback write and shows no userspace holder points to the kernel.
+
+**Log correlation (new in this build):** every carplayd log line now starts with `<CLOCK_MONOTONIC seconds>.<µs> <UTC wall time>Z`, for example `307.400123 2026-11-22T11:36:53.123Z [I] usb: issuing USBDEVFS_SETCONFIGURATION(6) on /dev/bus/usb/003/003 (active 2)`. dmesg uses the same kernel clock base. The probe's `samples.txt` uses `/proc/uptime`, which equals `CLOCK_MONOTONIC` on the head unit (it never suspends while running). So `sort -n service_usb.txt samples.txt` gives one timeline. `SYNC` lines and `clock.txt` pair uptime with wall time.
+
+**`usb_revert_probe.sh`** (read-only, POSIX/BusyBox; writes only `/tmp/usb-revert-<ts>/` + `.tar.gz`; runtime ≤ `--duration` (max 300 s) + ~5 s; stops its own `udevadm monitor` child with SIGTERM, never SIGKILL; never signals other processes):
+- `static.txt`:
+  - udev rules matching `05ac|apple|iap|bConfigurationValue` in `/etc|/lib|/usr/lib|/run` rules.d
+  - `udevadm` version and `usbcore` parameters
+  - kernel config, only if `/proc/config.gz` already exists (the probe never loads modules)
+  - Apple sysfs devices and their interfaces
+  - `vmostAuxIn*`/udevd/DDPServer/CARPLAY processes: cmdline, status, usb fds, mapped libraries, executable string hit counts
+  - Cinemo usb/iap plugin string hit counts
+  - `/dev/bus/usb` node modes
+  - `vmostAux*` unit `ExecStart/User/After` lines
+  - current usb-node holders
+  - dmesg `use iap` lines
+  - **ResetMgr CoreDump slot metadata** (`ls -la` of `/var/local/data/ResetMgr/CoreDump/` and each slot directory; file contents are never read)
+- Capture files:
+  - `samples.txt`: `<uptime> cfg=… dev=bus/dev port=… if=[…]` every 100 ms, with `FIRST`/`CHANGE` markers
+  - `holders.txt`: holders at every change and once per second
+  - `udev_monitor.txt`
+  - `dmesg_before.txt` / `dmesg_after.txt` (never `dmesg -c`)
+  - `service_usb.txt`
+  - `mediaplayer_usbc.txt`
+  - `clock.txt` and `SUMMARY.txt`
+- Stop early with Ctrl-C (foreground) or `touch /tmp/usb_revert_probe.stop`.
+- `car_visit.sh` always runs the static part (`usb_revert/static.txt`, SUMMARY rows `R.1–R.4`). `car_visit.sh --usb-revert SECS` adds the capture window.
+
+**Visit 6 Runbook (English):**
+1. **Read-only pre-checks (nothing installed yet; iPhone unplugged, then plugged in without starting CarPlay):**
+   ```sh
+   tar -xzf carplay-visit.tar.gz
+   scp -r carplay-visit/install-root carplay-visit/deploy carplay-visit/probe root@169.254.1.0:/tmp/carplay-stage
+   ssh root@169.254.1.0 '
+     cat /etc/version; uname -r; grep " / " /proc/mounts
+     sh /tmp/carplay-stage/probe/usb_revert_probe.sh --static-only --out-dir /tmp/v6_static_unplugged
+   '
+   # plug the iPhone (do not start CarPlay), wait 10 s:
+   ssh root@169.254.1.0 'sh /tmp/carplay-stage/probe/usb_revert_probe.sh --static-only --out-dir /tmp/v6_static_plugged'
+   ssh root@169.254.1.0 'ls -la /var/local/data/ResetMgr/CoreDump/; for s in /var/local/data/ResetMgr/CoreDump/*/; do ls -la "$s"; done'
+   ```
+   The last line is the CoreDump slot metadata only (names, sizes, mtimes); also in `static.txt`. Check slot `17` from Visit 5 and any newer slot. Pull the static results now, before any reboot: `scp -r root@169.254.1.0:/tmp/v6_static_unplugged root@169.254.1.0:/tmp/v6_static_plugged .`. Unplug the iPhone again.
+2. **Uninstall the previous build, then install the visit-6 build (dry-run first), then reboot.** Same commands as §12 steps 2–3:
+   ```sh
+   ssh root@169.254.1.0 '
+     if [ -x /var/local/data/CarPlay/.install-backup/uninstall.sh ]; then
+       sh /var/local/data/CarPlay/.install-backup/uninstall.sh --dry-run &&
+       sh /var/local/data/CarPlay/.install-backup/uninstall.sh
+     fi
+     sh /tmp/carplay-stage/deploy/install.sh --stage /tmp/carplay-stage/install-root --mode safe --dry-run &&
+     sh /tmp/carplay-stage/deploy/install.sh --stage /tmp/carplay-stage/install-root --mode safe &&
+     touch /var/local/data/CarPlay/maintenance &&
+     systemctl reboot
+   '
+   ```
+   Wait ~3 minutes. If `/tmp/carplay-stage/probe` is gone after the reboot, copy it again: `ssh root@169.254.1.0 'mkdir -p /tmp/carplay-stage' && scp -r carplay-visit/probe root@169.254.1.0:/tmp/carplay-stage/`.
+3. **Back up `carplay.conf`, then enable wired + MFi + DDP handoff + sysfs fallback:**
+   ```sh
+   ssh root@169.254.1.0 '
+     grep " / " /proc/mounts &&
+     cp -p /var/local/data/CarPlay/carplay.conf /var/local/data/CarPlay/carplay.conf.bak &&
+     cat <<'\''EOF'\'' > /var/local/data/CarPlay/carplay.conf
+   enabled=1
+   wireless=0
+   wired=1
+   detach_usbfs_driver=0
+   ddp_handoff=1
+   ddp_restore=reboot_prompt
+   mfi_i2c=/dev/i2c-0:0x10
+   usb_sysfs_config_fallback=1
+   crash_guard_max=3
+   crash_guard_window_sec=120
+   crash_guard_stable_sec=120
+   EOF
+     cat /var/local/data/CarPlay/carplay.conf
+   '
+   ```
+   `usb_config_stable_ms` stays at its default `750`.
+4. **Start the revert probe (SSH session A, foreground, 240 s covers the full 8-attempt backoff):**
+   ```sh
+   ssh root@169.254.1.0 'sh /tmp/carplay-stage/probe/usb_revert_probe.sh --duration 240 --out-dir /tmp/v6_revert'
+   ```
+5. **Within the first ~20 s of the window, plug the iPhone (port `3-1`), select Media -> Start Apple CarPlay, tap Trust if asked.** Optional session B, read-only: `ssh root@169.254.1.0 'tail -f /tmp/entry-carplay-service.log'`.
+6. **Stop.** Let the window run out, or end it early once `usb_error` or `connected` shows: `ssh root@169.254.1.0 'touch /tmp/usb_revert_probe.stop'` (or Ctrl-C in session A). The probe prints `wrote /tmp/v6_revert.tar.gz`.
+7. **Pull everything:**
+   ```sh
+   scp root@169.254.1.0:/tmp/v6_revert.tar.gz .
+   scp root@169.254.1.0:/tmp/entry-carplay-service.log root@169.254.1.0:/var/local/data/CarPlay/app.log .
+   ```
+8. **Revert `carplay.conf` and reboot** (§12 step 7):
+   ```sh
+   ssh root@169.254.1.0 '
+     touch /var/local/data/CarPlay/killswitch
+     touch /tmp/entry-carplay-service/STOP
+     mv /var/local/data/CarPlay/carplay.conf.bak /var/local/data/CarPlay/carplay.conf
+     rm -f /var/local/data/CarPlay/killswitch
+     systemctl reboot
+   '
+   ```
+   After the reboot, run the step-1 CoreDump listing once more and note any new slot.
+
+**Reading the result:** in `v6_revert/SUMMARY.txt` take the uptime of the `CHANGE cfg=2` line. Find the carplayd `issuing USBDEVFS_SETCONFIGURATION(6)` / `kernel view reverted (N ms after the ioctl)` lines with the same monotonic seconds. Look up the `holders at change #N` block, the `udev_monitor.txt` events within ±200 ms and the `mediaplayer_usbc.txt` entries at that time. Do **not** stop or kill BMW processes on this visit.

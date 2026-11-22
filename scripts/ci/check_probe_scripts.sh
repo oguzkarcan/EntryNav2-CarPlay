@@ -1,6 +1,7 @@
 #!/bin/sh
 # Host CI test for probe and deployment scripts (`car_visit.sh`, `bt_probe.sh`,
-# `usb_probe.sh`, `install.sh`, `uninstall.sh`) using a fake root and stubbed tools.
+# `usb_probe.sh`, `usb_revert_probe.sh`, `install.sh`, `uninstall.sh`) using a fake root and
+# stubbed tools.
 # Runs completely unprivileged without touching host system files.
 
 set -eu
@@ -21,6 +22,26 @@ OUT_DIR="$TMP_BASE/visit_out"
 STAGE_DIR="$TMP_BASE/stage"
 
 mkdir -p "$STUB_BIN" "$OUT_DIR"
+
+# ---- 0. Lint: every shipped shell script must parse (sh -n); shellcheck when installed ----
+for f in scripts/probe/*.sh scripts/deploy/*.sh scripts/ci/*.sh; do
+    if ! sh -n "$f"; then
+        echo "FAIL: sh -n $f" >&2
+        exit 1
+    fi
+done
+if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck -s sh -S error scripts/probe/*.sh scripts/deploy/*.sh
+fi
+# The revert probe must stay signal-safe on the car: no SIGKILL, no writes outside its output dir.
+if grep -nE 'kill[[:space:]]+-(9|KILL)' scripts/probe/usb_revert_probe.sh; then
+    echo "FAIL: usb_revert_probe.sh uses SIGKILL" >&2
+    exit 1
+fi
+if grep -nE '>[[:space:]]*"?\$R?/?(sys|proc|dev)/' scripts/probe/usb_revert_probe.sh; then
+    echo "FAIL: usb_revert_probe.sh redirects into /sys, /proc or /dev" >&2
+    exit 1
+fi
 
 # ---- 1. Build realistic HU_ENTRYNAV2 fake root ----
 mkdir -p \
@@ -52,6 +73,9 @@ mkdir -p \
     "$FAKE_ROOT/proc/103/net" \
     "$FAKE_ROOT/proc/104/fd" \
     "$FAKE_ROOT/proc/104/net" \
+    "$FAKE_ROOT/proc/105/fd" \
+    "$FAKE_ROOT/etc/udev/rules.d" \
+    "$FAKE_ROOT/var/local/data/ResetMgr/CoreDump/17" \
     "$FAKE_ROOT/tmp/Mediaplayer" \
     "$FAKE_ROOT/var/local/data/MediaPlayer" \
     "$FAKE_ROOT/proc/sys/net/ipv6/conf/all" \
@@ -111,6 +135,16 @@ printf 'sh\n' > "$FAKE_ROOT/proc/104/comm"
 printf 'sh\0-c\0sh /tmp/car_visit.sh --native --watch 20\0' > "$FAKE_ROOT/proc/104/cmdline"
 printf 'Name:\tsh\nUid:\t0\t0\t0\t0\n' > "$FAKE_ROOT/proc/104/status"
 printf 'va_API_APPLE_AUTH_CHIP_ON_OFF=1\n' > "$FAKE_ROOT/tmp/hmi_coding_dump.txt"
+printf 'vmostAuxInUSB\n' > "$FAKE_ROOT/proc/105/comm"
+printf '/usr/local/bin/vmostAuxInUSB\0-i\00012\0' > "$FAKE_ROOT/proc/105/cmdline"
+printf 'Name:\tvmostAuxInUSB\nState:\tS (sleeping)\nPPid:\t1\n' > "$FAKE_ROOT/proc/105/status"
+printf 'FAKE_ELF use iap bConfigurationValue /dev/bus/usb\n' > "$FAKE_ROOT/proc/105/exe"
+ln -s /dev/bus/usb/001/002 "$FAKE_ROOT/proc/105/fd/9"
+printf 'SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", ATTR{bConfigurationValue}="2"\n' \
+    > "$FAKE_ROOT/etc/udev/rules.d/90-fake-apple.rules"
+printf 'slot-metadata\n' > "$FAKE_ROOT/var/local/data/ResetMgr/CoreDump/17/reason"
+mkdir -p "$FAKE_ROOT/usr/local/lib/cinemo/cinemo"
+printf 'FAKE bConfigurationValue\n' > "$FAKE_ROOT/usr/local/lib/cinemo/cinemo/libcinemo_iap2.so"
 
 printf '05ac\n' > "$FAKE_ROOT/sys/bus/usb/devices/1-1/idVendor"
 printf '12a8\n' > "$FAKE_ROOT/sys/bus/usb/devices/1-1/idProduct"
@@ -193,6 +227,25 @@ echo "@ok|libasound|libasound.so.2 (10/10 symbols)"
 echo "@ok|alps|pid=101 slot=5"
 echo "@ok|tap|/dev/net/tun openable"
 echo "@info|mfi|disabled (default off)"
+exit 0
+EOF
+cat > "$STUB_BIN/dmesg" <<'EOF'
+#!/bin/sh
+echo "[  279.449835] usb 1-1: use iap configuration"
+EOF
+cat > "$STUB_BIN/udevadm" <<EOF
+#!/bin/sh
+case "\$1" in
+    --version) echo 204; exit 0 ;;
+    monitor)
+        echo \$\$ > "$TMP_BASE/udevadm_monitor.pid"
+        echo "KERNEL[100.000000] change /devices/fake/usb1/1-1 (usb)"
+        trap 'echo "udevadm stub: got INT" >> "$TMP_BASE/udevadm_signals.log"; exit 0' INT
+        trap 'echo "udevadm stub: got TERM" >> "$TMP_BASE/udevadm_signals.log"; exit 0' TERM
+        i=0
+        while [ "\$i" -lt 600 ]; do sleep 0.1; i=\$((i + 1)); done
+        exit 0 ;;
+esac
 exit 0
 EOF
 cat > "$STUB_BIN/i2cget" <<EOF
@@ -332,6 +385,124 @@ grep -q '05ac' "$NATIVE_STAND_DIR/native_carplay.txt"
 grep -q '104_USBC_1.txt' "$NATIVE_STAND_DIR/native_carplay.txt"
 
 echo "[PASS] car_visit.sh + native_carplay_probe.sh (--native, --watch, redaction, read-only)"
+
+# ---- 3b. usb_revert_probe.sh: static (read-only), capture with a simulated revert, stop file ----
+REVERT_OUT="$TMP_BASE/revert_static"
+BEFORE_REVERT_HASH=$(find "$FAKE_ROOT" -type f -exec sha256sum {} + | sort | sha256sum)
+PATH="$STUB_BIN:$PATH" sh scripts/probe/usb_revert_probe.sh --probe-root "$FAKE_ROOT" \
+    --out-dir "$REVERT_OUT" --static-only --no-tar >/dev/null
+AFTER_REVERT_HASH=$(find "$FAKE_ROOT" -type f -exec sha256sum {} + | sort | sha256sum)
+if [ "$BEFORE_REVERT_HASH" != "$AFTER_REVERT_HASH" ]; then
+    echo "FAIL: usb_revert_probe.sh --static-only modified files inside PROBE_ROOT!" >&2
+    exit 1
+fi
+grep -q '90-fake-apple.rules' "$REVERT_OUT/static.txt"
+grep -q 'ATTR{bConfigurationValue}="2"' "$REVERT_OUT/static.txt"
+grep -q -- '--- pid 105 comm=vmostAuxInUSB' "$REVERT_OUT/static.txt"
+grep -q 'cmdline: /usr/local/bin/vmostAuxInUSB -i 12' "$REVERT_OUT/static.txt"
+grep -q "'bConfigurationValue': 1" "$REVERT_OUT/static.txt"
+grep -q '^105:vmostAuxInUSB /dev/bus/usb/001/002' "$REVERT_OUT/static.txt"
+grep -q '^101:BTMedia /dev/bus/usb/001/002' "$REVERT_OUT/static.txt"
+grep -q 'use iap configuration' "$REVERT_OUT/static.txt"
+grep -q '/usr/local/lib/cinemo/cinemo/libcinemo_iap2.so size=.*bConfigurationValue.=1' "$REVERT_OUT/static.txt"
+grep -q '/dev/bus/usb/001: ' "$REVERT_OUT/static.txt"
+grep -q -- '--- /var/local/data/ResetMgr/CoreDump/17' "$REVERT_OUT/static.txt"
+grep -q 'reason' "$REVERT_OUT/static.txt"
+if grep -q 'slot-metadata' "$REVERT_OUT/static.txt"; then
+    echo "FAIL: usb_revert_probe.sh read CoreDump slot contents" >&2
+    exit 1
+fi
+[ ! -e "$REVERT_OUT/samples.txt" ]
+
+# Capture: a copy of the fake root flips 1-1 from configuration 6 to 2 while the probe runs.
+CAP_ROOT="$TMP_BASE/cap_root"
+mkdir -p "$CAP_ROOT"
+cp -a "$FAKE_ROOT/." "$CAP_ROOT/"
+D11="$CAP_ROOT/sys/bus/usb/devices/1-1"
+printf '6\n' > "$D11/bConfigurationValue"
+mkdir -p "$D11/1-1:6.0" "$D11/1-1:6.3"
+REVERT_CAP="$TMP_BASE/revert_cap"
+REVERT_STOP="$TMP_BASE/revert.stop"
+(
+    sleep 1
+    printf '2\n' > "$D11/bConfigurationValue"
+    mkdir "$D11/1-1:2.0"
+    rmdir "$D11/1-1:6.0" "$D11/1-1:6.3"
+) &
+FLIP_PID=$!
+PATH="$STUB_BIN:$PATH" sh scripts/probe/usb_revert_probe.sh --probe-root "$CAP_ROOT" \
+    --out-dir "$REVERT_CAP" --duration 3 --interval-ms 100 --stop-file "$REVERT_STOP" \
+    --service-log /tmp/no-such-service.log > "$TMP_BASE/revert_cap.out"
+wait "$FLIP_PID"
+[ -s "$REVERT_CAP.tar.gz" ]
+grep -q ' FIRST cfg=6 dev=1/2 port=1-1 if=\[1-1:6.0,1-1:6.3\]' "$REVERT_CAP/samples.txt"
+grep -q ' CHANGE cfg=2 dev=1/2 port=1-1 if=\[1-1:2.0\] ' "$REVERT_CAP/samples.txt"
+grep -q '^SYNC ' "$REVERT_CAP/samples.txt"
+grep -q 'holders at change #1' "$REVERT_CAP/holders.txt"
+grep -q '105:vmostAuxInUSB /dev/bus/usb/001/002' "$REVERT_CAP/holders.txt"
+grep -q 'KERNEL\[100.000000\]' "$REVERT_CAP/udev_monitor.txt"
+grep -q 'stop_reason=duration' "$REVERT_CAP/clock.txt"
+grep -q 'CHANGE cfg=2' "$REVERT_CAP/SUMMARY.txt"
+grep -q 'udevadm stub: got TERM' "$TMP_BASE/udevadm_signals.log"
+UDEV_STUB_PID=$(cat "$TMP_BASE/udevadm_monitor.pid")
+if kill -0 "$UDEV_STUB_PID" 2>/dev/null; then
+    echo "FAIL: usb_revert_probe.sh left its udevadm monitor child running" >&2
+    exit 1
+fi
+grep -q '104_USBC_1.txt' "$REVERT_CAP/mediaplayer_usbc.txt"
+grep -q 'USB connected iPod' "$REVERT_CAP/mediaplayer_usbc.txt"
+for f in static.txt samples.txt holders.txt udev_monitor.txt clock.txt dmesg_before.txt dmesg_after.txt service_usb.txt mediaplayer_usbc.txt SUMMARY.txt; do
+    [ -f "$REVERT_CAP/$f" ] || { echo "FAIL: usb_revert_probe.sh missing $f" >&2; exit 1; }
+done
+
+# Stop file ends a long capture early and cleanly.
+REVERT_STOPPED="$TMP_BASE/revert_stopped"
+PATH="$STUB_BIN:$PATH" sh scripts/probe/usb_revert_probe.sh --probe-root "$CAP_ROOT" \
+    --out-dir "$REVERT_STOPPED" --duration 120 --no-udev-monitor --no-tar \
+    --stop-file "$REVERT_STOP" >/dev/null &
+PROBE_PID=$!
+sleep 1
+: > "$REVERT_STOP"
+n=0
+while kill -0 "$PROBE_PID" 2>/dev/null && [ "$n" -lt 50 ]; do
+    sleep 0.1
+    n=$((n + 1))
+done
+if kill -0 "$PROBE_PID" 2>/dev/null; then
+    kill -TERM "$PROBE_PID" 2>/dev/null || true
+    echo "FAIL: usb_revert_probe.sh ignored its stop file" >&2
+    exit 1
+fi
+wait "$PROBE_PID"
+grep -q 'stop_reason=stop-file' "$REVERT_STOPPED/clock.txt"
+
+# SIGTERM ends a capture cleanly (summary written, exit 0).
+rm -f "$REVERT_STOP"
+REVERT_TERM="$TMP_BASE/revert_term"
+PATH="$STUB_BIN:$PATH" sh scripts/probe/usb_revert_probe.sh --probe-root "$CAP_ROOT" \
+    --out-dir "$REVERT_TERM" --duration 120 --no-tar --stop-file "$REVERT_STOP" >/dev/null &
+PROBE_PID=$!
+sleep 1
+kill -TERM "$PROBE_PID"
+n=0
+while kill -0 "$PROBE_PID" 2>/dev/null && [ "$n" -lt 50 ]; do
+    sleep 0.1
+    n=$((n + 1))
+done
+if kill -0 "$PROBE_PID" 2>/dev/null; then
+    echo "FAIL: usb_revert_probe.sh did not exit after SIGTERM" >&2
+    exit 1
+fi
+wait "$PROBE_PID"
+grep -q 'stop_reason=signal' "$REVERT_TERM/clock.txt"
+[ -f "$REVERT_TERM/SUMMARY.txt" ]
+
+# car_visit.sh wiring: static part always present, R.* summary rows.
+grep -q 'R.1 udev rules' "$VISIT_DIR/SUMMARY.txt"
+grep -q 'R.2 vmostAuxIn\* processes .*static.txt' "$VISIT_DIR/SUMMARY.txt"
+[ -f "$VISIT_DIR/usb_revert/static.txt" ]
+
+echo "[PASS] usb_revert_probe.sh (static read-only, simulated revert capture, udevadm child, stop file, SIGTERM)"
 
 # ---- 4. Test install.sh + uninstall.sh (--dry-run, safe defaults, byte-for-byte restore) ----
 mkdir -p \
