@@ -28,11 +28,21 @@ namespace platform {
 
 static const uint32_t kMostOpGet = 0x1U;
 static const uint32_t kMostOpStartResultAck = 0x6U;
-static const uint32_t kMostOpError = 0x9U;          // verified: EntryNav2-Android-Auto-0.12.0/platform/evo_wlan.cpp
+// MOST OpType names (MOST spec): 0x9 is ErrorAck, the error reply to the *Ack operations
+// (StartResultAck, AbortAck, StartAck); 0xF is Error, the reply to Set/Get/Start without Ack.
+// Visit 11: BuildHighSyncConnection (StartResultAck) was answered with 0x9. Before alpha.10 the
+// two names were swapped here; the values (and therefore the wire behaviour) are unchanged.
+// Both payloads are [SenderHandle u16 BE (Ack ops only)][ErrorCode u8][ErrorInfo...]; see
+// mostErrorCodeName() and CVMostCARPLAY::on*ErrorAckCallback(unsigned short, unsigned char,
+// CSvcStream) in BMW's CARPLAY.
+static const uint32_t kMostOpErrorAck = 0x9U;       // verified: EntryNav2-Android-Auto-0.12.0/platform/evo_wlan.cpp (value)
 static const uint32_t kMostOpProcessingAck = 0xAU;  // verified: EntryNav2-Android-Auto-0.12.0/platform/evo_wlan.cpp
 static const uint32_t kMostOpStatus = 0xCU;
 static const uint32_t kMostOpResultAck = 0xDU;      // verified: EntryNav2-Android-Auto-0.12.0/platform/evo_wlan.cpp
-static const uint32_t kMostOpErrorAck = 0xFU;       // verified: EntryNav2-Android-Auto-0.12.0/platform/evo_wlan.cpp
+static const uint32_t kMostOpError = 0xFU;          // verified: EntryNav2-Android-Auto-0.12.0/platform/evo_wlan.cpp (value)
+
+/// MOST standard error code names (ErrorCode byte of an Error / ErrorAck reply), or NULL.
+const char* mostErrorCodeName(uint8_t code);
 
 struct VmostMsgView {
     uint16_t addr;

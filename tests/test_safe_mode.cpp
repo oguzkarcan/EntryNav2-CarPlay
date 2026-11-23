@@ -468,6 +468,59 @@ TEST_CASE(parsesAudioRoutingAndDdpLendBackKeys) {
     removeTempDir(dir);
 }
 
+TEST_CASE(parsesUsbOwnIsolationKeys) {
+    // alpha.10 Path A: usb_own_isolate defaults ON (wired works with ddp_handoff=0), rollback 0.
+    const std::string dir = makeTempDir("safe_mode_usbown");
+    const std::string conf = plat::joinPath(dir, "carplay.conf");
+    {
+        plat::DaemonFileConfig f;
+        CHECK(f.usb_own_isolate);
+        CHECK_EQ(static_cast<int>(plat::kUsbOwnReturnReset), static_cast<int>(f.usb_own_return));
+        plat::CarPlayDaemonConfig d;
+        plat::applyDaemonFileConfig(f, d);
+        CHECK_EQ(std::string("/run/entry-carplayd-usbown"), d.connectivity_config.usb_own_flag_path);
+        CHECK_EQ(static_cast<int>(plat::kUsbOwnReturnReset),
+                 static_cast<int>(d.connectivity_config.usb_own_return));
+        // The connectivity layer alone (host tests, other callers) keeps it disabled.
+        plat::CarPlayConnectivityConfig c;
+        CHECK(c.usb_own_flag_path.empty());
+    }
+    {
+        const std::string txt = "wired=1\nusb_own_isolate=0\nusb_own_return=chmod\n";
+        REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(txt.data()), txt.size()));
+        plat::DaemonFileConfig f;
+        std::string e;
+        REQUIRE(plat::loadDaemonConfigFile(conf, f, e));
+        CHECK(!f.usb_own_isolate);
+        CHECK_EQ(static_cast<int>(plat::kUsbOwnReturnChmod), static_cast<int>(f.usb_own_return));
+        plat::CarPlayDaemonConfig d;
+        plat::applyDaemonFileConfig(f, d);
+        CHECK(d.connectivity_config.usb_own_flag_path.empty());
+        CHECK_EQ(static_cast<int>(plat::kUsbOwnReturnChmod),
+                 static_cast<int>(d.connectivity_config.usb_own_return));
+    }
+    {
+        const std::string txt = "usb_own_isolate=1\nusb_own_return=none\n";
+        REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(txt.data()), txt.size()));
+        plat::DaemonFileConfig f;
+        std::string e;
+        REQUIRE(plat::loadDaemonConfigFile(conf, f, e));
+        CHECK(f.usb_own_isolate);
+        CHECK_EQ(static_cast<int>(plat::kUsbOwnReturnNone), static_cast<int>(f.usb_own_return));
+    }
+    const char* bad[] = {"usb_own_isolate=2\n", "usb_own_isolate=yesplease\n",
+                         "usb_own_return=reboot\n", "usb_own_return=\n"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        const std::string b = bad[i];
+        REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(b.data()), b.size()));
+        plat::DaemonFileConfig f;
+        std::string e;
+        CHECK(!plat::loadDaemonConfigFile(conf, f, e));
+        CHECK(e.find("usb_own_") != std::string::npos);
+    }
+    removeTempDir(dir);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

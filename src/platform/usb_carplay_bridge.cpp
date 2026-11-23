@@ -116,7 +116,8 @@ UsbCarPlayBridge::UsbCarPlayBridge(UsbHostInterface& usb,
       usbmux_trust_retry_ms_(1000),
       usbmux_trust_timeout_ms_(60000),
       consecutive_urb_errors_(0),
-      usbcfg_hold_(config.usbcfg_hold_path) {
+      usbcfg_hold_(config.usbcfg_hold_path),
+      usb_own_(NULL) {
     std::memset(device_ncm_mac_, 0, sizeof(device_ncm_mac_));
 }
 
@@ -177,9 +178,14 @@ void UsbCarPlayBridge::reportError(const std::string& msg) {
     }
 }
 
-bool UsbCarPlayBridge::sendCarPlayModeSwitch() {
+bool UsbCarPlayBridge::sendCarPlayModeSwitch(const UsbDeviceInfo& info) {
     if (!usb_->isDeviceOpen()) {
         return false;
+    }
+    if (usb_own_ != NULL) {
+        // Must exist before the phone re-enumerates: the udev ownership rule acts on the NEW
+        // device node's `add` event.
+        usb_own_->beforeModeSwitch(info);
     }
     return usb_->requestCarPlayModeSwitch(config_.switch_request);
 }
@@ -226,6 +232,9 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
 
     const bool after_switch_reenum = awaiting_reenum_from_switch_;
     awaiting_reenum_from_switch_ = false;
+    if (usb_own_ != NULL) {
+        usb_own_->onDeviceOpened(info, configs.size());
+    }
 
     ++stats_.device_arrivals;
     ++session_gen_;
@@ -239,7 +248,7 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
             switch_sent_for_device_ = true;
             CARPLAY_LOG_INFO("usb-bridge",
                              "no iAP2/NCM interface in current descriptors; sending CarPlay mode switch");
-            if (sendCarPlayModeSwitch()) {
+            if (sendCarPlayModeSwitch(info)) {
                 if (session_gen_ != my_gen || state_ == kBridgeStopped || state_ == kBridgeWaiting) {
                     return;
                 }
@@ -275,7 +284,7 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
             CARPLAY_LOG_INFO(
                 "usb-bridge",
                 "USBMUX+NCM present without Apple Ethernet (0xff/0xfd/0x01); requesting CarPlay mode");
-            if (sendCarPlayModeSwitch()) {
+            if (sendCarPlayModeSwitch(info)) {
                 CARPLAY_LOG_INFO("usb-bridge",
                                  "CarPlay mode request accepted; closing to await re-enumeration");
                 awaiting_reenum_from_switch_ = true;
@@ -306,7 +315,7 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
         switch_sent_for_device_ = true;
         CARPLAY_LOG_INFO("usb-bridge",
                          "CDC-NCM absent; issuing Apple CarPlay switch request (0xc0/0x52)");
-        if (!sendCarPlayModeSwitch()) {
+        if (!sendCarPlayModeSwitch(info)) {
             std::vector<uint8_t> mode;
             if (usb_->queryAppleUsbMode(mode)) {
                 CARPLAY_LOG_INFO("usb-bridge", "Apple USB mode query after rejection: %s",
@@ -329,6 +338,9 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
                           static_cast<unsigned>(info.configuration_value),
                           static_cast<unsigned>(selection_.configuration_value));
             usbcfg_hold_.acquire(detail);
+        }
+        if (usb_own_ != NULL) {
+            usb_own_->beforeConfigurationSwitch(info);
         }
         UsbClaimStatus cfg_status = kUsbClaimError;
         std::string cfg_driver;

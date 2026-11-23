@@ -35,7 +35,8 @@ static const char* const kBmwIpodRuleFile = "/etc/udev/rules.d/99-ipod.rules";
 /// disables the hold: acquire() and release() then do nothing.
 class UsbConfigHold {
 public:
-    explicit UsbConfigHold(const std::string& path = std::string());
+    /// `tag` is the log tag (default "usbcfg-hold"; the USB ownership flag uses "usbown").
+    explicit UsbConfigHold(const std::string& path = std::string(), const char* tag = NULL);
     ~UsbConfigHold();  // releases a held flag ("daemon exit")
 
     void setPath(const std::string& path);
@@ -53,13 +54,14 @@ public:
 
     /// Startup / crash recovery: removes `path` if it exists (logs a warning). Returns true if a
     /// stale flag was found and removed.
-    static bool removeStale(const std::string& path, const char* who);
+    static bool removeStale(const std::string& path, const char* who, const char* tag = NULL);
 
 private:
     UsbConfigHold(const UsbConfigHold&) = delete;
     UsbConfigHold& operator=(const UsbConfigHold&) = delete;
 
     std::string path_;
+    const char* tag_;
     bool held_;
 };
 

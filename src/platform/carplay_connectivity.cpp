@@ -202,6 +202,8 @@ CarPlayConnectivityConfig::CarPlayConnectivityConfig()
       wired_short_session_ms(10000),
       wired_max_short_sessions(5U),
       sdp_socket_path("/var/run/sdp"),
+      usb_own_flag_path(),
+      usb_own_return(kUsbOwnReturnReset),
       wireless_firewall_config(makeWirelessFirewallConfig()) {
     // Like wired_firewall_config: off unless carplay.conf (applyDaemonFileConfig, default
     // wireless_firewall=1) enables it, so host tests never run the real ip6tables.
@@ -264,6 +266,8 @@ CarPlayConnectivity::CarPlayConnectivity(Reactor& reactor, pairing::RandomSource
       usb_host_(NULL),
       tap_port_(NULL),
       usb_bridge_(NULL),
+      usb_own_(),
+      usb_node_ops_override_(NULL),
       usb_adapter_(NULL, NULL, &usb_downstream_),
       wired_iap2_session_(NULL),
       firewall_ops_override_(NULL),
@@ -688,6 +692,14 @@ bool CarPlayConnectivity::startWiredSubsystem() {
     }
     usb_bridge_ = new UsbCarPlayBridge(*usb_host_, *tap_port_, usb_cfg);
     usb_adapter_.setBridge(usb_bridge_);
+    usb_own_.configure(config_.usb_own_flag_path, config_.usb_own_return, usb_node_ops_override_);
+    if (usb_own_.enabled()) {
+        usb_bridge_->setUsbOwnIsolation(&usb_own_);
+        CARPLAY_LOG_INFO(kTag,
+                         "wired USB ownership isolation on (usb_own_isolate=1, flag %s, "
+                         "usb_own_return=%s): DDPServer is kept away from the CarPlay-mode iPhone",
+                         config_.usb_own_flag_path.c_str(), usbOwnReturnName(config_.usb_own_return));
+    }
 
     if (!usb_bridge_->start(reactor_, &usb_adapter_)) {
         CARPLAY_LOG_WARN(kTag, "wired UsbCarPlayBridge failed to start");
@@ -803,6 +815,7 @@ void CarPlayConnectivity::stop() {
         delete usb_bridge_;
         usb_bridge_ = NULL;
     }
+    usb_own_.release("carplayd stopping", true);
     if (owned_usb_host_ != NULL) {
         delete owned_usb_host_;
         owned_usb_host_ = NULL;
@@ -1696,6 +1709,10 @@ void CarPlayConnectivity::teardownWiredSession(const std::string& reason,
     }
     if (wired_gave_up_ && wired_firewall_ != NULL && started_ && !stopping_) {
         wired_firewall_->requestClose("wired USB gave up", 0);
+    }
+    if (wired_gave_up_) {
+        // Path A: the wired side will not retry, so BMW MediaPlayer gets the iPhone back.
+        usb_own_.release("wired USB gave up", true);
     }
 
     wired_ncm_ready_ = false;

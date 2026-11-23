@@ -538,6 +538,25 @@ TEST_CASE(identificationGoldenByteVectorsWiredAndWireless) {
     }
 }
 
+TEST_CASE(wiredIdentificationNeverDeclaresBluetoothTransport) {
+    // alpha.10 (audio_output=bluetooth with DDPServer kept alive): iOS links an accessory's
+    // Bluetooth MAC to the CarPlay session only through a BluetoothTransportComponent (group 17)
+    // in IdentificationInformation. The wired preset declares only the USB host transport, so the
+    // iPhone has no reason to treat BMW's Bluetooth A2DP/HFP link as part of this accessory.
+    const iap2::IdentificationConfig cfg = iap2::IdentificationConfig::wiredUsb(
+        "BMW", "EntryNav2", "BMW", "123", "1.0", "1.0", 0U, "en", std::string());
+    CHECK(!cfg.bluetooth_transport.enabled);
+    CHECK(cfg.bluetooth_transport.mac_address.empty());
+    CHECK(cfg.usb_host_transport.enabled);
+    iap2::Frame frame;
+    REQUIRE(iap2::buildIdentificationInformation(cfg, frame));
+    iap2::ParameterList root;
+    REQUIRE(iap2::ParameterList::decode(frame.payload, root));
+    iap2::ParameterList grp;
+    CHECK(!root.readGroup(iap2::param::kIdentBluetoothTransportComponent, grp));
+    CHECK(root.readGroup(iap2::param::kIdentUsbHostTransportComponent, grp));
+}
+
 TEST_CASE(scriptedWiredCarPlayFlow) {
     WireSink sink;
     FakeAuthProvider auth;

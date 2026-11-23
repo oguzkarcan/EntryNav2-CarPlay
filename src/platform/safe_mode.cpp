@@ -182,6 +182,19 @@ bool loadDaemonConfigFile(const std::string& path,
                 return false;
             }
             out.usb_cfg_hold = b;
+        } else if (key == "usb_own_isolate") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for usb_own_isolate";
+                return false;
+            }
+            out.usb_own_isolate = b;
+        } else if (key == "usb_own_return") {
+            UsbOwnReturn r = kUsbOwnReturnReset;
+            if (!parseUsbOwnReturn(val, r)) {
+                error_out = path + ": invalid usb_own_return (reset|chmod|none)";
+                return false;
+            }
+            out.usb_own_return = r;
         } else if (key == "usb_config_stable_ms") {
             if (!parseUintRange(val, 0UL, 5000UL, u)) {
                 error_out = path + ": invalid usb_config_stable_ms (0..5000)";
@@ -395,6 +408,9 @@ void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig
     daemon_cfg.connectivity_config.usb_host_config.config_stable_ms = file_cfg.usb_config_stable_ms;
     daemon_cfg.connectivity_config.usb_bridge_config.usbcfg_hold_path =
         file_cfg.usb_cfg_hold ? std::string(contract::kUsbCfgHoldFile) : std::string();
+    daemon_cfg.connectivity_config.usb_own_flag_path =
+        file_cfg.usb_own_isolate ? std::string(usb_own::kFlagFile) : std::string();
+    daemon_cfg.connectivity_config.usb_own_return = file_cfg.usb_own_return;
     daemon_cfg.connectivity_config.wired_firewall_config.enabled = file_cfg.wired_firewall;
     daemon_cfg.connectivity_config.wired_firewall_config.ipv4 = file_cfg.wired_firewall_ipv4;
     daemon_cfg.connectivity_config.wired_firewall_config.ip6tables_path =

@@ -17,6 +17,7 @@
 #include "carplay/platform/carplay_daemon.hpp"
 #include "carplay/platform/ddp_handoff.hpp"
 #include "carplay/platform/service_contract.hpp"
+#include "carplay/platform/usb_own_isolate.hpp"
 
 namespace carplay {
 namespace platform {
@@ -29,6 +30,8 @@ struct DaemonFileConfig {
     bool detach_usbfs_driver;
     bool usb_sysfs_config_fallback;   // `usb_sysfs_config_fallback` (default 0 since visit 6)
     bool usb_cfg_hold;                // `usb_cfg_hold` (default 1): udev revert-rule hold flag
+    bool usb_own_isolate;             // `usb_own_isolate` (default 1, alpha.10): udev 0600 ownership
+    UsbOwnReturn usb_own_return;      // `usb_own_return` reset|chmod|none (default reset, alpha.10)
     uint32_t usb_config_stable_ms;    // `usb_config_stable_ms` (0..5000, default 750)
     bool wired_firewall;              // `wired_firewall` (default 1; only acts when wired=1)
     bool wired_firewall_ipv4;         // `wired_firewall_ipv4` (default 0): also iptables
@@ -75,6 +78,8 @@ struct DaemonFileConfig {
           detach_usbfs_driver(false),
           usb_sysfs_config_fallback(false),
           usb_cfg_hold(true),
+          usb_own_isolate(true),
+          usb_own_return(kUsbOwnReturnReset),
           usb_config_stable_ms(750U),
           wired_firewall(true),
           wired_firewall_ipv4(false),

@@ -169,6 +169,13 @@ struct CarPlayConnectivityConfig {
     UsbHostConfig usb_host_config;
     TapConfig tap_config;
     UsbCarPlayBridgeConfig usb_bridge_config;
+    /// Visit 12 Path A (`usb_own_isolate`, `usb_own_return`): flag that makes the udev ownership
+    /// rule give new Apple USB nodes 0600 root:root, so DDPServer never claims the CarPlay-mode
+    /// iPhone (see usb_own_isolate.hpp). Created before the 0xC0/0x52 mode switch, kept across
+    /// wired retries, removed on stop / give-up. Empty = disabled (the default here; carplay.conf
+    /// `usb_own_isolate=1` sets usb_own::kFlagFile).
+    std::string usb_own_flag_path;
+    UsbOwnReturn usb_own_return;
     /// Scoped ip6tables ACCEPT hole for the wired TAP (Visit 7; `wired_firewall`, enabled by
     /// carplay.conf when wired=1). interface_name follows tap_config.interface_name.
     WiredFirewallConfig wired_firewall_config;
@@ -199,6 +206,8 @@ public:
     void setUsbHostForTest(UsbHostInterface* usb);
     void setTapPortForTest(TapPortInterface* tap);
     void setFirewallExecOpsForTest(FirewallExecOps* ops);
+    void setUsbNodeOpsForTest(UsbNodeOps* ops) { usb_node_ops_override_ = ops; }
+    const UsbOwnIsolation& usbOwnIsolation() const { return usb_own_; }
 
     WifiAp& wifiAp() { return wifi_ap_; }
     const WifiAp& wifiAp() const { return wifi_ap_; }
@@ -516,6 +525,8 @@ private:
     UsbHostInterface* usb_host_;
     TapPortInterface* tap_port_;
     UsbCarPlayBridge* usb_bridge_;
+    UsbOwnIsolation usb_own_;
+    UsbNodeOps* usb_node_ops_override_;
     UsbBridgeSessionAdapter usb_adapter_;
     iap2::Session* wired_iap2_session_;
     FirewallExecOps* firewall_ops_override_;

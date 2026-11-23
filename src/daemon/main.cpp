@@ -410,6 +410,13 @@ int main(int argc, char** argv) {
             ? carplay::platform::joinPath(cli.runtime_dir, "entry-carplayd-usbcfg-hold")
             : std::string(carplay::platform::contract::kUsbCfgHoldFile);
     carplay::platform::UsbConfigHold::removeStale(usbcfg_hold_path, "carplayd startup");
+    // 0c. alpha.10 Path A: same for the USB ownership flag (while it exists, new Apple USB nodes
+    //     are 0600 root:root and BMW MediaPlayer cannot open them).
+    const std::string usb_own_path =
+        cli.has_runtime_dir
+            ? carplay::platform::joinPath(cli.runtime_dir, "entry-carplayd-usbown")
+            : std::string(carplay::platform::usb_own::kFlagFile);
+    carplay::platform::UsbConfigHold::removeStale(usb_own_path, "carplayd startup", "usbown");
 
     // 1. Load persistent configuration file (defaults: wireless=false, wired=false).
     carplay::platform::DaemonFileConfig file_cfg;
@@ -479,6 +486,9 @@ int main(int argc, char** argv) {
     }
     if (file_cfg.usb_cfg_hold) {
         cfg.connectivity_config.usb_bridge_config.usbcfg_hold_path = usbcfg_hold_path;
+    }
+    if (file_cfg.usb_own_isolate) {
+        cfg.connectivity_config.usb_own_flag_path = usb_own_path;
     }
 
     if (cli.has_data_dir) {

@@ -1,6 +1,7 @@
 #include "carplay/cdc_ncm.hpp"
 #include "carplay/iap2_wire.hpp"
 #include "carplay/platform/file_util.hpp"
+#include "carplay/platform/log.hpp"
 #include "carplay/platform/reactor.hpp"
 #include "carplay/platform/tap_iface.hpp"
 #include "carplay/platform/usb_carplay_bridge.hpp"
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -721,6 +723,7 @@ public:
           switch_ok_(true),
           claim_fail_status_(kUsbClaimOk),
           hold_present_at_switch_(0),
+          own_present_at_mode_switch_(0),
           switch_cfg_fail_(false) {
         ntb_params_ = ncm::NtbParameters::defaults();
         mode_bytes_.push_back(0x01U);
@@ -873,6 +876,9 @@ public:
 
     virtual bool requestCarPlayModeSwitch(const AppleCarPlaySwitchRequest&) {
         ++switch_calls_;
+        if (!own_probe_path_.empty() && access(own_probe_path_.c_str(), F_OK) == 0) {
+            ++own_present_at_mode_switch_;
+        }
         return switch_ok_;
     }
 
@@ -945,6 +951,7 @@ public:
         info_.bus_num = 1U;
         info_.dev_num = 2U;
         info_.configuration_value = initial_cfg;
+        info_.dev_path = dev_path_;
         open_ = true;
         if (listener_ != NULL) {
             listener_->onUsbDeviceArrived(info_, dev_desc_, configs_);
@@ -1001,6 +1008,9 @@ public:
     UsbClaimStatus claim_fail_status_;
     std::string hold_probe_path_;   // switchConfiguration() records whether this file exists
     int hold_present_at_switch_;
+    std::string own_probe_path_;    // requestCarPlayModeSwitch() records whether this file exists
+    int own_present_at_mode_switch_;
+    std::string dev_path_;          // UsbDeviceInfo::dev_path of the next simulated arrival
     bool switch_cfg_fail_;
     std::string claim_fail_driver_;
     std::vector<uint8_t> mode_bytes_;
@@ -1584,6 +1594,129 @@ TEST_CASE(bridgeUsbConfigHoldFlagLifecycle) {
     CHECK(carplay::platform::UsbConfigHold::removeStale(hold, "test startup"));
     CHECK(access(hold.c_str(), F_OK) != 0);
 
+    rmdir(root);
+#endif
+}
+
+
+// ---- alpha.10 Path A: USB ownership flag around the mode switch ----
+
+class FakeNodeOps : public UsbNodeOps {
+public:
+    FakeNodeOps() : restore_calls(0), reset_calls(0), reset_ok(true) {}
+    void set(const std::string& path, unsigned mode, unsigned uid, unsigned gid) {
+        UsbNodeStat st;
+        st.ok = true;
+        st.mode = mode;
+        st.uid = uid;
+        st.gid = gid;
+        nodes[path] = st;
+    }
+    virtual UsbNodeStat statNode(const std::string& path) {
+        std::map<std::string, UsbNodeStat>::const_iterator it = nodes.find(path);
+        if (it == nodes.end()) {
+            UsbNodeStat st;
+            st.err = ENOENT;
+            return st;
+        }
+        return it->second;
+    }
+    virtual bool restoreNode(const std::string& path, unsigned uid, unsigned gid, unsigned mode,
+                             std::string&) {
+        ++restore_calls;
+        last_restore_path = path;
+        set(path, mode, uid, gid);
+        return true;
+    }
+    virtual bool resetNode(const std::string& path, std::string& error_out) {
+        ++reset_calls;
+        last_reset_path = path;
+        if (!reset_ok) {
+            error_out = "injected";
+        }
+        return reset_ok;
+    }
+    std::map<std::string, UsbNodeStat> nodes;
+    int restore_calls;
+    int reset_calls;
+    bool reset_ok;
+    std::string last_restore_path;
+    std::string last_reset_path;
+};
+
+TEST_CASE(bridgeUsbOwnFlagExistsBeforeModeSwitchAndSurvivesReenumeration) {
+#ifdef __linux__
+    char tmpl[] = "/tmp/carplay_own_XXXXXX";
+    char* root = mkdtemp(tmpl);
+    REQUIRE(root != NULL);
+    const std::string flag = std::string(root) + "/entry-carplayd-usbown";
+    const std::string bmw_node = "/dev/bus/usb/003/002";
+    const std::string cp_node = "/dev/bus/usb/003/003";
+
+    Reactor reactor;
+    REQUIRE(reactor.init());
+    FakeUsbHost fake_usb;
+    fake_usb.own_probe_path_ = flag;
+    FakeTapPort fake_tap;
+    FakeNodeOps ops;
+    ops.set(bmw_node, 0666U, 0U, 1004U);  // BMW 99-ipod.rules + 99-security.rules
+    ops.set(cp_node, 0600U, 0U, 0U);      // our udev ownership rule
+    UsbOwnIsolation own;
+    own.configure(flag, kUsbOwnReturnReset, &ops);
+    UsbCarPlayBridgeConfig cfg;
+    cfg.auto_request_carplay_switch = true;
+    {
+        UsbCarPlayBridge bridge(fake_usb, fake_tap, cfg);
+        bridge.setUsbOwnIsolation(&own);
+        RecordingBridgeListener listener;
+        REQUIRE(bridge.start(reactor, &listener));
+        CHECK(access(flag.c_str(), F_OK) != 0);
+
+        // 1. Default-mode iPhone (BMW node 0666): the flag exists when the 0x52 switch is sent.
+        fake_usb.dev_path_ = bmw_node;
+        fake_usb.simulateArrival(buildSyntheticCarPlayBlob(false), 1U);
+        CHECK_EQ(1, fake_usb.switch_calls_);
+        CHECK_EQ(1, fake_usb.own_present_at_mode_switch_);
+        CHECK(own.held());
+        CHECK(own.bmwNodeStat().ok);
+        CHECK_EQ(0666U, own.bmwNodeStat().mode);
+        CHECK_EQ(1004U, own.bmwNodeStat().gid);
+        std::vector<uint8_t> raw;
+        REQUIRE(readFileBounded(flag, 512U, raw) == kFileReadOk);
+        const std::string text(raw.begin(), raw.end());
+        CHECK(text.compare(0, 4, "pid=") == 0);
+        CHECK(text.find("before CarPlay mode switch") != std::string::npos);
+        CHECK(text.find("0666 0:1004") != std::string::npos);
+
+        // 2. Re-enumeration (old node removed) and the 6-config node arrives 0600 root:root.
+        fake_usb.simulateRemoval();
+        CHECK(own.held());
+        fake_usb.dev_path_ = cp_node;
+        fake_usb.simulateArrival(buildSyntheticCarPlayBlob(true), 1U);
+        CHECK_EQ(kBridgeActive, bridge.state());
+        CHECK(own.held());
+        CHECK_EQ(cp_node, own.currentNode());
+
+        // 3. A wired retry stops the bridge; ownership is the caller's and stays.
+        bridge.stop();
+        CHECK(own.held());
+        CHECK(access(flag.c_str(), F_OK) == 0);
+        CHECK_EQ(0, ops.restore_calls);
+        CHECK_EQ(0, ops.reset_calls);
+    }
+
+    // 4. Final release gives the device back: BMW permissions on the CarPlay node, one reset.
+    own.release("test stop", true);
+    CHECK(!own.held());
+    CHECK(access(flag.c_str(), F_OK) != 0);
+    CHECK_EQ(1, ops.restore_calls);
+    CHECK_EQ(cp_node, ops.last_restore_path);
+    CHECK_EQ(0666U, ops.statNode(cp_node).mode);
+    CHECK_EQ(1004U, ops.statNode(cp_node).gid);
+    CHECK_EQ(1, ops.reset_calls);
+    CHECK_EQ(cp_node, ops.last_reset_path);
+    own.release("twice", true);  // no-op
+    CHECK_EQ(1, ops.reset_calls);
     rmdir(root);
 #endif
 }
@@ -2450,6 +2583,7 @@ public:
           sysfs_write_applies(true),
           revert_after_sleeps(-1),
           revert_to(2U),
+          vanish_on_revert(false),
           write_calls(0),
           last_written(0U),
           slept_ms(0U),
@@ -2524,6 +2658,13 @@ public:
         slept_ms += ms;
         ++sleep_calls;
         if (armed_ && revert_after_sleeps >= 0 && ++sleeps_since_apply_ >= revert_after_sleeps) {
+            if (vanish_on_revert) {
+                // alpha.10: the iPhone leaves the bus (sysfs node gone), Visit 10 A2 / Visit 11.
+                cleanupTree();
+                unlink((dev_dir + "/bConfigurationValue").c_str());
+                armed_ = false;
+                return;
+            }
             // Another agent re-selects the iAP configuration through the kernel.
             kernelApply(revert_to);
             present_info.configuration_value = revert_to;
@@ -2537,6 +2678,7 @@ public:
     bool sysfs_write_applies;
     int revert_after_sleeps;
     uint8_t revert_to;
+    bool vanish_on_revert;
     int write_calls;
     uint8_t last_written;
     std::string written_path;
@@ -2548,6 +2690,23 @@ private:
     bool armed_;
     int sleeps_since_apply_;
     std::vector<std::string> iface_dirs_;
+};
+
+struct LeftBusLogs {
+    bool found_left;
+    bool found_revert_text;
+    LeftBusLogs() : found_left(false), found_revert_text(false) {}
+    static void sink(void* ctx, LogLevel, const char*, const char* msg) {
+        LeftBusLogs* self = static_cast<LeftBusLogs*>(ctx);
+        const std::string m(msg);
+        if (m.find("the iPhone left the bus") != std::string::npos &&
+            m.find("not a configuration revert") != std::string::npos) {
+            self->found_left = true;
+        }
+        if (m.find("was reverted to") != std::string::npos) {
+            self->found_revert_text = true;
+        }
+    }
 };
 
 struct KernelViewFixture {
@@ -2742,6 +2901,37 @@ TEST_CASE(usbHostSwitchVerifiesKernelSysfsViewAndFallback) {
         uint8_t v = 0U;
         CHECK(fake.readKernelConfiguration(fx.dev_dir, v));
         CHECK_EQ(2U, v);
+        host.stop();
+        fake.cleanupTree();
+    }
+
+    // 3b. alpha.10: the sysfs node disappears inside the stability window -> logged as the iPhone
+    //     leaving the bus (not as a bConfigurationValue revert), failure, holder scan logged.
+    {
+        KernelViewFixture fx("05ac");
+        REQUIRE(fx.ok);
+        KernelViewUsbDevfs fake;
+        REQUIRE(fake.initWakeFd());
+        fx.setup(fake);
+        fake.kernel_follows_ioctl = true;
+        fake.revert_after_sleeps = 2;
+        fake.vanish_on_revert = true;
+        UsbHost host(fx.hostConfig(false), &fake);
+        RecordingHostListener hl;
+        REQUIRE(host.start(reactor, &hl));
+        host.pollHotplug();
+        REQUIRE(host.isDeviceOpen());
+        LeftBusLogs logs;
+        setLogSink(&LeftBusLogs::sink, &logs);
+        UsbClaimStatus st = kUsbClaimOk;
+        std::string drv;
+        CHECK(!host.switchConfiguration(6U, 2U, true, false, st, drv));
+        setLogSink(NULL, NULL);
+        CHECK_EQ(kUsbClaimConfigNotApplied, st);
+        CHECK_EQ(0, fake.write_calls);
+        CHECK_EQ(1, fake.holder_scans);
+        CHECK(logs.found_left);
+        CHECK(!logs.found_revert_text);
         host.stop();
         fake.cleanupTree();
     }

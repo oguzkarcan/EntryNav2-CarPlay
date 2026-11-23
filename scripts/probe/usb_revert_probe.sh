@@ -109,6 +109,7 @@ HOLDERS="$OUT_DIR/holders.txt"
 UDEVMON="$OUT_DIR/udev_monitor.txt"
 CLOCKF="$OUT_DIR/clock.txt"
 HOLD_FLAG="$R/run/entry-carplayd-usbcfg-hold"
+OWN_FLAG="$R/run/entry-carplayd-usbown"
 
 UDEV_PID=""
 STOPPING=0
@@ -297,6 +298,11 @@ aux_pids() {
     else
         echo "flag: absent (${HOLD_FLAG#"$R"})"
     fi
+    if [ -e "$OWN_FLAG" ]; then
+        echo "own flag: present: $(cat "$OWN_FLAG" 2>/dev/null)"
+    else
+        echo "own flag: absent (${OWN_FLAG#"$R"})"
+    fi
 
     hdr "udevadm / udevd"
     if command -v udevadm >/dev/null 2>&1; then
@@ -442,7 +448,7 @@ fi
 
 dmesg 2>/dev/null > "$OUT_DIR/dmesg_before.txt" || true
 
-echo "# <uptime> cfg=<bConfigurationValue> dev=<busnum>/<devnum> port=<port> if=[<interfaces>] hold=<usbcfg hold flag 0|1>" > "$SAMPLES"
+echo "# <uptime> cfg=<bConfigurationValue> dev=<busnum>/<devnum> port=<port> if=[<interfaces>] hold=<usbcfg hold flag 0|1> own=<usbown flag 0|1> node=<ls -ln mode:uid:gid of /dev/bus/usb/BBB/DDD, refreshed every 10 samples>" > "$SAMPLES"
 : > "$HOLDERS"
 
 read_uptime
@@ -454,6 +460,8 @@ SYNC_EVERY=$((10000 / INTERVAL_MS))
 [ "$SYNC_EVERY" -lt 1 ] && SYNC_EVERY=1
 
 cur_port=$PORT
+node_key=""
+node_perm=-
 prev_state=""
 changes=0
 i=0
@@ -484,7 +492,23 @@ while [ "$i" -lt "$MAX_SAMPLES" ]; do
     fi
     hold=0
     [ -e "$HOLD_FLAG" ] && hold=1
-    state="cfg=$cfg dev=$bus/$dev port=${cur_port:--} if=[$ifs] hold=$hold"
+    own=0
+    [ -e "$OWN_FLAG" ] && own=1
+    # alpha.10: node owner/mode (0600 root:root while carplayd owns the iPhone). One ls per
+    # device change and every 10th sample, so udev's chmod right after `add` is seen too.
+    if [ "$bus/$dev" != "$node_key" ] || [ $((i % 10)) -eq 0 ]; then
+        node_key="$bus/$dev"
+        node_perm=-
+        case "$bus$dev" in
+            *[!0-9]*|"") ;;
+            *)
+                np=$(printf '%s/dev/bus/usb/%03d/%03d' "$R" "$bus" "$dev")
+                node_perm=$(ls -ln "$np" 2>/dev/null | awk '{print $1 ":" $3 ":" $4; exit}')
+                [ -n "$node_perm" ] || node_perm=-
+                ;;
+        esac
+    fi
+    state="cfg=$cfg dev=$bus/$dev port=${cur_port:--} if=[$ifs] hold=$hold own=$own node=$node_perm"
     if [ "$state" != "$prev_state" ]; then
         if [ -n "$prev_state" ]; then
             changes=$((changes + 1))

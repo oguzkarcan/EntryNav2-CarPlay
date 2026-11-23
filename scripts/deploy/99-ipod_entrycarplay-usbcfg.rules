@@ -1,9 +1,10 @@
-# EntryNav2-CarPlay: USB configuration hold for wired CarPlay (installed by install.sh,
-# removed by uninstall.sh). See docs/UDEV_USBCFG_HOLD.md.
+# EntryNav2-CarPlay: USB configuration hold + USB ownership for wired CarPlay (installed by
+# install.sh, removed by uninstall.sh). See docs/UDEV_USBCFG_HOLD.md.
 #
-# The head unit's 99-ipod.rules runs a RUN= command for every "usb" uevent of an Apple
-# 05ac:12[0-9a][0-9a-f] device whose bConfigurationValue is not 2; that command writes 2 back to
-# sysfs and reverts carplayd's switch to the CarPlay configuration (6) within ~50 ms.
+# 1) Configuration hold (Visit 6). The head unit's 99-ipod.rules runs a RUN= command for every
+# "usb" uevent of an Apple 05ac:12[0-9a][0-9a-f] device whose bConfigurationValue is not 2; that
+# command writes 2 back to sysfs and reverts carplayd's switch to the CarPlay configuration (6)
+# within ~50 ms.
 #
 # udev 206 (the head unit's version) has no final RUN: "RUN:=" only clears the list like "RUN=",
 # so a rule that sorts earlier cannot protect anything. This file therefore sorts right AFTER
@@ -13,3 +14,15 @@
 #
 # Without /run/entry-carplayd-usbcfg-hold this rule never matches: behaviour is exactly BMW's.
 SUBSYSTEM=="usb", ATTRS{idVendor}=="05ac", ATTRS{idProduct}=="12[0-9a][0-9a-f]", ATTRS{bConfigurationValue}!="2", TEST=="/run/entry-carplayd-usbcfg-hold", RUN="/bin/bash -c 'exit 0'"
+#
+# 2) USB ownership (alpha.10, Visit 12 "Path A"). carplayd creates /run/entry-carplayd-usbown
+# right before it sends the Apple CarPlay mode switch; the iPhone then re-enumerates as a new
+# device node. While the flag exists, every Apple 05ac:12[0-9a][0-9a-f] usb_device node gets
+# root:root 0600, so BMW's DDPServer (user auxmms, no capabilities) cannot open it, claim
+# interface 2 and knock the phone out of CarPlay mode (Visit 10 Test A2), and DDPServer plus BMW
+# Bluetooth audio can stay running. ":=" makes OWNER/GROUP/MODE final in udev 206, so the
+# GROUP="usbdev" of 99-security.rules (sorted later) cannot widen it. "change" is included
+# because udev re-applies permissions on change events too.
+#
+# Without /run/entry-carplayd-usbown this rule never matches: BMW's MODE="0666" applies.
+ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05ac", ATTR{idProduct}=="12[0-9a][0-9a-f]", TEST=="/run/entry-carplayd-usbown", OWNER:="root", GROUP:="root", MODE:="0600"

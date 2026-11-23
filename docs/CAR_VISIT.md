@@ -1161,3 +1161,146 @@ Visit 7 (`2026-11-22 visit 7`, same `HU_ENTRYNAV2`, `/etc/version` `202402191339
    (Fallback variant: `audio_output=bluetooth` with the iPhone paired to the car.) Pair/connect the iPhone over Bluetooth, start wireless CarPlay. Expected log order: ALPS slot 5 borrow, iAP2 identification + MFi auth (shared bus, DDPServer alive), `evo-wlan: helper --wlan-ap on 2000: exit=0 ... switched_on_by_us=...`, `car-native Wi-Fi AP ready on wlan0`, `wireless firewall: opening ACCEPT hole on wlan0`, `firewall: ... rc=0`, `0x5703` / `0x4301` sent, then AirPlay `/info` + pair-verify over Wi-Fi and the iDrive knob still working (EvoKnob unaffected by the AP switch). While it runs: `ssh ... 'ip6tables -S | grep ENTRYCARPLAY; iptables -S | grep ENTRYCARPLAY; iw dev; pidof DDPServer'`. Keep the session > 8 min: **0 resets expected** (`ddp: DDPServer stopped` must never appear). Verify audio (route `0x315`), then end CarPlay, start **Android Auto** (AA-EntryNav) and back to CarPlay **without a reboot**; after CarPlay stops, `ip6tables -S | grep -c ENTRYCARPLAY` must print `0`.
 5. **Pull logs and state:** service log, `app.log`, `last_run.txt`, CoreDump listing (compare with step 1), `ip6tables -S`, `iptables -S`, `cat /proc/asound/card0/pcm0p/sub0/status` while music plays.
 6. **Rollback:** `cp /opt/carplay/carplayd.alpha8 /opt/carplay/carplayd` (rw remount), or `vmost_audio_route=0` / `wireless_firewall=0` in `carplay.conf`.
+
+### 21. Visit 11 Results & Visit 12 Runbook — USB ownership isolation (Path A), vMOST ErrorAck payloads
+
+**Visit 11 (alpha.9, `1c543d2`, same 2017 F20 `HU_ENTRYNAV2`, `/etc/version` `202402191339`):**
+1. **No Wi-Fi antenna is fitted on this car, so wired USB CarPlay is the only target.** Test 2 (wireless) was skipped.
+2. **Route helper dry run (DDPServer running, FM playing):** `carplayd --audio-route build 315` sent `0x03.00.053` StartResultAck (handle `0xa528`, payload `a5280315`) and got **no answer at all in 12 s** (0 ProcessingAck, `rc=4`). The remove got no answer either.
+3. **Test 1 (`ddp_handoff=1`, `audio_output=carplay`, `vmost_audio_route=1`):** wired CarPlay reached `active_session` twice (186 and 511 H.264 frames, 0 dropped). `0x315` build was answered with **OpType `0x9` (ErrorAck) after 17–27 ms** on every attempt (0 ProcessingAck), and so was the `0x054` remove. alpha.9 did not log the ErrorAck payload. One session also hit a transient `pcm_dshare.c:699: unable to create IPC shm instance` (stale dshare shm segment, `shm_nattch=0`). ResetMgr rebooted the unit at `ddp_stopped_total_s=324`.
+4. **The "reverted to 0" lines are the iPhone leaving the bus.** In alpha.9, `sysfs bConfigurationValue=0 … interfaces=[]` meant the sysfs node could not be read. In Visit 11 Test B (DDPServer stopped) each such line lines up with a dmesg `USB disconnect` (dmesg runs ~0.75 s ahead of the log clock), and the phone came back with a new devnum in default mode. It was not a configuration revert. In the same test, after `URB status=-71` the phone also showed `device not accepting address … error -71`, so the link was electrically marginal for a while.
+5. **Why Visit 10 Test A/A2 failed with DDPServer alive (static analysis, `CAR_VISIT.md` §20 and the alpha.10 investigation):**
+   - DDPServer (`auxmms`, `CapabilityBoundingSet=` empty) opens `/dev/bus/usb/BBB/DDD` itself (BMW `99-ipod.rules` gives it `0666`). It does this when `vmostAuxInUSB` asks over `ddp://127.0.0.1:30001?PATH=iap://usb:///dev/bus/usb/…`, and it claims interface 2 (HID iAP) of **every** new device, including the 6-configuration device after our mode switch.
+   - With `detach_usbfs_driver=1` the phone dropped off 175–250 ms after `SET_CONFIGURATION(6)` on 8/8 attempts. With DDPServer stopped it did so on ~3 of 10.
+   - BMW userspace issues `USBDEVFS_RESET` on attach (Visit 2 dmesg `reset high-speed USB device number 2`, again 40 s later; Visit 11 `816.647`, before carplayd ran).
+   - Whether DDPServer resets the phone or sends an ep0 request after losing its claim is not known yet. Test A2 had no dmesg. Path A makes the question moot.
+6. **vMOST:**
+   - The ErrorAck payload is `[SenderHandle u16][ErrorCode u8][ErrorInfo…]`. Evidence: CARPLAY's `CVMostCARPLAY::onBuildHighSyncConnectionErrorAckCallback(unsigned short, unsigned char, CSvcStream)` and libvmostcpp's `SenderHandle=0x%.4x, ErrorCode=0x%.2x, ErrorInfo=%s`.
+   - AA-EntryNav's successful `0x315` was on G20 head units (`202111011321`, `202306092158`) with CarPlay coded in. On this F20, BMW's own CarPlay never activated (FSC coding fails), so the audio manager probably has no CarPlay source. That is a hypothesis; the ErrorCode will tell.
+   - The IMC plugin (`libvmostpluginimc.so` `ImcConnection::Send`) silently drops FBlock `0x24` functions `0xC78/0xC79/0xCA3/0xCA4/0xCA7` ("Black list"). For FBlocks that are neither registered locally nor remotely it also drops messages addressed to its own node. Either can explain "no answer at all".
+
+**Changes in alpha.10:**
+- **Path A — USB ownership isolation (`usb_own_isolate=1` default, `usb_own_return=reset|chmod|none`, default `reset`; `include/carplay/platform/usb_own_isolate.hpp`).**
+  - carplayd creates `/run/entry-carplayd-usbown` **before** the Apple `0xC0/0x52` mode switch, and again before `SET_CONFIGURATION` if the phone arrived already in CarPlay mode.
+  - The updated `99-ipod_entrycarplay-usbcfg.rules` adds one line: while the flag exists, every new Apple `usb_device` node gets `OWNER:="root", GROUP:="root", MODE:="0600"` (final in udev 206). DDPServer can no longer open the CarPlay-mode phone, so **no usbfs detach is needed and DDPServer, BMW Bluetooth audio and the ResetMgr supervisor stay alive** (`ddp_handoff=0`).
+  - The flag survives the mode-switch re-enumeration, iPhone drop-outs and the wired retries (it belongs to the connectivity layer, not the per-attempt bridge).
+  - It is removed on CarPlay stop (STOP / SIGTERM / SIGINT / daemon exit), on wired give-up, and by the startup stale-flag cleanup. `uninstall.sh` and the systemd unit's `ExecStopPost` remove it too.
+  - Giving the phone back (`usb_own_return=reset`): carplayd restores the node permissions it recorded from the phone's pre-switch BMW node (normally `0666 0:1004`), then issues **one** `USBDEVFS_RESET`. If the phone re-enumerates in default mode, DDPServer sees a fresh device. If it stays in CarPlay mode, BMW's iPod/USB source returns at the next replug. `chmod` skips the reset; `none` leaves the node alone (replug needed).
+  - `libEntryCarPlay.so` is byte-identical to alpha.6–9, so the HMI plugin's crash cleanup does not know the new flag. After a carplayd **crash**, Apple USB nodes created before the next carplayd start stay `0600`, until that start's stale cleanup or a reboot (`/run` is tmpfs).
+- Log lines (`grep -E "usbown|usb:" /tmp/entry-carplay-service.log`):
+  - `usbown: created hold flag /run/entry-carplayd-usbown (before CarPlay mode switch: … (BMW node was 0666 0:1004))`
+  - `usbown: /dev/bus/usb/003/NNN (6 configs): node 0600 0:0 -> isolated from BMW MediaPlayer (DDPServer cannot open it)`, or a `NOT isolated` warning if the rule is missing or not reloaded
+  - `usbown: removed hold flag … (carplayd stopping)`, `restored BMW permissions 0666 0:1004`, `USBDEVFS_RESET issued (one, bounded)`
+- `usb:` now says `the iPhone left the bus N ms after SET_CONFIGURATION(6) (sysfs node gone: …)` instead of the misleading "reverted to 0".
+- **vMOST:**
+  - `audio_route` logs the raw final answer: `route 0x315: ErrorAck payload a5a0410315 (SenderHandle 0xa5a0; ErrorCode 0x41 not available; ErrorInfo 0315)`, with MOST error names.
+  - "No answer" lines now count unrelated vMOST messages.
+  - `kMostOpErrorAck` = 0x9 and `kMostOpError` = 0xF (the names were swapped; the values and wire behaviour are unchanged).
+- **MFi on a shared `/dev/i2c-0`:** NACK/busy retries (EREMOTEIO 121) are counted outside the expected "signature in progress" polling and logged once per operation. Example: `mfi-i2c: transient NACK at register 0x21 (errno 121 …); retrying every 20 ms for up to 2000 ms`, then `challenge signing succeeded after N NACK/busy retries …`. The existing non-blocking 20 ms × 2 s retry budget is unchanged.
+- **`audio_output=bluetooth` on wired:** the wired iAP2 identification declares only the USB host transport and no `BluetoothTransportComponent` (now covered by a test). So iOS has no iAP2 reason to tie BMW's A2DP link to the CarPlay accessory. Whether iOS keeps A2DP during an active wired CarPlay session is a Visit 12 measurement.
+- `usb_revert_probe.sh` samples now carry `own=0|1 node=<mode:uid:gid>`, and `static.txt` reports the ownership flag.
+- `carplayd --compat`:
+  - `usb_own`: `@ok` when the installed rule file has the `entry-carplayd-usbown` line with `MODE:="0600"`. `@warn` for a pre-alpha.10 rule, a missing or unreadable rule, or `usb_own_isolate=0` with `ddp_handoff=0`.
+  - `usb_own_flag`: `@info` while the flag exists.
+  - The `config` line shows `usb_own_isolate` and `usb_own_return`.
+
+**Visit 12 Runbook (English).** Package: the `EntryNav2-CarPlay-visit12/` folder (`carplay-visit.tar.gz`, standalone `carplayd` and `99-ipod_entrycarplay-usbcfg.rules`, each with a `.sha256`).
+- On the laptop:
+  - `sha256sum -c carplay-visit.tar.gz.sha256 carplayd.sha256 99-ipod_entrycarplay-usbcfg.rules.sha256`
+  - inside `carplay-visit/`: `sha256sum -c SHA256SUMS`, then read `BUILD_INFO.txt`
+- No reboot is needed to install.
+
+0. **Before anything:** `ssh root@169.254.1.0 'cat /etc/version; uptime; ls /var/local/data/ResetMgr/CoreDump/; pidof DDPServer vmostAuxInBT vmostAuxInUSB; ls -ln /dev/bus/usb/003/'`. Unplug the iPhone.
+1. **Hot-swap carplayd + the udev rule:**
+   ```sh
+   scp carplayd 99-ipod_entrycarplay-usbcfg.rules root@169.254.1.0:/tmp/
+   ssh root@169.254.1.0 'mkdir -p /tmp/carplay-stage' && scp -r carplay-visit/probe root@169.254.1.0:/tmp/carplay-stage/
+   ssh root@169.254.1.0 '
+     sha256sum /tmp/carplayd /tmp/99-ipod_entrycarplay-usbcfg.rules
+     mount -o remount,rw /
+     cp -p /opt/carplay/carplayd /var/local/data/CarPlay/carplayd.alpha9
+     cp -p /etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules /var/local/data/CarPlay/99-ipod_entrycarplay-usbcfg.rules.alpha9
+     cp /tmp/carplayd /opt/carplay/carplayd && chmod 0755 /opt/carplay/carplayd
+     cp /tmp/99-ipod_entrycarplay-usbcfg.rules /etc/udev/rules.d/ && chmod 0644 /etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules
+     sync; mount -o remount,ro /; grep " / " /proc/mounts
+     udevadm control --reload-rules
+     md5sum /etc/udev/rules.d/99-ipod.rules   # must still be 9465de79d8979572904b2c48f126f847
+     LD_LIBRARY_PATH=/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib /opt/carplay/carplayd --compat --wired | grep -E "config|udev_usbcfg|usb_own|mfi"'
+   ```
+   `--compat` must show `@ok|usb_own|… has the ownership rule …` and `usb_own_isolate=1 usb_own_return=reset`.
+2. **Rule dry check (iPhone unplugged → plugged, CarPlay NOT started):**
+   - `ssh root@169.254.1.0 'touch /run/entry-carplayd-usbown'`, plug the iPhone, wait 5 s, then `ls -ln /dev/bus/usb/003/`. The iPhone node must be `crw------- 0 0`.
+   - Then `rm /run/entry-carplayd-usbown`, unplug, replug: the node must be back to `crw-rw-rw- 0 1004` (BMW). Unplug.
+   - Also record `udevadm test --action=add /sys/bus/usb/devices/3-1 2>&1 | grep -E "99-ipod|MODE|OWNER|GROUP|RUN"` once with the flag present.
+3. **Test 1 — Path A, wired CarPlay with DDPServer alive (main test, ≥ 20 min):**
+   - `carplay.conf`:
+     ```
+     enabled=1
+     wired=1
+     wireless=0
+     mfi_i2c=/dev/i2c-0:0x10
+     ddp_handoff=0
+     detach_usbfs_driver=0
+     usb_cfg_hold=1
+     usb_own_isolate=1
+     usb_own_return=reset
+     usb_sysfs_config_fallback=0
+     wired_firewall=1
+     wired_ncm_class_requests=1
+     wired_ncm_device_mac=1
+     audio_output=bluetooth
+     log_level=info
+     ```
+   - Pair/connect the iPhone to the car over Bluetooth (BMW BT audio), then start these captures in separate SSH sessions:
+     - `dmesg -w > /tmp/v12_dmesg.txt`
+     - `udevadm monitor --kernel --udev --property --subsystem-match=usb > /tmp/v12_udev.txt`
+     - `sh /tmp/carplay-stage/probe/usb_revert_probe.sh --duration 300 --out-dir /tmp/v12_revert`
+     - A 30 s loop: `while :; do date; uptime; pidof DDPServer vmostAuxInBT vmostAuxInUSB; ls -ln /dev/bus/usb/003/; ls /var/local/data/ResetMgr/CoreDump/ | tail -2; sleep 30; done > /tmp/v12_watch.txt`
+   - Plug the iPhone and start CarPlay from iDrive.
+   - Expected:
+     - `usbown: created hold flag … before CarPlay mode switch`
+     - `usbown: … (6 configs): node 0600 0:0 -> isolated`
+     - `switched Apple USB configuration 2 -> 6 … stable for 750 ms` with **no** `held by 'usbfs'` and **no** `left the bus`
+     - USBMUX/Lockdown, MFi auth (watch `mfi-i2c` retry lines), AirPlay video, knob
+   - Play music for ≥ 5 min: **it must come out of the car speakers over BMW Bluetooth audio** (iDrive Bluetooth source). Note whether iOS moves audio to "CarPlay" instead (no sound) or keeps A2DP.
+   - Keep the session running ≥ 20 min. The **DDPServer pid must not change**, `ddp: DDPServer stopped` must never appear, and **no new CoreDump slot / no reboot** may occur.
+   - Stop CarPlay from iDrive. Expected: `usbown: removed hold flag … (carplayd stopping)`, `restored BMW permissions 0666 0:1004`, `USBDEVFS_RESET issued`, then either a re-enumeration with BMW's node `0666 0:1004` (BMW USB/iPod source back) or note that a replug was needed.
+   - Then switch to **Android Auto and back to CarPlay without a reboot**.
+   - If the phone still drops off (`left the bus`), keep the `dmesg -w` capture: a `reset high-speed USB device` line just before the disconnect means a userspace reset; a plain `USB disconnect` means the phone left by itself.
+4. **Test 2 — vMOST ErrorAck probe (no iPhone needed, ~2 min, DDPServer alive):**
+   - Run each of these (all via `LD_LIBRARY_PATH=/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib /opt/carplay/carplayd --audio-route …; echo rc=$?`):
+     - `build 315`
+     - `remove 315`
+     - `build 31a`
+     - `remove 31a`
+   - Run the set three times: (a) BMW radio playing, (b) BMW Bluetooth audio playing, (c) media source off.
+   - Send back every `ErrorAck payload …` / `Error payload …` line (ErrorCode + ErrorInfo) and every `no final answer … unrelated vMOST messages` line.
+   - `rc=0` (granted) means the speakers switch. Run `remove` right after.
+5. **Optional Test 3 — diagnostics only, skip if Test 1 worked:** the Visit 10 A2 replay (`usb_own_isolate=0`, `ddp_handoff=0`, `detach_usbfs_driver=1`), with the step-3 `dmesg -w` capture, for **one** attempt. Stop CarPlay right after the first `left the bus`.
+6. **Read-only binary collection into the private Assets folder (never into the repository):**
+   ```sh
+   mkdir -p ~/EntryNav2-CarPlay-Assets/hu-binaries-202402191339
+   cd ~/EntryNav2-CarPlay-Assets/hu-binaries-202402191339
+   ssh root@169.254.1.0 'tar -czf - /opt/app/usr/MediaPlayer/bin /opt/app/usr/MediaPlayer/lib \
+       /usr/local/bin/ResetManager /usr/local/bin/vmostd /usr/local/bin/ipcvmost \
+       /etc/systemd/system /etc/udev/rules.d /etc/vmostd 2>/dev/null' > hu-binaries.tar.gz
+   ssh root@169.254.1.0 'systemctl show DistributedDeviceProtocol.service vmostAuxInUSB12.service vmostAuxInBT.service \
+       -p OnFailure -p FailureAction -p StartLimitAction -p WatchdogUSec -p NotifyAccess -p Restart' > units_show.txt
+   ssh root@169.254.1.0 'for s in /var/local/data/ResetMgr/CoreDump/*/; do echo "== $s"; ls -la "$s"; done' > coredump_ls.txt
+   ```
+   `ls /opt/app/usr/MediaPlayer/bin` first if the paths differ. The 40-byte `Coredump_info` files may be read only with the owner's OK.
+7. **Pull everything:**
+   - `/tmp/entry-carplay-service.log`
+   - `/var/local/data/CarPlay/app.log`
+   - `last_run.txt`
+   - `/tmp/v12_*`
+   - `/tmp/v12_revert.tar.gz`
+   - `/tmp/Mediaplayer/*_DDPS_*.txt` and `*_USBC_*.txt` (tail 2000 lines each)
+   - `ls -ln /dev/bus/usb/003/`
+   - CoreDump listing
+8. **Rollback** (rw remount):
+   - `cp /var/local/data/CarPlay/carplayd.alpha9 /opt/carplay/carplayd`
+   - `cp /var/local/data/CarPlay/99-ipod_entrycarplay-usbcfg.rules.alpha9 /etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules`
+   - `udevadm control --reload-rules`
+   - Or keep alpha.10 with `usb_own_isolate=0` (and `ddp_handoff=1` for the old wired flow).
+   - `rm -f /run/entry-carplayd-usbown` is always safe.

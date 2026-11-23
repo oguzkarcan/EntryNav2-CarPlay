@@ -306,7 +306,18 @@ I2cMfiAuthProvider::I2cMfiAuthProvider(Reactor& reactor,
       cert_page_reg_(0U),
       work_cert_(),
       work_challenge_(),
-      expected_resp_len_(0U) {}
+      expected_resp_len_(0U),
+      op_retries_(0U),
+      op_last_errno_(0),
+      op_last_reg_(0U),
+      op_started_ns_(0LL) {}
+
+void I2cMfiAuthProvider::beginOpAccounting() {
+    op_retries_ = 0U;
+    op_last_errno_ = 0;
+    op_last_reg_ = 0U;
+    op_started_ns_ = reactor_.now();
+}
 
 I2cMfiAuthProvider::~I2cMfiAuthProvider() {
     stop();
@@ -364,6 +375,7 @@ bool I2cMfiAuthProvider::beginProbe(ProbeCallback* probe_cb) {
     op_kind_ = kOpProbe;
     deferred_op_ = config_.cache_certificate ? kOpCert : kOpNone;
     active_op_id_ = next_op_id_++;
+    beginOpAccounting();
     startProbeCandidate(0U);
     scheduleTimer(0);
     return true;
@@ -394,6 +406,7 @@ uint64_t I2cMfiAuthProvider::beginGetCertificate(iap2::AuthCallback& callback) {
     probe_cb_ = NULL;
     active_op_id_ = next_op_id_++;
     if (active_op_id_ == 0ULL) active_op_id_ = next_op_id_++;
+    beginOpAccounting();
 
     work_cert_.clear();
     expected_cert_len_ = 0U;
@@ -431,6 +444,7 @@ uint64_t I2cMfiAuthProvider::beginSignChallenge(const uint8_t* challenge,
     probe_cb_ = NULL;
     active_op_id_ = next_op_id_++;
     if (active_op_id_ == 0ULL) active_op_id_ = next_op_id_++;
+    beginOpAccounting();
 
     if (!chip_info_.probed) {
         deferred_op_ = kOpSign;
@@ -535,6 +549,26 @@ I2cStatus I2cMfiAuthProvider::runSingleIo(uint8_t addr,
         ++stats_.nack_retries;
     } else if (st == kI2cBusy) {
         ++stats_.busy_retries;
+    }
+    // A NACK while polling the authentication status register is the chip computing the
+    // signature (expected). Anything else during an async operation is a transient that, with
+    // DDPServer still holding /dev/i2c-0 (ddp_handoff=0), is most likely bus/chip contention.
+    if ((st == kI2cNack || st == kI2cBusy) && op_kind_ != kOpNone &&
+        phase_ != kPhaseSignPollStatus) {
+        ++stats_.contention_retries;
+        stats_.last_retry_errno = sys_errno;
+        if (op_retries_ == 0U) {
+            CARPLAY_LOG_INFO("mfi-i2c",
+                             "transient %s at register %s (errno %d %s); retrying every %lld ms "
+                             "for up to %lld ms (/dev/i2c-0 may be in use by DDPServer)",
+                             st == kI2cNack ? "NACK" : "busy", formatHexByte(io_reg_).c_str(),
+                             sys_errno, sys_errno != 0 ? strerror(sys_errno) : "-",
+                             static_cast<long long>(config_.nack_retry_delay_ms),
+                             static_cast<long long>(config_.io_retry_timeout_ms));
+        }
+        ++op_retries_;
+        op_last_errno_ = sys_errno;
+        op_last_reg_ = io_reg_;
     }
     return st;
 }
@@ -839,6 +873,30 @@ void I2cMfiAuthProvider::finishOp(bool ok, const std::vector<uint8_t>& payload) 
     auth_cb_ = NULL;
     probe_cb_ = NULL;
     work_challenge_.clear();
+
+    if (op_retries_ > 0U) {
+        ++stats_.contended_ops;
+        const long long ms =
+            static_cast<long long>((reactor_.now() - op_started_ns_) / kNsPerMs);
+        const char* what = kind == kOpProbe ? "probe" : kind == kOpCert ? "certificate read"
+                                                                         : "challenge signing";
+        if (ok) {
+            CARPLAY_LOG_INFO("mfi-i2c",
+                             "%s succeeded after %u NACK/busy retries (last errno %d %s at "
+                             "register %s) in %lld ms",
+                             what, op_retries_, op_last_errno_,
+                             op_last_errno_ != 0 ? strerror(op_last_errno_) : "-",
+                             formatHexByte(op_last_reg_).c_str(), ms);
+        } else {
+            CARPLAY_LOG_WARN("mfi-i2c",
+                             "%s failed after %u NACK/busy retries (last errno %d %s at register "
+                             "%s) in %lld ms; with ddp_handoff=0 DDPServer shares /dev/i2c-0",
+                             what, op_retries_, op_last_errno_,
+                             op_last_errno_ != 0 ? strerror(op_last_errno_) : "-",
+                             formatHexByte(op_last_reg_).c_str(), ms);
+        }
+        op_retries_ = 0U;
+    }
 
     if (kind == kOpProbe) {
         if (probe_cb != NULL) {

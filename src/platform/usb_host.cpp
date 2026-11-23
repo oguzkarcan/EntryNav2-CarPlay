@@ -1577,7 +1577,21 @@ bool UsbHost::switchConfiguration(uint8_t target_config_value,
                                   static_cast<unsigned>(k_obs),
                                   static_cast<unsigned>(target_config_value), k_ifaces.c_str(),
                                   dev_txt);
-                if (kr == kKernelConfigReverted) {
+                if (kr == kKernelConfigReverted && k_obs == 0U && k_ifaces.empty()) {
+                    // alpha.10: sysfs bConfigurationValue unreadable + no interfaces = the device
+                    // node is gone. Visit 10 A2 / Visit 11 dmesg: this is the iPhone leaving the
+                    // bus (USB disconnect, then a new devnum in default mode), not a write of
+                    // bConfigurationValue.
+                    CARPLAY_LOG_WARN("usb",
+                                     "the iPhone left the bus %u ms after SET_CONFIGURATION(%u) "
+                                     "(sysfs node gone: USB disconnect / re-enumeration, not a "
+                                     "configuration revert); dmesg 'reset high-speed USB device' "
+                                     "before the disconnect = a userspace USBDEVFS_RESET (BMW "
+                                     "MediaPlayer), none = the phone dropped off by itself",
+                                     static_cast<unsigned>(k_ms),
+                                     static_cast<unsigned>(target_config_value));
+                    logDeviceNodeHolders("after the iPhone left the bus");
+                } else if (kr == kKernelConfigReverted) {
                     CARPLAY_LOG_WARN("usb",
                                      "kernel configuration %u was reverted to %u by another agent "
                                      "(BMW kernel 'use iap configuration' quirk or a userspace daemon "

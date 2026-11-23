@@ -79,22 +79,34 @@ bool parseAudioRouteHex(const char* text, uint16_t& route);
 struct AudioRouteExchange {
     uint16_t fkt;
     uint16_t handle;
-    int answer;           // final OpType (0xD, 0x9, 0xF), -1 while pending
+    int answer;           // final OpType (0xD ResultAck, 0x9 ErrorAck, 0xF Error), -1 while pending
     unsigned processing;  // ProcessingAck count
     unsigned ignored;     // messages for other FBlocks / handles
+    std::vector<uint8_t> answer_data;  // raw payload of the final answer (<= kMaxAnswerBytes)
+
+    static const size_t kMaxAnswerBytes = 32U;
 
     AudioRouteExchange(bool build, uint16_t h)
         : fkt(build ? kFktBuildHighSyncConnection : kFktRemoveHighSyncConnection),
           handle(h),
           answer(-1),
           processing(0U),
-          ignored(0U) {}
+          ignored(0U),
+          answer_data() {}
 
     /// Returns true if the message belonged to this exchange.
     bool onMessage(const VmostMsgView& v);
     bool done() const { return answer >= 0; }
     bool granted() const { return answer == static_cast<int>(kMostOpResultAck); }
 };
+
+/// Visit 11: the car answered BuildHighSyncConnection 0x315 with OpType 0x9 but the payload was
+/// never logged. Formats a final Error / ErrorAck answer of a ConnectionMaster request as
+/// "payload <hex> (SenderHandle 0x....; ErrorCode 0x.. <MOST name>; ErrorInfo <hex|none>)".
+/// The ErrorAck / Error payload is [SenderHandle u16 BE][ErrorCode u8][ErrorInfo...] (both carry
+/// the handle here, because the request was an Ack operation). Short payloads are reported as
+/// such instead of being decoded.
+std::string formatAudioRouteErrorReply(const uint8_t* data, size_t len);
 
 /// Runs one vMOST exchange in this process with `client` (already configured; load() is called
 /// here). Appends human-readable lines to `log_out`. Linux only (Windows: unavailable).

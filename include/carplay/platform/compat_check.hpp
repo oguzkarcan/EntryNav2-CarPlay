@@ -23,6 +23,7 @@
 #include "carplay/platform/mfi_i2c.hpp"
 #include "carplay/platform/service_contract.hpp"
 #include "carplay/platform/usb_config_hold.hpp"
+#include "carplay/platform/usb_own_isolate.hpp"
 
 namespace carplay {
 namespace platform {
@@ -89,6 +90,7 @@ struct CompatCheckConfig {
     std::string usbcfg_rule_file;     // our udev override rule (visit 6)
     std::string bmw_ipod_rule_file;   // BMW's configuration revert rule
     std::string usbcfg_hold_file;     // hold flag tested by the override rule
+    std::string usb_own_file;         // alpha.10 ownership flag tested by the same rule file
     std::vector<std::string> ip6tables_candidates;  // wired firewall hole (visit 7)
     std::vector<std::string> extra_lib_dirs;
 
@@ -108,7 +110,8 @@ struct CompatCheckConfig {
           compositor_conf_path("/etc/wayland/compositor.conf"),
           usbcfg_rule_file(usbcfg_hold::kRuleFile),
           bmw_ipod_rule_file(usbcfg_hold::kBmwIpodRuleFile),
-          usbcfg_hold_file(contract::kUsbCfgHoldFile) {
+          usbcfg_hold_file(contract::kUsbCfgHoldFile),
+          usb_own_file(usb_own::kFlagFile) {
         ip6tables_candidates.push_back("/usr/sbin/ip6tables");
         ip6tables_candidates.push_back("/sbin/ip6tables");
         ip6tables_candidates.push_back("/usr/bin/ip6tables");
@@ -166,6 +169,11 @@ public:
                              bool& funcs_ok_out) = 0;
     virtual bool queryLockdownSsl(std::string& detail_out) = 0;
 
+    /// alpha.10: bounded read of a small text file (udev rule content). Default: unreadable.
+    virtual bool readTextFile(const std::string& /*path*/, size_t /*max_bytes*/,
+                              std::string& /*out*/) {
+        return false;
+    }
     /// Visit 7 firewall check. Defaults keep older fakes compiling (binary "absent").
     virtual bool isExecutableFile(const std::string& /*path*/) { return false; }
     /// Read-only `<binary> -S` listing; false if it cannot be run (e.g. not root).
@@ -225,6 +233,7 @@ public:
                              bool& funcs_ok_out);
     virtual bool queryLockdownSsl(std::string& detail_out);
     virtual bool isExecutableFile(const std::string& path);
+    virtual bool readTextFile(const std::string& path, size_t max_bytes, std::string& out);
     virtual bool readFirewallRules(const std::string& binary, std::string& rules_out,
                                    std::string& error_out);
 

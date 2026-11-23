@@ -1,4 +1,4 @@
-# udev USB Configuration Hold (Visit 6 → Visit 7)
+# udev USB Configuration Hold (Visit 6 → Visit 7) and USB Ownership (alpha.10)
 
 Wired CarPlay needs the iPhone in USB configuration 6 (USBMUX + CDC-NCM). On `HU_ENTRYNAV2`
 (`/etc/version` `202402191339`), a BMW udev rule switches every Apple device back to
@@ -80,7 +80,9 @@ hit the root-only sysfs fallback write, which is consistent with a root udev `RU
 ## 4. The override rule
 
 `scripts/deploy/99-ipod_entrycarplay-usbcfg.rules` → `/etc/udev/rules.d/`. It sorts directly
-after `99-ipod.rules` because `_` (0x5f) > `.` (0x2e), and before `99-security.rules`:
+after `99-ipod.rules` because `_` (0x5f) > `.` (0x2e), and before `99-security.rules`. Since
+alpha.10 the file holds two rule lines: the configuration hold below and the ownership rule of
+§8. The first line is this one:
 
 ```
 SUBSYSTEM=="usb", ATTRS{idVendor}=="05ac", ATTRS{idProduct}=="12[0-9a][0-9a-f]", ATTRS{bConfigurationValue}!="2", TEST=="/run/entry-carplayd-usbcfg-hold", RUN="/bin/bash -c 'exit 0'"
@@ -141,3 +143,71 @@ the same name is backed up and restored). It then runs `udevadm control --reload
 - The supplier kernel option `CONFIG_USB_IAP_CONFIGURATION` (`use iap configuration`) still
   selects configuration 2 at enumeration. It was not seen reverting a running configuration in
   Visit 6.
+
+## 8. USB ownership rule (alpha.10, Visit 12 "Path A")
+
+**Problem (Visit 10 Test A/A2, Visit 11).** BMW's DDPServer (`User=auxmms`, `Group=mplayer`,
+`CapabilityBoundingSet=` empty) opens the iPhone's `/dev/bus/usb/BBB/DDD` node itself (`99-ipod.rules`
+line 16 sets `MODE="0666"`; `99-security.rules` sets `GROUP="usbdev"`, observed `crw-rw-rw- 0 1004`).
+It does this when `vmostAuxInUSB` asks over `ddp://127.0.0.1:30001?PATH=iap://usb:///dev/bus/usb/…`,
+and it claims interface 2 (HID iAP) of every new Apple device. That includes the 6-configuration
+device that appears after our CarPlay mode switch.
+
+Keeping DDPServer alive keeps BMW Bluetooth audio and avoids the ResetMgr reboot ~5.5 min after a
+DDPServer stop. But then carplayd either meets a foreign usbfs claim (`detach_usbfs_driver=0`), or
+detaches it and loses the phone 175–250 ms later (`detach_usbfs_driver=1`, 8/8 in Test A2).
+
+**Rule** (second line of the file):
+
+```
+ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05ac", ATTR{idProduct}=="12[0-9a][0-9a-f]", TEST=="/run/entry-carplayd-usbown", OWNER:="root", GROUP:="root", MODE:="0600"
+```
+
+- **Only device nodes** (`ENV{DEVTYPE}=="usb_device"`; interface events have no node), only Apple
+  iPod/iPhone product IDs, and **only while** `/run/entry-carplayd-usbown` exists. Without the
+  flag the rule never matches, and BMW's `0666` applies unchanged.
+- **`:=` is final** for `OWNER`, `GROUP` and `MODE` in udev 206 (the `mode_final` /
+  `owner_final` / `group_final` event flags; unlike `RUN`, see §3). The later
+  `99-security.rules` `GROUP="usbdev"` therefore cannot turn the node into `0660 root:usbdev`.
+  BMW's earlier `MODE="0666"` / `GROUP="plugdev"` are overridden because this line is evaluated
+  after them.
+- **`add|change`**: udev re-applies permissions on `change` events whenever a rule sets a group, so
+  the rule also covers them. `remove` is excluded.
+- **No race at creation**: devtmpfs creates a `usb_device` node `0600 root:root` (the kernel's
+  `usb_devnode()` sets no mode). BMW's rules would widen it to `0666`; with the flag present udev
+  keeps it at `0600`, so DDPServer never gets a window in which it could open the node.
+- **`RUN` is not touched**, so the first line's hold semantics (§3–§4) are unchanged and the two
+  lines are independent. BMW's line 16 `ATTR{bConfigurationValue}="2"` still runs on `add`
+  (expected: the phone enumerates in configuration 2 and carplayd switches to 6 itself).
+
+**carplayd side** (`include/carplay/platform/usb_own_isolate.hpp`, `carplay.conf`
+`usb_own_isolate=1` default, `usb_own_return=reset|chmod|none` default `reset`):
+
+1. Every Apple device the bridge opens has its node `stat()`ed. Without the flag, the permissions
+   are recorded as "BMW's" (normally `0666 0:1004`).
+2. The flag is created atomically (`pid=… mono_ms=… before CarPlay mode switch: …`) **before** the
+   `0xC0/0x52` request. If the phone arrived already in CarPlay mode, it is created before
+   `SET_CONFIGURATION`.
+3. The re-enumerated 6-configuration node is logged: `usbown: /dev/bus/usb/003/NNN (6 configs): node
+   0600 0:0 -> isolated …`. If it is not `0600 root:root` (rule missing, or rules not reloaded),
+   a `NOT isolated` warning is logged.
+4. The flag belongs to the connectivity layer, not to the per-attempt bridge. It survives the
+   mode-switch re-enumeration, phone drop-outs and the wired retry backoff.
+5. Release happens on CarPlay stop (STOP file, SIGTERM/SIGINT, daemon exit), on wired give-up, and
+   on startup stale cleanup of a flag left by a dead carplayd. Also on `uninstall.sh` and the
+   systemd unit's `ExecStopPost`. On a release with give-back, the current node (if it still
+   exists and is still `0600 root:root`) gets the recorded BMW permissions back (if none were
+   seen: BMW's `MODE="0666"` with the owner/group of the bus root hub node `BBB/001`). With `reset`,
+   it also gets one `USBDEVFS_RESET`, so a phone that falls back to default mode re-enumerates
+   under BMW's rules and DDPServer sees a fresh device. With `chmod`, or a phone that stays in
+   CarPlay mode, BMW's USB/iPod source returns at the next replug.
+
+**Residual risks.**
+- DDPServer's handling of `EACCES` on a new Apple node is unknown offline (no binary in the
+  extracted tree). Visit 12 watches its pid, its `/tmp/Mediaplayer` trace and the ResetMgr
+  CoreDump slots.
+- `libEntryCarPlay.so` is kept byte-identical, so its child-reaping cleanup does not know
+  `/run/entry-carplayd-usbown`. After a carplayd crash, Apple nodes created before the next
+  carplayd start or a reboot stay `0600`.
+- An unrelated Apple device plugged in while CarPlay runs also gets `0600`. It is not opened by
+  carplayd unless it is the phone the bridge selects.

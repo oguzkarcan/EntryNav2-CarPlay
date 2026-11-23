@@ -241,6 +241,16 @@ public:
         return existing_paths.find(path) != existing_paths.end();
     }
 
+    std::map<std::string, std::string> text_files;
+    virtual bool readTextFile(const std::string& path, size_t max_bytes, std::string& out) {
+        std::map<std::string, std::string>::const_iterator it = text_files.find(path);
+        if (it == text_files.end()) {
+            return false;
+        }
+        out = it->second.substr(0, max_bytes);
+        return true;
+    }
+
     virtual bool isExecutableFile(const std::string& path) {
         return executables.find(path) != executables.end();
     }
@@ -651,6 +661,101 @@ TEST_CASE(compatUdevUsbcfgHoldRuleStates) {
         const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
         CHECK_EQ(static_cast<int>(plat::kCompatLineInfo),
                  static_cast<int>(findLine(r, "udev_usbcfg")->level));
+    }
+    removeTempDir(dir);
+}
+
+
+TEST_CASE(compatUsbOwnIsolationRuleStates) {
+    // alpha.10 Path A: --compat verifies that the installed rule file carries the ownership rule.
+    const std::string dir = makeTempDir("compat_usbown");
+    const std::string conf_path = plat::joinPath(dir, "carplay.conf");
+    plat::CompatCheckConfig cfg;
+    cfg.data_dir = dir;
+    cfg.config_file = conf_path;
+    cfg.state_file = plat::joinPath(dir, "state");
+    CHECK_EQ(std::string("/run/entry-carplayd-usbown"), cfg.usb_own_file);
+    const std::string old_rule =
+        "SUBSYSTEM==\"usb\", TEST==\"/run/entry-carplayd-usbcfg-hold\", RUN=\"/bin/bash -c 'exit 0'\"\n";
+    const std::string new_rule = old_rule +
+        "ACTION==\"add|change\", SUBSYSTEM==\"usb\", TEST==\"/run/entry-carplayd-usbown\", "
+        "OWNER:=\"root\", GROUP:=\"root\", MODE:=\"0600\"\n";
+    const std::string wired_body = "wireless=0\nwired=1\nddp_handoff=0\n";
+    REQUIRE(plat::writeFileAtomic(
+        conf_path, reinterpret_cast<const uint8_t*>(wired_body.data()), wired_body.size()));
+    {
+        // alpha.10 rule installed + flag present -> @ok + @info; config line shows the keys.
+        FakeCompatSystemOps ops;
+        ops.existing_paths.insert(cfg.usbcfg_rule_file);
+        ops.existing_paths.insert(cfg.usb_own_file);
+        ops.text_files[cfg.usbcfg_rule_file] = new_rule;
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        const plat::CompatLine* l = findLine(r, "usb_own");
+        REQUIRE(l != NULL);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineOk), static_cast<int>(l->level));
+        CHECK(l->detail.find("0600 root:root") != std::string::npos);
+        CHECK(l->detail.find("usb_own_return=reset") != std::string::npos);
+        REQUIRE(findLine(r, "usb_own_flag") != NULL);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineInfo),
+                 static_cast<int>(findLine(r, "usb_own_flag")->level));
+        const plat::CompatLine* c = findLine(r, "config");
+        REQUIRE(c != NULL);
+        CHECK(c->detail.find("usb_own_isolate=1 usb_own_return=reset") != std::string::npos);
+    }
+    {
+        // Pre-alpha.10 rule (hold only) -> @warn naming the missing ownership rule.
+        FakeCompatSystemOps ops;
+        ops.existing_paths.insert(cfg.usbcfg_rule_file);
+        ops.text_files[cfg.usbcfg_rule_file] = old_rule;
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        const plat::CompatLine* l = findLine(r, "usb_own");
+        REQUIRE(l != NULL);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineWarn), static_cast<int>(l->level));
+        CHECK(l->detail.find("pre-alpha.10") != std::string::npos);
+        CHECK(l->detail.find("--reload-rules") != std::string::npos);
+        CHECK(findLine(r, "usb_own_flag") == NULL);
+        CHECK(!r.hasBlockingFailure());
+    }
+    {
+        // Rule file missing / unreadable -> @warn.
+        FakeCompatSystemOps ops;
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineWarn),
+                 static_cast<int>(findLine(r, "usb_own")->level));
+        CHECK(findLine(r, "usb_own")->detail.find("missing") != std::string::npos);
+        FakeCompatSystemOps ops2;
+        ops2.existing_paths.insert(cfg.usbcfg_rule_file);
+        const plat::CompatReport r2 = plat::runCompatChecks(cfg, &ops2);
+        CHECK(findLine(r2, "usb_own")->detail.find("unreadable") != std::string::npos);
+    }
+    {
+        // usb_own_isolate=0 with ddp_handoff=0 and wired -> @warn; with ddp_handoff=1 -> @info.
+        const std::string off = "wireless=0\nwired=1\nusb_own_isolate=0\nusb_own_return=chmod\n";
+        REQUIRE(plat::writeFileAtomic(conf_path, reinterpret_cast<const uint8_t*>(off.data()),
+                                      off.size()));
+        FakeCompatSystemOps ops;
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineWarn),
+                 static_cast<int>(findLine(r, "usb_own")->level));
+        CHECK(findLine(r, "usb_own")->detail.find("Test A/A2") != std::string::npos);
+        CHECK(findLine(r, "config")->detail.find("usb_own_isolate=0 usb_own_return=chmod") !=
+              std::string::npos);
+        const std::string off_ddp = "wireless=0\nwired=1\nusb_own_isolate=0\nddp_handoff=1\n";
+        REQUIRE(plat::writeFileAtomic(conf_path, reinterpret_cast<const uint8_t*>(off_ddp.data()),
+                                      off_ddp.size()));
+        const plat::CompatReport r2 = plat::runCompatChecks(cfg, &ops);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineInfo),
+                 static_cast<int>(findLine(r2, "usb_own")->level));
+    }
+    {
+        // Wireless only: missing rule is informational.
+        const std::string wl = "wireless=1\nwired=0\n";
+        REQUIRE(plat::writeFileAtomic(conf_path, reinterpret_cast<const uint8_t*>(wl.data()),
+                                      wl.size()));
+        FakeCompatSystemOps ops;
+        const plat::CompatReport r = plat::runCompatChecks(cfg, &ops);
+        CHECK_EQ(static_cast<int>(plat::kCompatLineInfo),
+                 static_cast<int>(findLine(r, "usb_own")->level));
     }
     removeTempDir(dir);
 }

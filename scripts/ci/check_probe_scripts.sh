@@ -590,6 +590,10 @@ cmp -s scripts/deploy/99-ipod_entrycarplay-usbcfg.rules "$HOLD_RULE"
 grep -q '^REMOVE etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules$' \
     "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/manifest.txt"
 grep -q 'TEST=="/run/entry-carplayd-usbcfg-hold"' "$HOLD_RULE"
+# alpha.10 Path A: the same file carries the USB ownership rule (final 0600 root:root).
+grep -q 'TEST=="/run/entry-carplayd-usbown", OWNER:="root", GROUP:="root", MODE:="0600"' "$HOLD_RULE"
+grep -q '^ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="05ac"' "$HOLD_RULE"
+[ "$(grep -c '^[^#]' "$HOLD_RULE")" -eq 2 ]
 [ "$(sha256sum "$FAKE_ROOT/etc/udev/rules.d/99-ipod.rules" | awk '{print $1}')" = "$ORIG_IPOD_HASH" ]
 # udev 206 orders rules by strcmp(basename): the hold rule must sort right after 99-ipod.rules.
 ORDER=$(ls "$FAKE_ROOT/etc/udev/rules.d" | LC_ALL=C sort | grep -n -E '^99-ipod(\.|_)' | tr '\n' ' ')
@@ -613,13 +617,16 @@ printf 'user note\n' > "$FAKE_ROOT/var/local/data/CarPlay/unrelated_user_file.tx
 # 4c. Uninstall dry-run makes ZERO changes
 mkdir -p "$FAKE_ROOT/run"
 printf 'pid=1 stale\n' > "$FAKE_ROOT/run/entry-carplayd-usbcfg-hold"
+printf 'pid=1 stale\n' > "$FAKE_ROOT/run/entry-carplayd-usbown"
 UNDRY_OUT=$(sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAKE_ROOT" --dry-run)
 printf '%s\n' "$UNDRY_OUT" | grep -q '^\[dry-run\]'
 printf '%s\n' "$UNDRY_OUT" | grep -q "rm -f $HOLD_RULE"
 printf '%s\n' "$UNDRY_OUT" | grep -q "rm -f $FAKE_ROOT/run/entry-carplayd-usbcfg-hold"
+printf '%s\n' "$UNDRY_OUT" | grep -q "rm -f $FAKE_ROOT/run/entry-carplayd-usbown"
 printf '%s\n' "$UNDRY_OUT" | grep -q 'skip udevadm reload'
 [ -f "$HOLD_RULE" ]
 [ -f "$FAKE_ROOT/run/entry-carplayd-usbcfg-hold" ]
+[ -f "$FAKE_ROOT/run/entry-carplayd-usbown" ]
 [ -x "$FAKE_ROOT/opt/carplay/carplayd" ]
 [ -e "$FAKE_ROOT/var/local/data/CarPlay/app-guard" ]
 [ -e "$FAKE_ROOT/var/local/data/CarPlay/usb" ]
@@ -630,6 +637,7 @@ sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAK
 [ ! -e "$FAKE_ROOT/opt/carplay" ]
 [ ! -e "$HOLD_RULE" ]
 [ ! -e "$FAKE_ROOT/run/entry-carplayd-usbcfg-hold" ]
+[ ! -e "$FAKE_ROOT/run/entry-carplayd-usbown" ]
 [ "$(sha256sum "$FAKE_ROOT/etc/udev/rules.d/99-ipod.rules" | awk '{print $1}')" = "$ORIG_IPOD_HASH" ]
 [ ! -e "$FAKE_ROOT/opt/hmi/data/ro/Plugins/EntryCarPlay" ]
 [ -e "$FAKE_ROOT/var/local/data/CarPlay/app-guard" ]

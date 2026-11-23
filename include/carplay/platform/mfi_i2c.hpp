@@ -179,6 +179,12 @@ struct I2cMfiStats {
     uint64_t busy_retries;
     uint64_t cert_reads;
     uint64_t sign_ops;
+    // Visit 12 (DDPServer kept alive, /dev/i2c-0 shared): async operations that needed at least
+    // one NACK/busy retry outside the expected "signature in progress" polling, and the errno of
+    // the last such retry (EREMOTEIO 121 = the chip or the bus did not acknowledge).
+    uint64_t contended_ops;
+    uint64_t contention_retries;
+    int last_retry_errno;
     uint8_t last_chip_error;
     std::string last_error;
 
@@ -188,6 +194,9 @@ struct I2cMfiStats {
           busy_retries(0ULL),
           cert_reads(0ULL),
           sign_ops(0ULL),
+          contended_ops(0ULL),
+          contention_retries(0ULL),
+          last_retry_errno(0),
           last_chip_error(0U),
           last_error() {}
 };
@@ -341,6 +350,13 @@ private:
     std::vector<uint8_t> work_cert_;
     std::vector<uint8_t> work_challenge_;
     size_t expected_resp_len_;
+
+    // Per-operation retry accounting (reset when an async operation begins, logged in finishOp).
+    void beginOpAccounting();
+    unsigned op_retries_;
+    int op_last_errno_;
+    uint8_t op_last_reg_;
+    int64_t op_started_ns_;
 };
 
 }  // namespace platform

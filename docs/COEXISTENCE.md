@@ -76,3 +76,19 @@ On the target BMW `HU_ENTRYNAV2` (`/etc/version` `202402191339`), activating nat
    - **Reboot vs Ignition & Persistent Uninstall:** Normal ignition off/on does **not** reboot `HU_ENTRYNAV2`; `systemctl reboot` is required to reload HMI plugins and wipes `/tmp/carplay-stage`, so `install.sh` now stores `uninstall.sh` inside `/var/local/data/CarPlay/.install-backup/uninstall.sh`.
 2. **Default Installation Remains Non-Invasive:** `carplay.conf` still defaults to `wireless=0`, `wired=0`, `detach_usbfs_driver=0`, `ddp_handoff=0`, and `# mfi_i2c=/dev/i2c-0:0x10` commented out. `CARPLAY.service` stays running (zero runtime contention, provides `wlan0` firewall rules).
 3. **Visit 4 Order of Operations:** Test **wired USB + MFi** (`wired=1`, `mfi_i2c=/dev/i2c-0:0x10`, `ddp_handoff=1`, `detach_usbfs_driver=0`) first via `/var/local/data/CarPlay/carplay.conf`, observing `vmostAuxInUSB` coexistence during `0xC0/0x52` CarPlay switch, `0x30..0x3F` cert read, and live session video/audio/input; then test **wireless** (`wireless=1`) once wired is proven. See [docs/CAR_VISIT.md](CAR_VISIT.md).
+
+---
+
+## 5. alpha.10 — Option E: keep DDPServer running, take only the iPhone's USB node (`usb_own_isolate`)
+
+- **Why:**
+  - Stopping DDPServer (`ddp_handoff=1`) loses BMW Bluetooth audio until a reboot and makes ResetMgr reboot the unit ~5.5 min later (Visits 3, 5, 9–11).
+  - Keeping it running worked for 16+ min with 0 resets, and the shared `/dev/i2c-0` MFi probe succeeded (Visit 10).
+  - The only blocker was DDPServer opening and claiming the CarPlay-mode iPhone (usbfs on interface 2).
+- **How:**
+  - carplayd creates `/run/entry-carplayd-usbown` before the `0xC0/0x52` mode switch.
+  - The udev ownership rule gives new Apple USB nodes `0600 root:root`, which non-root DDPServer (`auxmms`, no capabilities) cannot open.
+  - The flag is removed and the phone handed back (BMW permissions restored + one `USBDEVFS_RESET`) when CarPlay stops.
+  - Details: [UDEV_USBCFG_HOLD.md](UDEV_USBCFG_HOLD.md) §8 and [CONNECTIVITY.md](CONNECTIVITY.md) "Wired coexistence with DDPServer".
+- **Status:** implemented, host-tested, not yet verified on the car (Visit 12, `CAR_VISIT.md` §21).
+- **Rollback:** `usb_own_isolate=0` restores BMW's node permissions. Wired CarPlay then needs `ddp_handoff=1` again.

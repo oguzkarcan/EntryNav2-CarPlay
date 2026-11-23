@@ -20,6 +20,10 @@
 #include "test_support.hpp"
 
 #include <string.h>
+#ifndef _WIN32
+#include <stdlib.h>
+#include <unistd.h>
+#endif
 
 #include <string>
 #include <vector>
@@ -1320,6 +1324,7 @@ public:
         uinfo.vendor_id = carplay::usb::kAppleVendorId;
         uinfo.product_id = 0x12a8U;
         uinfo.configuration_value = 2U;
+        uinfo.dev_path = dev_path;
         carplay::usb::DeviceDescriptor ddesc;
         ddesc.id_vendor = carplay::usb::kAppleVendorId;
         ddesc.id_product = 0x12a8U;
@@ -1330,6 +1335,7 @@ public:
     plat::UsbHostListener* listener_;
     int start_calls;
     int stop_calls;
+    std::string dev_path;
 };
 
 TEST_CASE(wiredRetryBackoffScheduleAndConnectivityGiveUp) {
@@ -1465,6 +1471,122 @@ TEST_CASE(wiredRetryBackoffScheduleAndConnectivityGiveUp) {
     CHECK_EQ(5, fail_usb.start_calls);
 
     server.stop();
+}
+
+
+class OwnNodeOps : public plat::UsbNodeOps {
+public:
+    OwnNodeOps() : resets(0), restores(0) {}
+    virtual plat::UsbNodeStat statNode(const std::string& path) {
+        plat::UsbNodeStat st;
+        if (path != node) {
+            st.err = 2;
+            return st;
+        }
+        st.ok = true;
+        st.mode = 0600U;
+        return st;
+    }
+    virtual bool restoreNode(const std::string&, unsigned, unsigned, unsigned, std::string&) {
+        ++restores;
+        return true;
+    }
+    virtual bool resetNode(const std::string&, std::string&) {
+        ++resets;
+        return true;
+    }
+    std::string node;
+    int resets;
+    int restores;
+};
+
+TEST_CASE(wiredUsbOwnFlagSurvivesRetriesAndIsReleasedOnGiveUpAndStop) {
+#ifndef _WIN32
+    char tmpl[] = "/tmp/carplay_conn_own_XXXXXX";
+    char* root = mkdtemp(tmpl);
+    REQUIRE(root != NULL);
+    const std::string flag = std::string(root) + "/entry-carplayd-usbown";
+
+    g_fake_now_ns = 200000000000LL;
+    plat::Reactor reactor(&fakeClockNs);
+    REQUIRE(reactor.init());
+    plat::OsRandomSource rng;
+    pairing::Identity id;
+    REQUIRE(pairing::generateIdentity(rng, id));
+    pairing::InMemoryPairingStore store;
+    info::AirPlayConfig ap_cfg = info::bmwEntryNav2_800x480(false);
+    NoopSessionListener sl;
+    NoopMediaHandler mh;
+    plat::SessionServerConfig scfg;
+    scfg.control_port = 0U;
+    plat::SessionServer server(reactor, ap_cfg, id, store, rng, sl, mh, NULL, scfg);
+    REQUIRE(server.start(plat::Address::ipv4Loopback(0U)));
+
+    plat::CarPlayConnectivity conn(reactor, rng);
+    RecordingConnListener cl;
+    AlwaysFailControlUsbHost fail_usb;
+    fail_usb.dev_path = "/dev/bus/usb/003/007";
+    FakeGateTapPort fake_tap;
+    OwnNodeOps ops;
+    ops.node = fail_usb.dev_path;
+    conn.setListener(&cl);
+    conn.setUsbHostForTest(&fail_usb);
+    conn.setTapPortForTest(&fake_tap);
+    conn.setUsbNodeOpsForTest(&ops);
+
+    plat::CarPlayConnectivityConfig ccfg;
+    ccfg.enable_wired = true;
+    ccfg.iap2_tick_interval_ms = 0;
+    ccfg.wired_failure_retry_ms = 1000;
+    ccfg.wired_failure_retry_max_ms = 1000;
+    ccfg.wired_failure_max_attempts = 2U;
+    ccfg.usb_own_flag_path = flag;
+    ccfg.usb_own_return = plat::kUsbOwnReturnReset;
+
+    REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+    CHECK(conn.usbOwnIsolation().enabled());
+    CHECK(access(flag.c_str(), F_OK) != 0);  // nothing before a device
+
+    // Attempt 1: the phone arrives in CarPlay mode; the flag is taken before SET_CONFIGURATION,
+    // the NCM setup fails, the bridge stops for the retry and the flag stays.
+    fail_usb.triggerFakeNcmArrival();
+    CHECK_EQ(1, fail_usb.stop_calls);
+    CHECK(!conn.wiredGaveUp());
+    CHECK(access(flag.c_str(), F_OK) == 0);
+    CHECK(conn.usbOwnIsolation().held());
+    CHECK_EQ(0, ops.resets);
+
+    // Attempt 2 fails -> give up -> flag removed and the iPhone handed back (one reset).
+    g_fake_now_ns += 1000LL * 1000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(2, fail_usb.start_calls);
+    fail_usb.triggerFakeNcmArrival();
+    CHECK(conn.wiredGaveUp());
+    CHECK(access(flag.c_str(), F_OK) != 0);
+    CHECK(!conn.usbOwnIsolation().held());
+    CHECK_EQ(1, ops.resets);
+
+    // A new start re-arms it; stop() (STOP / SIGTERM / daemon exit) releases it again.
+    conn.stop();
+    REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+    fail_usb.triggerFakeNcmArrival();
+    CHECK(access(flag.c_str(), F_OK) == 0);
+    conn.stop();
+    CHECK(access(flag.c_str(), F_OK) != 0);
+    CHECK_EQ(2, ops.resets);
+
+    // Disabled (usb_own_isolate=0): never created.
+    ccfg.usb_own_flag_path.clear();
+    REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+    CHECK(!conn.usbOwnIsolation().enabled());
+    fail_usb.triggerFakeNcmArrival();
+    CHECK(access(flag.c_str(), F_OK) != 0);
+    conn.stop();
+    CHECK_EQ(2, ops.resets);
+
+    server.stop();
+    rmdir(root);
+#endif
 }
 
 TEST_CASE(wiredUsbErrorsDoNotClobberActiveWirelessSession) {

@@ -61,6 +61,7 @@ FILES_DIR="$BACKUP_DIR/files"
 DATA_DIR="$R/var/local/data/CarPlay"
 UDEV_RULE_REL="etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules"
 USBCFG_HOLD_FLAG="$R/run/entry-carplayd-usbcfg-hold"
+USB_OWN_FLAG="$R/run/entry-carplayd-usbown"
 UDEV_RULE_REMOVED=0
 
 # Runtime files created by carplayd / libEntryCarPlay.so in /var/local/data/CarPlay
@@ -232,6 +233,11 @@ fi
 if [ -e "$USBCFG_HOLD_FLAG" ]; then
     log_act "rm -f $USBCFG_HOLD_FLAG"
     [ "$DRY_RUN" -eq 1 ] || rm -f "$USBCFG_HOLD_FLAG"
+fi
+# alpha.10 USB ownership flag (udev 0600 root:root rule for new Apple USB nodes).
+if [ -e "$USB_OWN_FLAG" ]; then
+    log_act "rm -f $USB_OWN_FLAG"
+    [ "$DRY_RUN" -eq 1 ] || rm -f "$USB_OWN_FLAG"
 fi
 
 # Wired CarPlay netfilter hole: carplayd removes its ENTRYCARPLAY_IN/OUT chains (and the single

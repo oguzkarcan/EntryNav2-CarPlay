@@ -29,6 +29,7 @@
 #include "carplay/cdc_ncm.hpp"
 #include "carplay/platform/reactor.hpp"
 #include "carplay/platform/usb_config_hold.hpp"
+#include "carplay/platform/usb_own_isolate.hpp"
 #include "carplay/platform/tap_iface.hpp"
 #include "carplay/platform/usb_host.hpp"
 #include "carplay/platform/wired_usbmux_session.hpp"
@@ -220,6 +221,9 @@ public:
     const usb::CarPlayUsbSelection& selection() const { return selection_; }
     const ncm::NtbParameters& ntbParameters() const { return ntb_params_; }
     bool usbConfigHoldHeld() const { return usbcfg_hold_.held(); }
+    /// Visit 12 Path A: USB ownership isolation owned by the caller (CarPlayConnectivity), so the
+    /// flag survives the bridge stop/start of wired retries. NULL = disabled.
+    void setUsbOwnIsolation(UsbOwnIsolation* own) { usb_own_ = own; }
     bool hasDeviceNcmMac() const { return has_device_ncm_mac_; }
     bool ncmLinkOpen() const { return ncm_link_open_; }
     /// Last NETWORK_CONNECTION value: -1 = none received, 0 = disconnected, 1 = connected.
@@ -230,7 +234,7 @@ public:
     bool writeIap2(const uint8_t* data, size_t len);
 
     /// Explicitly issues the Apple vendor control request to switch the device into CarPlay mode.
-    bool sendCarPlayModeSwitch();
+    bool sendCarPlayModeSwitch(const UsbDeviceInfo& info);
 
     void setLockdownCryptoForTest(lockdown::LockdownCryptoProvider* provider);
     void setLockdownTlsFactoryForTest(WiredUsbmuxSession::TlsSessionFactoryFn fn, void* ctx);
@@ -371,6 +375,7 @@ private:
 
     size_t consecutive_urb_errors_;
     UsbConfigHold usbcfg_hold_;
+    UsbOwnIsolation* usb_own_;
 };
 
 }  // namespace platform

@@ -6,8 +6,9 @@
 #   * /opt/hmi/data/ro/Plugins/EntryCarPlay/ (HMI plugin, manifest, XML, resource zips)
 #   * /var/local/data/CarPlay/carplay.conf (safe defaults: wireless=0, wired=0)
 #   * Optional systemd unit if --with-systemd is passed or <root>/etc/systemd/system exists
-#   * /etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules (USB configuration hold for wired
-#     CarPlay; inert unless carplayd creates /run/entry-carplayd-usbcfg-hold), then
+#   * /etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules (USB configuration hold and, since
+#     alpha.10, USB ownership for wired CarPlay; inert unless carplayd creates
+#     /run/entry-carplayd-usbcfg-hold or /run/entry-carplayd-usbown), then
 #     `udevadm control --reload-rules` (non-fatal). BMW's 99-ipod.rules is never modified.
 #
 # Backs up every modified pre-existing file byte-for-byte (with mode) and records all

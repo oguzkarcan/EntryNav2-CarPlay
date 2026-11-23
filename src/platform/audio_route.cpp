@@ -217,8 +217,47 @@ bool AudioRouteExchange::onMessage(const VmostMsgView& v) {
         ++processing;
     } else if (v.op == kMostOpResultAck || v.op == kMostOpError || v.op == kMostOpErrorAck) {
         answer = static_cast<int>(v.op);
+        size_t n = v.len;
+        if (n > kMaxAnswerBytes) {
+            n = kMaxAnswerBytes;
+        }
+        answer_data.assign(v.data, v.data + n);
     }
     return true;
+}
+
+std::string formatAudioRouteErrorReply(const uint8_t* data, size_t len) {
+    std::string out("payload ");
+    if (data == NULL || len == 0U) {
+        out += "(empty)";
+        return out;
+    }
+    char b[8];
+    for (size_t i = 0; i < len; ++i) {
+        snprintf(b, sizeof(b), "%02x", static_cast<unsigned>(data[i]));
+        out += b;
+    }
+    if (len < 3U) {
+        out += " (too short for [SenderHandle u16][ErrorCode u8])";
+        return out;
+    }
+    char head[96];
+    const uint8_t code = data[2];
+    const char* name = mostErrorCodeName(code);
+    snprintf(head, sizeof(head), " (SenderHandle 0x%02x%02x; ErrorCode 0x%02x %s; ErrorInfo ",
+             static_cast<unsigned>(data[0]), static_cast<unsigned>(data[1]),
+             static_cast<unsigned>(code), name != NULL ? name : "unknown");
+    out += head;
+    if (len == 3U) {
+        out += "none";
+    } else {
+        for (size_t i = 3; i < len; ++i) {
+            snprintf(b, sizeof(b), "%02x", static_cast<unsigned>(data[i]));
+            out += b;
+        }
+    }
+    out += ")";
+    return out;
 }
 
 AudioRouteResult runAudioRouteExchange(VmostClient& client,
@@ -306,12 +345,21 @@ AudioRouteResult runAudioRouteExchange(VmostClient& client,
         return kAudioRouteGranted;
     }
     if (x.done()) {
-        appendLine(log_out, "route 0x%x: refused by the car (OpType 0x%x) after %u ms (%u ProcessingAck)",
-                   static_cast<unsigned>(route), static_cast<unsigned>(x.answer), elapsed, x.processing);
+        const char* op_name = x.answer == static_cast<int>(kMostOpErrorAck) ? "ErrorAck"
+                              : x.answer == static_cast<int>(kMostOpError)  ? "Error"
+                                                                             : "?";
+        appendLine(log_out, "route 0x%x: refused by the car (OpType 0x%x %s) after %u ms (%u ProcessingAck)",
+                   static_cast<unsigned>(route), static_cast<unsigned>(x.answer), op_name, elapsed,
+                   x.processing);
+        const std::string detail = formatAudioRouteErrorReply(
+            x.answer_data.empty() ? NULL : &x.answer_data[0], x.answer_data.size());
+        appendLine(log_out, "route 0x%x: %s %s", static_cast<unsigned>(route), op_name,
+                   detail.c_str());
         return kAudioRouteRefused;
     }
-    appendLine(log_out, "route 0x%x: no final answer after %u ms (%u ProcessingAck)",
-               static_cast<unsigned>(route), elapsed, x.processing);
+    appendLine(log_out, "route 0x%x: no final answer after %u ms (%u ProcessingAck, %u unrelated "
+               "vMOST messages received)",
+               static_cast<unsigned>(route), elapsed, x.processing, x.ignored);
     return kAudioRouteNoAnswer;
 #endif
 }

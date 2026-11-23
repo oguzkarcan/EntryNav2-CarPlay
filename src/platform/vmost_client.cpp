@@ -74,6 +74,27 @@ void setVmostForTest(const char* socket_path, const char* library_path) {
     g_test_library = library_path != NULL ? library_path : "";
 }
 
+const char* mostErrorCodeName(uint8_t code) {
+    // MOST Specification, "Error codes" of the Error / ErrorAck OpTypes.
+    switch (code) {
+    case 0x01U: return "FBlockID not available";
+    case 0x02U: return "InstID not available";
+    case 0x03U: return "FktID not available";
+    case 0x04U: return "OPType not available";
+    case 0x05U: return "invalid length";
+    case 0x06U: return "parameter wrong/out of range";
+    case 0x07U: return "parameter not available";
+    case 0x0BU: return "device malfunction";
+    case 0x0CU: return "segmentation error";
+    case 0x20U: return "function specific";
+    case 0x40U: return "busy";
+    case 0x41U: return "not available";
+    case 0x42U: return "processing error";
+    case 0x43U: return "method aborted";
+    default: return NULL;
+    }
+}
+
 bool parseVmostMsg(const void* msg, VmostMsgView& out) {
     if (msg == NULL) {
         return false;

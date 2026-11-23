@@ -76,7 +76,8 @@ bool isOtherLiveCarplayd(long pid) {
 
 }  // namespace
 
-UsbConfigHold::UsbConfigHold(const std::string& path) : path_(path), held_(false) {}
+UsbConfigHold::UsbConfigHold(const std::string& path, const char* tag)
+    : path_(path), tag_(tag != NULL ? tag : kTag), held_(false) {}
 
 UsbConfigHold::~UsbConfigHold() { release("daemon exit"); }
 
@@ -100,13 +101,13 @@ bool UsbConfigHold::acquire(const std::string& detail) {
     text += '\n';
     if (!writeFileAtomic(path_, reinterpret_cast<const uint8_t*>(text.data()), text.size())) {
         const int err = errno;
-        CARPLAY_LOG_WARN(kTag,
+        CARPLAY_LOG_WARN(tag_,
                          "cannot create hold flag %s (%s); BMW 99-ipod.rules may revert the USB "
                          "configuration",
                          path_.c_str(), std::strerror(err));
         return false;
     }
-    CARPLAY_LOG_INFO(kTag, "%s hold flag %s (%s)", held_ ? "refreshed" : "created", path_.c_str(),
+    CARPLAY_LOG_INFO(tag_, "%s hold flag %s (%s)", held_ ? "refreshed" : "created", path_.c_str(),
                      detail.c_str());
     held_ = true;
     return true;
@@ -118,32 +119,33 @@ void UsbConfigHold::release(const char* reason) {
     }
     held_ = false;
     if (removeFile(path_)) {
-        CARPLAY_LOG_INFO(kTag, "removed hold flag %s (%s)", path_.c_str(),
+        CARPLAY_LOG_INFO(tag_, "removed hold flag %s (%s)", path_.c_str(),
                          reason != NULL ? reason : "release");
     } else {
         const int err = errno;
-        CARPLAY_LOG_WARN(kTag, "cannot remove hold flag %s (%s): %s", path_.c_str(),
+        CARPLAY_LOG_WARN(tag_, "cannot remove hold flag %s (%s): %s", path_.c_str(),
                          reason != NULL ? reason : "release", std::strerror(err));
     }
 }
 
-bool UsbConfigHold::removeStale(const std::string& path, const char* who) {
+bool UsbConfigHold::removeStale(const std::string& path, const char* who, const char* tag) {
+    const char* const log_tag = tag != NULL ? tag : kTag;
     if (path.empty() || !pathExists(path)) {
         return false;
     }
     const long owner = flagOwnerPid(path);
     if (isOtherLiveCarplayd(owner)) {
-        CARPLAY_LOG_WARN(kTag, "hold flag %s belongs to live carplayd pid %ld; leaving it (%s)",
+        CARPLAY_LOG_WARN(log_tag, "hold flag %s belongs to live carplayd pid %ld; leaving it (%s)",
                          path.c_str(), owner, who != NULL ? who : "startup");
         return false;
     }
     if (removeFile(path)) {
-        CARPLAY_LOG_WARN(kTag, "removed stale hold flag %s (%s; previous carplayd did not clean up)",
+        CARPLAY_LOG_WARN(log_tag, "removed stale hold flag %s (%s; previous carplayd did not clean up)",
                          path.c_str(), who != NULL ? who : "startup");
         return true;
     }
     const int err = errno;
-    CARPLAY_LOG_WARN(kTag, "cannot remove stale hold flag %s (%s): %s", path.c_str(),
+    CARPLAY_LOG_WARN(log_tag, "cannot remove stale hold flag %s (%s): %s", path.c_str(),
                      who != NULL ? who : "startup", std::strerror(err));
     return false;
 }

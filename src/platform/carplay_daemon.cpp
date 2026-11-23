@@ -174,7 +174,9 @@ bool CarPlayDaemon::start() {
     airplay_config_.disable_audio_output = config_.audio_over_bluetooth;
     if (config_.audio_over_bluetooth) {
         CARPLAY_LOG_INFO("audio", "audio route: audio_output=bluetooth: CarPlay audio not offered; "
-                         "the iPhone keeps audio on Bluetooth (BMW BT source)%s",
+                         "the iPhone keeps audio on Bluetooth (BMW BT source; the wired iAP2 "
+                         "identification declares no BluetoothTransportComponent, so iOS does not "
+                         "tie BMW's A2DP link to this CarPlay accessory)%s",
                          (config_.ddp_handoff_config.enabled && config_.mfi_i2c_config.enabled)
                              ? "; WARNING: ddp_handoff=1 stops DDPServer, which ends BMW Bluetooth "
                                "audio until a reboot"

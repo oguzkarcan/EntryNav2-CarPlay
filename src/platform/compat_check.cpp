@@ -616,6 +616,17 @@ bool PosixCompatSystemOps::isExecutableFile(const std::string& path) {
 #endif
 }
 
+bool PosixCompatSystemOps::readTextFile(const std::string& path, size_t max_bytes,
+                                        std::string& out) {
+    out.clear();
+    std::vector<uint8_t> raw;
+    if (readFileBounded(path, max_bytes, raw) != kFileReadOk) {
+        return false;
+    }
+    out.assign(raw.begin(), raw.end());
+    return true;
+}
+
 bool PosixCompatSystemOps::readFirewallRules(const std::string& binary, std::string& rules_out,
                                              std::string& error_out) {
     rules_out.clear();
@@ -905,6 +916,8 @@ CompatReport runCompatChecks(const CompatCheckConfig& config, CompatSystemOps* o
                 << " detach_usbfs=" << (file_cfg.detach_usbfs_driver ? "1" : "0")
                 << " usb_sysfs_cfg=" << (file_cfg.usb_sysfs_config_fallback ? "1" : "0")
                 << " ddp_handoff=" << (file_cfg.ddp_handoff ? "1" : "0")
+                << " usb_own_isolate=" << (file_cfg.usb_own_isolate ? "1" : "0")
+                << " usb_own_return=" << usbOwnReturnName(file_cfg.usb_own_return)
                 << " wired_firewall=" << (file_cfg.wired_firewall ? "1" : "0")
                 << " ncm_class_requests=" << (file_cfg.wired_ncm_class_requests ? "1" : "0")
                 << " ncm_device_mac=" << (file_cfg.wired_ncm_device_mac ? "1" : "0")
@@ -1125,6 +1138,54 @@ CompatReport runCompatChecks(const CompatCheckConfig& config, CompatSystemOps* o
             report.add(kCompatLineInfo, "udev_usbcfg_hold",
                        config.usbcfg_hold_file +
                            " present (a wired session is active, or a stale flag from a crashed "
+                           "carplayd; it is removed at the next carplayd start)");
+        }
+    }
+
+    // 6b2. alpha.10 Path A: the same rule file must also carry the USB ownership rule (new Apple
+    //      USB nodes 0600 root:root while the ownership flag exists), or DDPServer opens and
+    //      claims the CarPlay-mode iPhone when DDPServer is left running (ddp_handoff=0).
+    {
+        const bool wired_wanted = usb_mode || file_cfg.wired;
+        const CompatLineLevel missing_level = wired_wanted ? kCompatLineWarn : kCompatLineInfo;
+        std::string rule;
+        const bool readable = ops.readTextFile(config.usbcfg_rule_file, 16384U, rule);
+        const bool has_own_rule = readable && rule.find(usb_own::kRuleMarker) != std::string::npos &&
+                                  rule.find("MODE:=\"0600\"") != std::string::npos;
+        if (!file_cfg.usb_own_isolate) {
+            report.add(wired_wanted && !file_cfg.ddp_handoff ? kCompatLineWarn : kCompatLineInfo,
+                       "usb_own",
+                       std::string("usb_own_isolate=0 in carplay.conf: new Apple USB nodes keep "
+                                   "BMW's permissions") +
+                           (file_cfg.ddp_handoff
+                                ? std::string(" (ddp_handoff=1 stops DDPServer instead)")
+                                : std::string("; with ddp_handoff=0 DDPServer claims the iPhone "
+                                              "and wired CarPlay fails (Visit 10 Test A/A2)")));
+        } else if (has_own_rule) {
+            report.add(kCompatLineOk, "usb_own",
+                       config.usbcfg_rule_file + " has the ownership rule (Apple USB nodes "
+                       "0600 root:root while " + config.usb_own_file + " exists; usb_own_return=" +
+                           usbOwnReturnName(file_cfg.usb_own_return) + ")");
+        } else if (!ops.pathExists(config.usbcfg_rule_file)) {
+            report.add(missing_level, "usb_own",
+                       config.usbcfg_rule_file + " missing: carplayd creates " +
+                           config.usb_own_file + " but nothing makes the iPhone's node 0600; "
+                           "install the alpha.10 rule and run `udevadm control --reload-rules`");
+        } else if (!readable) {
+            report.add(missing_level, "usb_own",
+                       config.usbcfg_rule_file + " unreadable: cannot verify the " +
+                           usb_own::kRuleMarker + " ownership rule");
+        } else {
+            report.add(missing_level, "usb_own",
+                       config.usbcfg_rule_file + " has no " + usb_own::kRuleMarker +
+                           " ownership rule (pre-alpha.10 file): install the alpha.10 rule and run "
+                           "`udevadm control --reload-rules`, or DDPServer keeps claiming the "
+                           "iPhone while ddp_handoff=0");
+        }
+        if (ops.pathExists(config.usb_own_file)) {
+            report.add(kCompatLineInfo, "usb_own_flag",
+                       config.usb_own_file +
+                           " present (wired CarPlay owns the iPhone, or a stale flag from a crashed "
                            "carplayd; it is removed at the next carplayd start)");
         }
     }

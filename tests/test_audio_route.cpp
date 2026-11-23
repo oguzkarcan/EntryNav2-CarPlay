@@ -50,6 +50,7 @@ struct FakeReply {
     uint16_t fkt;
     uint32_t op;
     bool echo_handle;  // payload = handle of the sent request (else 0xBEEF)
+    std::vector<uint8_t> tail;  // bytes after the handle (ErrorCode + ErrorInfo for errors)
 };
 
 struct FakeVmost {
@@ -118,12 +119,16 @@ int fakeProcess() {
     // Callback layout: +0 addr, +2 fblock, +3 inst, +4 fkt, +8 op, +12 len, +16 data pointer.
     uint8_t msg[48];
     memset(msg, 0, sizeof(msg));
-    uint8_t payload[2];
+    uint8_t payload[40];
     const uint16_t h = r.echo_handle ? g_fake.sent_handle : 0xBEEFU;
     payload[0] = static_cast<uint8_t>(h >> 8);
     payload[1] = static_cast<uint8_t>(h & 0xFFU);
+    size_t n = 2U;
+    for (size_t i = 0; i < r.tail.size() && n < sizeof(payload); ++i) {
+        payload[n++] = r.tail[i];
+    }
     const uint16_t addr = 0x0100U;
-    const uint16_t len = 2U;
+    const uint16_t len = static_cast<uint16_t>(n);
     const uint8_t* dp = payload;
     memcpy(msg + 0, &addr, 2);
     msg[2] = r.fblock;
@@ -173,6 +178,12 @@ FakeReply reply(uint16_t fkt, uint32_t op, bool echo = true, uint8_t fblock = 0x
     r.fkt = fkt;
     r.op = op;
     r.echo_handle = echo;
+    return r;
+}
+
+FakeReply errorReply(uint16_t fkt, uint32_t op, const char* tail_hex) {
+    FakeReply r = reply(fkt, op);
+    r.tail = test_support::hexToBytes(tail_hex);
     return r;
 }
 
@@ -301,11 +312,11 @@ TEST_CASE(exchangeMatchesFblockFunctionAndHandle) {
 
     plat::AudioRouteExchange e9(false, 0xA542U);
     CHECK_EQ(0x054U, static_cast<unsigned>(e9.fkt));
-    e9.onMessage(view(0x03, 0x00, 0x054, plat::kMostOpError, ours, 2));
+    e9.onMessage(view(0x03, 0x00, 0x054, plat::kMostOpErrorAck, ours, 2));
     CHECK(e9.done());
     CHECK(!e9.granted());
     plat::AudioRouteExchange ef(false, 0xA542U);
-    ef.onMessage(view(0x03, 0x00, 0x054, plat::kMostOpErrorAck, ours, 2));
+    ef.onMessage(view(0x03, 0x00, 0x054, plat::kMostOpError, ours, 2));
     CHECK(ef.done());
     CHECK(!ef.granted());
 }
@@ -344,10 +355,10 @@ TEST_CASE(inProcessExchangeAgainstFakeVmostClient) {
         CHECK(log.find("ResultAck") != std::string::npos);
         CHECK(log.find("2 ProcessingAck") != std::string::npos);
     }
-    // Refused (Error 0x9) on remove 0x31A.
+    // Refused (ErrorAck 0x9) on remove 0x31A.
     {
         g_fake.reset();
-        g_fake.replies.push_back(reply(0x054, plat::kMostOpError));
+        g_fake.replies.push_back(reply(0x054, plat::kMostOpErrorAck));
         plat::VmostClient client;
         client.setApiOverride(&api);
         std::string log;
@@ -446,6 +457,59 @@ TEST_CASE(helperMainExitCodes) {
     close(g_fake.fd_pipe[1]);
 }
 
+TEST_CASE(errorAckPayloadIsLoggedRaw) {
+    // Visit 11: 0x315 build answered OpType 0x9 in 24 ms; alpha.10 logs the raw payload.
+    g_fake.reset();
+    REQUIRE(pipe(g_fake.fd_pipe) == 0);
+    REQUIRE(write(g_fake.fd_pipe[1], "x", 1) == 1);
+    const plat::VmostApi api = fakeApi();
+    {
+        g_fake.replies.push_back(errorReply(0x053, plat::kMostOpErrorAck, "410315"));
+        plat::VmostClient client;
+        client.setApiOverride(&api);
+        std::string log;
+        const plat::AudioRouteResult r =
+            plat::runAudioRouteExchange(client, true, plat::kAudioRouteMedia, 0xA5A0U, 2000U, log);
+        CHECK_EQ(static_cast<int>(plat::kAudioRouteRefused), static_cast<int>(r));
+        CHECK(log.find("OpType 0x9 ErrorAck") != std::string::npos);
+        CHECK(log.find("payload a5a0410315") != std::string::npos);
+        CHECK(log.find("SenderHandle 0xa5a0") != std::string::npos);
+        CHECK(log.find("ErrorCode 0x41 not available") != std::string::npos);
+        CHECK(log.find("ErrorInfo 0315") != std::string::npos);
+    }
+    {
+        g_fake.reset();
+        g_fake.replies.push_back(errorReply(0x054, plat::kMostOpError, "06"));
+        plat::VmostClient client;
+        client.setApiOverride(&api);
+        std::string log;
+        plat::runAudioRouteExchange(client, false, plat::kAudioRouteAlt, 0xA501U, 2000U, log);
+        CHECK(log.find("OpType 0xf Error") != std::string::npos);
+        CHECK(log.find("ErrorCode 0x06 parameter wrong/out of range; ErrorInfo none") != std::string::npos);
+    }
+    close(g_fake.fd_pipe[0]);
+    close(g_fake.fd_pipe[1]);
+}
+#endif
+
+TEST_CASE(formatErrorReplyDecodesMostErrorCodes) {
+    const std::vector<uint8_t> p = test_support::hexToBytes("c30140ff");
+    CHECK_EQ(std::string("payload c30140ff (SenderHandle 0xc301; ErrorCode 0x40 busy; ErrorInfo ff)"),
+             plat::formatAudioRouteErrorReply(&p[0], p.size()));
+    const std::vector<uint8_t> unk = test_support::hexToBytes("a50199");
+    CHECK(plat::formatAudioRouteErrorReply(&unk[0], unk.size()).find("ErrorCode 0x99 unknown") !=
+          std::string::npos);
+    const std::vector<uint8_t> shortp = test_support::hexToBytes("a501");
+    CHECK(plat::formatAudioRouteErrorReply(&shortp[0], shortp.size()).find("too short") !=
+          std::string::npos);
+    CHECK_EQ(std::string("payload (empty)"), plat::formatAudioRouteErrorReply(NULL, 0U));
+    CHECK_EQ(0x9U, plat::kMostOpErrorAck);
+    CHECK_EQ(0xFU, plat::kMostOpError);
+    CHECK(plat::mostErrorCodeName(0x41U) != NULL);
+    CHECK(plat::mostErrorCodeName(0x00U) == NULL);
+}
+
+#ifndef _WIN32
 TEST_CASE(subprocessRunnerMapsHelperExitCodes) {
     CHECK_EQ(static_cast<int>(plat::kAudioRouteGranted),
              static_cast<int>(plat::SubprocessAudioRouteRunner::resultForExit(0)));

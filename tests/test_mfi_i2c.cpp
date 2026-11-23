@@ -71,6 +71,7 @@ public:
     bool override_resp_len;
 
     int initial_nacks;
+    int nack_errno;  // errno reported with initial_nacks (EREMOTEIO 121 on the car)
     int initial_busys;
     int fail_second_half_read_nacks;
     int auth_pending_polls;
@@ -108,6 +109,7 @@ public:
           resp_len_override(0U),
           override_resp_len(false),
           initial_nacks(0),
+          nack_errno(0),
           initial_busys(0),
           fail_second_half_read_nacks(0),
           auth_pending_polls(2),
@@ -170,7 +172,6 @@ public:
                                      uint8_t* rx_data,
                                      size_t rx_len,
                                      int* sys_errno_out) {
-        (void)sys_errno_out;
         ++transfer_calls;
         if (!open_state_) {
             return plat::kI2cInvalidArg;
@@ -189,6 +190,7 @@ public:
         }
         if (initial_nacks > 0) {
             --initial_nacks;
+            if (sys_errno_out != NULL) *sys_errno_out = nack_errno;
             return plat::kI2cNack;
         }
 
@@ -920,6 +922,54 @@ TEST_CASE(nackBusyReselectAndErrorCases) {
         CHECK(!auth_cb.sign_ok);
         CHECK_EQ(0x19U, static_cast<unsigned>(provider.stats().last_chip_error));
     }
+}
+
+TEST_CASE(sharedBusEremoteioRetriesAreCountedAndLogged) {
+    // Visit 12 (ddp_handoff=0): DDPServer keeps /dev/i2c-0 open and its own BT iAP2 traffic can
+    // make our transactions NACK with EREMOTEIO (121). Those count as contention; NACKs while
+    // polling the "signature in progress" status register do not.
+    resetFakeClock();
+    plat::Reactor reactor(&fakeClockNs);
+    REQUIRE(reactor.init());
+
+    FakeMfiChipBackend chip;
+    chip.initial_nacks = 3;
+    chip.nack_errno = 121;
+    chip.auth_pending_nacks = 0;
+    plat::MfiI2cConfig cfg;
+    cfg.enabled = true;
+    cfg.device_path = "/dev/fake-i2c-0";
+    cfg.address7 = 0x10U;
+    cfg.cache_certificate = false;
+
+    plat::I2cMfiAuthProvider provider(reactor, cfg, &chip);
+    RecordingProbeCallback probe_cb;
+    REQUIRE(provider.start(&probe_cb));
+    driveReactor(reactor, 80, 20);
+    CHECK(probe_cb.ok);
+    CHECK_EQ(1ULL, provider.stats().contended_ops);
+    CHECK_EQ(3ULL, provider.stats().contention_retries);
+    CHECK_EQ(121, provider.stats().last_retry_errno);
+
+    // Signing with only the expected status-poll NACKs: no new contended operation.
+    chip.auth_pending_nacks = 3;
+    RecordingAuthCallback auth_cb;
+    Bytes challenge(20U, 0x5aU);
+    REQUIRE(provider.beginSignChallenge(&challenge[0], challenge.size(), auth_cb) != 0ULL);
+    driveReactor(reactor, 60, 10);
+    CHECK_EQ(1, auth_cb.sign_calls);
+    CHECK(auth_cb.sign_ok);
+    CHECK_EQ(1ULL, provider.stats().contended_ops);
+    CHECK_EQ(3ULL, provider.stats().contention_retries);
+
+    // A contended signature (NACKs on the challenge writes) is counted again and still succeeds.
+    chip.initial_nacks = 2;
+    RecordingAuthCallback auth_cb2;
+    REQUIRE(provider.beginSignChallenge(&challenge[0], challenge.size(), auth_cb2) != 0ULL);
+    driveReactor(reactor, 60, 10);
+    CHECK(auth_cb2.sign_ok);
+    CHECK_EQ(2ULL, provider.stats().contended_ops);
+    CHECK_EQ(5ULL, provider.stats().contention_retries);
 }
 
 TEST_CASE(iap2AsyncMfiHandshakeAndCancel) {
