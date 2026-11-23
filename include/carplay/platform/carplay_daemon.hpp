@@ -222,6 +222,7 @@ public:
     // ---- session::SessionListener (Reactor thread) ----
     virtual void onSessionActive(session::Session& session);
     virtual void onSessionEnded(session::Session& session);
+    virtual void onDebugLog(const std::string& message);
     virtual void onDeviceInfo(session::Session& session, const session::DeviceInfo& info);
     virtual void onHostUiRequested(session::Session& session);
     virtual void onCommand(session::Session& session,

@@ -139,7 +139,8 @@ public:
     /// Replaces the AirPlay/MFi auth provider before connectivity/sessions begin.
     void setAuthProvider(session::AuthProvider* auth) { auth_ = auth; }
 
-    void closeActiveSession();
+    /// `reason` is logged (WARN) when it actually closes a live session (visit 9b).
+    void closeActiveSession(const char* reason = "external request");
 
     /// Enables or disables Wi-Fi video QoS (IP_TOS / IPV6_TCLASS = 0x80) for subsequent
     /// control/event TCP accepts and delegates the setting to the attached MediaEngine.

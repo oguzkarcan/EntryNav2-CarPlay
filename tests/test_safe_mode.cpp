@@ -1,3 +1,4 @@
+#include "carplay/platform/log.hpp"
 #include "test_support.hpp"
 
 #include <stdio.h>
@@ -377,6 +378,30 @@ TEST_CASE(parsesDdpHandoffAndRestoreKeys) {
         CHECK(err.find("ddp_restore") != std::string::npos);
     }
 
+    removeTempDir(dir);
+}
+
+TEST_CASE(parsesLogLevelKey) {
+    const std::string dir = makeTempDir("safe_mode_loglevel");
+    const std::string conf = plat::joinPath(dir, "carplay.conf");
+    const char* vals[] = {"debug", "info", "warn"};
+    const int expect[] = {3, 2, 1};
+    for (int i = 0; i < 3; ++i) {
+        const std::string txt = std::string("log_level=") + vals[i] + "\n";
+        REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(txt.data()), txt.size()));
+        plat::DaemonFileConfig fcfg;
+        std::string err;
+        REQUIRE(plat::loadDaemonConfigFile(conf, fcfg, err));
+        CHECK_EQ(expect[i], fcfg.log_level);
+    }
+    plat::DaemonFileConfig defaults;
+    CHECK_EQ(static_cast<int>(plat::kLogInfo), defaults.log_level);
+    const std::string bad = "log_level=verbose\n";
+    REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(bad.data()), bad.size()));
+    plat::DaemonFileConfig fcfg;
+    std::string err;
+    CHECK(!plat::loadDaemonConfigFile(conf, fcfg, err));
+    CHECK(err.find("log_level") != std::string::npos);
     removeTempDir(dir);
 }
 

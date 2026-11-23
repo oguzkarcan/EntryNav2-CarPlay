@@ -35,6 +35,7 @@ struct DaemonFileConfig {
     std::string wired_firewall_ip6tables;  // `wired_firewall_ip6tables` absolute path override
     bool wired_ncm_class_requests;    // `wired_ncm_class_requests` (default 1, visit 9)
     bool wired_ncm_device_mac;        // `wired_ncm_device_mac` (default 1, visit 9)
+    int log_level;                    // `log_level` debug|info|warn (default info, visit 9b)
 
     bool has_control_port;
     uint16_t control_port;
@@ -72,6 +73,7 @@ struct DaemonFileConfig {
           wired_firewall_ip6tables(),
           wired_ncm_class_requests(true),
           wired_ncm_device_mac(true),
+          log_level(2),
           has_control_port(false),
           control_port(7000U),
           has_width(false),

@@ -199,6 +199,8 @@ CarPlayConnectivityConfig::CarPlayConnectivityConfig()
       wired_failure_max_attempts(8U),
       start_mdns_on_wireless(true),
       wired_device_identifier_from_mac(true),
+      wired_short_session_ms(10000),
+      wired_max_short_sessions(5U),
       sdp_socket_path("/var/run/sdp") {
     usb_bridge_config.auto_request_carplay_switch = true;
     usb_host_config.detach_kernel_driver = true;
@@ -285,6 +287,8 @@ CarPlayConnectivity::CarPlayConnectivity(Reactor& reactor, pairing::RandomSource
       wired_start_sent_ms_(-1),
       wired_link_opened_ms_(-1),
       wired_start_repeated_(false),
+      wired_session_started_ms_(-1),
+      wired_short_sessions_(0U),
       rejected_concurrent_attempts_(0U),
       failure_teardowns_(0U) {
     memset(wired_tap_mac_, 0, sizeof(wired_tap_mac_));
@@ -457,6 +461,8 @@ bool CarPlayConnectivity::start(SessionServer& server,
     wired_bridge_busy_ = false;
     handleUsbTrustPromptChanged(false);
     wired_gave_up_ = false;
+    wired_short_sessions_ = 0U;
+    wired_session_started_ms_ = -1;
     wired_trust_prompt_active_ = false;
     {
         WiredRetryBackoffConfig bcfg;
@@ -823,6 +829,8 @@ void CarPlayConnectivity::stop() {
     wired_bridge_busy_ = false;
     handleUsbTrustPromptChanged(false);
     wired_gave_up_ = false;
+    wired_short_sessions_ = 0U;
+    wired_session_started_ms_ = -1;
     wired_trust_prompt_active_ = false;
     wired_backoff_.reset();
     server_ = NULL;
@@ -842,6 +850,9 @@ void CarPlayConnectivity::onAirPlaySessionStarted() {
         wired_gave_up_ = false;
     }
     const bool entering_active = (state_ != kConnActiveSession);
+    if (entering_active && active_mode_ == kActiveWired) {
+        wired_session_started_ms_ = reactor_.now() / 1000000LL;
+    }
     setState(kConnActiveSession, "AirPlay session active");
     if (entering_active && active_mode_ == kActiveWireless && server_ != NULL) {
         const SocketHandle sock = server_->controlSocketHandle();
@@ -859,6 +870,31 @@ void CarPlayConnectivity::onAirPlaySessionEnded() {
     if (active_mode_ == kActiveWireless) {
         teardownWirelessSession("AirPlay session ended", false);
     } else if (active_mode_ == kActiveWired) {
+        // Visit 9b: sessions that reach active and end within seconds reset the retry backoff
+        // every time, so the loop never ended and DDPServer stayed stopped. Cap it.
+        if (wired_session_started_ms_ >= 0) {
+            const int64_t lasted_ms = reactor_.now() / 1000000LL - wired_session_started_ms_;
+            wired_session_started_ms_ = -1;
+            if (lasted_ms < config_.wired_short_session_ms) {
+                ++wired_short_sessions_;
+            } else {
+                wired_short_sessions_ = 0U;
+            }
+            CARPLAY_LOG_WARN(kTag, "wired AirPlay session ended after %lld ms (%u short in a row)",
+                             static_cast<long long>(lasted_ms), wired_short_sessions_);
+            if (config_.wired_max_short_sessions > 0U &&
+                wired_short_sessions_ >= config_.wired_max_short_sessions) {
+                wired_short_sessions_ = 0U;
+                wired_gave_up_ = true;
+                char msg_buf[160];
+                snprintf(msg_buf, sizeof(msg_buf),
+                         "wired USB gave up: %u AirPlay sessions in a row ended within %lld ms",
+                         config_.wired_max_short_sessions,
+                         static_cast<long long>(config_.wired_short_session_ms));
+                teardownWiredSession(msg_buf, true, false);
+                return;
+            }
+        }
         if (usb_bridge_ != NULL &&
             usb_bridge_->state() != kBridgeStopped &&
             usb_bridge_->state() != kBridgeWaiting) {

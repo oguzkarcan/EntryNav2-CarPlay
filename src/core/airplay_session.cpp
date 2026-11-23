@@ -188,6 +188,7 @@ bool Session::removeActiveStream(int32_t type) {
 bool Session::onControlBytes(const uint8_t* data, size_t len, std::vector<uint8_t>& out) {
     if (closed_) return false;
     if (data == NULL && len > 0) {
+        debugLog("airplay control closing: NULL control buffer");
         close();
         return false;
     }
@@ -221,6 +222,10 @@ bool Session::onControlBytes(const uint8_t* data, size_t len, std::vector<uint8_
         }
         for (size_t m = 0; m < messages.size(); ++m) {
             if (!processRequest(messages[m], out)) {
+                if (!closed_) {
+                    debugLog("airplay control closing: request " + messages[m].method + " " +
+                             messages[m].path + " could not be answered");
+                }
                 close();
                 return false;
             }
@@ -245,7 +250,19 @@ bool Session::processRequest(const rtsp::Request& request, std::vector<uint8_t>&
         debugLog("airplay handler failed " + request.method + " " + request.path);
         response = rtsp::Response(500);
     }
-    if (closed_) return false;  // a callback closed the session
+    {
+        debugLog(std::string("airplay rtsp ") + request.method + " " + request.path + " CSeq " +
+                 request.header("cseq", "-") + " -> " +
+                 rtsp::toDecimal(static_cast<int64_t>(response.status)) + " (" +
+                 rtsp::toDecimal(static_cast<int64_t>(request.body.size())) + "B in, " +
+                 rtsp::toDecimal(static_cast<int64_t>(response.body.size())) + "B out" +
+                 (cipher_.get() != NULL ? ", encrypted)" : ", plaintext)"));
+    }
+    if (closed_) {
+        debugLog("airplay control closing: a callback closed the session while handling " +
+                 request.method + " " + request.path);
+        return false;  // a callback closed the session
+    }
     std::vector<uint8_t> wire;
     rtsp::buildResponse(request, response, wire);
     if (cipher_.get() != NULL) {
@@ -580,6 +597,7 @@ bool Session::onEventAccepted(std::vector<uint8_t>& wire_out) {
     const bool ok = events_.start(shared);
     crypto::wipe(shared, sizeof(shared));
     if (!ok) {
+        debugLog("airplay event channel could not start; closing");
         close();
         return false;
     }

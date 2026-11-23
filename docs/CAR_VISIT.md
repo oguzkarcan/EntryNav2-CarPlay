@@ -1059,3 +1059,17 @@ Visit 7 (`2026-11-22 visit 7`, same `HU_ENTRYNAV2`, `/etc/version` `202402191339
     ssh root@169.254.1.0 'date; uptime; cat /var/local/data/CarPlay/last_run.txt; ls -la /var/local/data/ResetMgr/CoreDump/' > v9_after_reset.txt
     ```
     Note the wall-clock time of the reset as precisely as possible; `last_run.txt` shows carplayd's state at most 30 s before it.
+
+### 18. Visit 9 Result & Visit 9b Hot-Swap — AirPlay session closes ~280 ms after video starts
+
+**Visit 9 (2026-11-23):** the CDC-NCM fix worked. The data path opened 498 ms after the NCM setup, `0x4301` went out, the iPhone connected over AirPlay (`iPhone14,5`), the session reached `active_session`, video started and the SPS/PPS (32 B) were cached. About 280 ms later `video: stopped (received=0 ...)` and `conn: tearing down wired session: AirPlay session ended`, followed by a retry every 4-7 s that never ended (each session reached active, which reset the retry backoff). `netstat` showed our `:7000` side in `FIN_WAIT1`, so carplayd closed the connections. The reason was invisible: `Session::close()` reasons only went to `SessionListener::onDebugLog()`, whose default does nothing and which the daemon did not override.
+
+**Changes in the 9b build (carplayd only; `libEntryCarPlay.so` unchanged):**
+- The daemon overrides `onDebugLog()`: every RTSP request is logged at INFO as `airplay: airplay rtsp <METHOD> <path> CSeq <n> -> <status> (<in>B in, <out>B out, plaintext|encrypted)`, and every close reason (parser error, control decrypt failure, pre-verify budget, handler failure, event channel failure) at WARN.
+- `SessionServer::closeActiveSession()` logs who closed the session: `airplay: closing AirPlay session: control: peer EOF (iPhone closed TCP)`, `... control: session closed itself (see airplay log)`, `... media stream ended (see media log)`, `... session_server.cpp:<line>`, and `airplay: event channel peer EOF|read error`.
+- The screen stream logs why it ended (`media: screen type 110 ended (<reason>) after N config(s), N frame(s), N other message(s)`: peer EOF, read error, header parse, payload cap, frame decrypt failure), the first decrypted frame, and skipped message types.
+- **Bug fix:** the screen packet type is byte 4 of the 128-byte header only (DiPlay `ScreenStream.kt`), not a little-endian 16-bit value at offset 4. A video frame with a non-zero byte 5 was treated as an unknown message and dropped, which would explain `received=0`. *Not proven until the 9b log shows it.*
+- New `carplay.conf` key `log_level=debug|info|warn` (default `info`).
+- Retry cap: after 5 wired AirPlay sessions in a row that each ended within 10 s, connectivity gives up (`state usb_error`, firewall hole closed, no more retries), so DDPServer is not kept stopped by an endless loop. Stop + Start CarPlay resets it.
+
+**Hot-swap check:** after replacing `/opt/carplay/carplayd`, `grep -E "airplay:|media: screen|closing AirPlay session|short in a row" /tmp/entry-carplay-service.log` must show the RTSP lines and the close reason of the next session.

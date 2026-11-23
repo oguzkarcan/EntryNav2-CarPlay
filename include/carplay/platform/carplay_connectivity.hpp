@@ -157,6 +157,10 @@ struct CarPlayConnectivityConfig {
     /// Wired 0x4301 deviceIdentifier = the TAP (host) MAC on the CDC-NCM link (visit 9, DiPlay
     /// `ncm.hostMac`); false = AirPlay deviceID (visit 8 behaviour). Follows `wired_ncm_device_mac`.
     bool wired_device_identifier_from_mac;
+    /// Visit 9b: give up (state usb_error) after `wired_max_short_sessions` consecutive wired
+    /// AirPlay sessions that each ended within `wired_short_session_ms` (0 = no cap).
+    int64_t wired_short_session_ms;
+    unsigned wired_max_short_sessions;
 
     AlpsSppManagerConfig alps_config;
     RfcommBtTransportConfig rfcomm_config;
@@ -534,6 +538,8 @@ private:
     int64_t wired_start_sent_ms_;
     int64_t wired_link_opened_ms_;
     bool wired_start_repeated_;
+    int64_t wired_session_started_ms_;
+    unsigned wired_short_sessions_;
 
     uint64_t rejected_concurrent_attempts_;
     uint64_t failure_teardowns_;

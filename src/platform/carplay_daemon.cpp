@@ -743,6 +743,17 @@ void CarPlayDaemon::onCommand(session::Session& /*session*/,
     }
 }
 
+// Visit 9b: Session close reasons and every RTSP request/response were dropped (empty default).
+void CarPlayDaemon::onDebugLog(const std::string& message) {
+    static const char kRtspPrefix[] = "airplay rtsp ";
+    if (message.compare(0, sizeof(kRtspPrefix) - 1U, kRtspPrefix) == 0 ||
+        message == "airplay control encryption enabled") {
+        CARPLAY_LOG_INFO("airplay", "%s", message.c_str());
+    } else {
+        CARPLAY_LOG_WARN("airplay", "%s", message.c_str());
+    }
+}
+
 void CarPlayDaemon::onSessionEnded(session::Session& /*session*/) {
     connectivity_.onAirPlaySessionEnded();
     session_focus_initialized_ = false;

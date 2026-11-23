@@ -186,6 +186,17 @@ bool loadDaemonConfigFile(const std::string& path,
                 return false;
             }
             out.wired_ncm_class_requests = b;
+        } else if (key == "log_level") {
+            if (val == "debug") {
+                out.log_level = 3;
+            } else if (val == "info") {
+                out.log_level = 2;
+            } else if (val == "warn") {
+                out.log_level = 1;
+            } else {
+                error_out = path + ": invalid log_level (debug|info|warn)";
+                return false;
+            }
         } else if (key == "wired_ncm_device_mac") {
             if (!parseBoolValue(val, b)) {
                 error_out = path + ": invalid boolean for wired_ncm_device_mac";

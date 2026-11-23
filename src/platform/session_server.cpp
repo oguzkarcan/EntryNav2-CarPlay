@@ -1,5 +1,7 @@
 #include "carplay/platform/session_server.hpp"
 
+#include "carplay/platform/log.hpp"
+
 namespace carplay {
 namespace platform {
 
@@ -149,7 +151,7 @@ uint64_t SessionServer::syncedNtpThunk(void* ctx) {
 
 void SessionServer::closeSessionThunk(void* ctx) {
     SessionServer* self = static_cast<SessionServer*>(ctx);
-    self->closeActiveSession();
+    self->closeActiveSession("media stream ended (see media log)");
 }
 
 bool SessionServer::start() {
@@ -181,7 +183,7 @@ bool SessionServer::start(const Address& bind_address) {
 }
 
 void SessionServer::stop() {
-    closeActiveSession();
+    closeActiveSession("server stop");
     unregisterAndClose(reactor_, control_listener_);
 }
 
@@ -214,7 +216,7 @@ bool SessionServer::controlAcceptFilter(void* ctx, const Address& peer) {
         // Closed behind the server's back (Session::close() called directly) and not reaped yet:
         // reap it now, otherwise accept() would adopt over a still-registered control socket and
         // the old Session object would leak.
-        self->closeActiveSession();
+        self->closeActiveSession("session_server.cpp:217");
     }
     if (self->session_ != NULL && !self->session_->closed()) {
         if (self->session_->encrypted()) {
@@ -230,7 +232,7 @@ bool SessionServer::controlAcceptFilter(void* ctx, const Address& peer) {
             }
         }
         // Allowed to replace the existing session: close it now so control_conn_ is free.
-        self->closeActiveSession();
+        self->closeActiveSession("session_server.cpp:233");
     }
 
     if (self->server_cfg_.max_accepts_per_window > 0 &&
@@ -294,7 +296,7 @@ void SessionServer::onControlAcceptReadable() {
         }
 
         if (!reactor_.add(control_conn_.handle(), &control_conn_handler_, kPollIn)) {
-            closeActiveSession();
+            closeActiveSession("session_server.cpp:297");
             break;
         }
 
@@ -332,13 +334,13 @@ void SessionServer::onControlConnReadable() {
 
             if (ok && !out.empty() && control_conn_.isOpen()) {
                 if (!sendOnControl(out)) {
-                    closeActiveSession();
+                    closeActiveSession("session_server.cpp:335");
                     return;
                 }
             }
 
             if (!ok || deferred_destroy_ || session_ == NULL || session_->closed()) {
-                closeActiveSession();
+                closeActiveSession("control: session closed itself (see airplay log)");
                 return;
             }
             continue;
@@ -347,7 +349,8 @@ void SessionServer::onControlConnReadable() {
             break;
         }
         // Peer EOF (kIoClosed) or socket error (kIoError).
-        closeActiveSession();
+        closeActiveSession(st == kIoClosed ? "control: peer EOF (iPhone closed TCP)"
+                                           : "control: socket read error");
         return;
     }
 }
@@ -358,14 +361,14 @@ void SessionServer::onControlConnWritable() {
     }
     IoStatus st = control_conn_.flush();
     if (st == kIoError) {
-        closeActiveSession();
+        closeActiveSession("session_server.cpp:361");
         return;
     }
     updateControlInterest();
 }
 
 void SessionServer::onControlConnError() {
-    closeActiveSession();
+    closeActiveSession("session_server.cpp:368");
 }
 
 bool SessionServer::sendOnControl(const std::vector<uint8_t>& bytes) {
@@ -525,20 +528,20 @@ void SessionServer::onEventAcceptReadable() {
         if (!accepted_ok) {
             event_conn_.close();
             if (deferred_destroy_ || session_ == NULL || session_->closed()) {
-                closeActiveSession();
+                closeActiveSession("session_server.cpp:528");
             }
             break;
         }
 
         if (!reactor_.add(event_conn_.handle(), &event_conn_handler_, kPollIn)) {
             event_conn_.close();
-            closeActiveSession();
+            closeActiveSession("session_server.cpp:535");
             break;
         }
 
         if (!wire_out.empty()) {
             if (!sendOnEvent(wire_out)) {
-                closeActiveSession();
+                closeActiveSession("session_server.cpp:541");
                 return;
             }
         }
@@ -562,12 +565,12 @@ void SessionServer::onEventConnReadable() {
 
             if (ok && !wire_out.empty() && event_conn_.isOpen()) {
                 if (!sendOnEvent(wire_out)) {
-                    closeActiveSession();
+                    closeActiveSession("session_server.cpp:565");
                     return;
                 }
             }
             if (!ok || deferred_destroy_ || session_ == NULL || session_->closed()) {
-                closeActiveSession();
+                closeActiveSession("session_server.cpp:570");
                 return;
             }
             continue;
@@ -576,12 +579,13 @@ void SessionServer::onEventConnReadable() {
             break;
         }
         // Like AirPlaySession.kt runEventRead's finally block: event EOF/error closes the session.
+        CARPLAY_LOG_WARN("airplay", "event channel %s", st == kIoClosed ? "peer EOF" : "read error");
         if (session_ != NULL && !session_->closed()) {
             in_session_call_ = true;
             session_->onEventDisconnected();
             in_session_call_ = false;
         }
-        closeActiveSession();
+        closeActiveSession("session_server.cpp:584");
         return;
     }
 }
@@ -592,14 +596,14 @@ void SessionServer::onEventConnWritable() {
     }
     IoStatus st = event_conn_.flush();
     if (st == kIoError) {
-        closeActiveSession();
+        closeActiveSession("session_server.cpp:595");
         return;
     }
     updateEventInterest();
 }
 
 void SessionServer::onEventConnError() {
-    closeActiveSession();
+    closeActiveSession("session_server.cpp:602");
 }
 
 bool SessionServer::sendOnEvent(const std::vector<uint8_t>& bytes) {
@@ -686,13 +690,17 @@ void SessionServer::onServerTimer(uint32_t timer_id) {
         unverified_timer_id_ = Reactor::kNoTimer;
         if (session_ != NULL && !session_->closed() && !session_->encrypted()) {
             unverified_timeouts_ += 1;
-            closeActiveSession();
+            closeActiveSession("session_server.cpp:689");
         }
         return;
     }
 }
 
-void SessionServer::closeActiveSession() {
+void SessionServer::closeActiveSession(const char* reason) {
+    if (session_ != NULL && !session_->closed()) {
+        CARPLAY_LOG_WARN("airplay", "closing AirPlay session: %s",
+                         reason != NULL ? reason : "unspecified");
+    }
     if (unverified_timer_id_ != Reactor::kNoTimer) {
         reactor_.cancelTimer(unverified_timer_id_);
         unverified_timer_id_ = Reactor::kNoTimer;
@@ -738,12 +746,12 @@ bool SessionServer::sendHidReport(uint32_t uid, const std::vector<uint8_t>& repo
     std::vector<uint8_t> wire;
     if (!session_->events().sendHidReport(uid, report, wire)) {
         if (!session_->events().ready()) {
-            closeActiveSession();
+            closeActiveSession("session_server.cpp:741");
         }
         return false;
     }
     if (!sendOnEvent(wire)) {
-        closeActiveSession();
+        closeActiveSession("session_server.cpp:746");
         return false;
     }
     return true;
@@ -757,12 +765,12 @@ bool SessionServer::sendHidReports(uint32_t uid, const hid::ReportSequence& repo
     const bool ok = session_->events().sendReportSequence(uid, reports, wire);
     if (!wire.empty()) {
         if (!sendOnEvent(wire)) {
-            closeActiveSession();
+            closeActiveSession("session_server.cpp:760");
             return false;
         }
     }
     if (!ok && !session_->events().ready()) {
-        closeActiveSession();
+        closeActiveSession("session_server.cpp:765");
     }
     return ok;
 }
@@ -774,12 +782,12 @@ bool SessionServer::requestSiri() {
     std::vector<uint8_t> wire;
     if (!session_->events().requestSiri(wire)) {
         if (!session_->events().ready()) {
-            closeActiveSession();
+            closeActiveSession("session_server.cpp:777");
         }
         return false;
     }
     if (!sendOnEvent(wire)) {
-        closeActiveSession();
+        closeActiveSession("session_server.cpp:782");
         return false;
     }
     return true;
@@ -795,7 +803,7 @@ bool SessionServer::setNightMode(bool night) {
     const bool sent_now = session_->setNightMode(night, wire);
     if (sent_now && !wire.empty()) {
         if (!sendOnEvent(wire)) {
-            closeActiveSession();
+            closeActiveSession("session_server.cpp:798");
             return false;
         }
         return true;
@@ -810,12 +818,12 @@ bool SessionServer::sendIapMessage(const std::vector<uint8_t>& data) {
     std::vector<uint8_t> wire;
     if (!session_->events().sendIapMessage(data, wire)) {
         if (!session_->events().ready()) {
-            closeActiveSession();
+            closeActiveSession("session_server.cpp:813");
         }
         return false;
     }
     if (!sendOnEvent(wire)) {
-        closeActiveSession();
+        closeActiveSession("session_server.cpp:818");
         return false;
     }
     return true;
@@ -829,12 +837,12 @@ bool SessionServer::sendEventCommand(const bplist::Value& command,
     std::vector<uint8_t> wire;
     if (!session_->events().sendCommand(command, wire, extra_headers)) {
         if (!session_->events().ready()) {
-            closeActiveSession();
+            closeActiveSession("session_server.cpp:832");
         }
         return false;
     }
     if (!sendOnEvent(wire)) {
-        closeActiveSession();
+        closeActiveSession("session_server.cpp:837");
         return false;
     }
     return true;
@@ -855,12 +863,12 @@ bool SessionServer::requestKeyFrame(int32_t screen_type) {
     }
     if (!ok) {
         if (!session_->events().ready()) {
-            closeActiveSession();
+            closeActiveSession("session_server.cpp:858");
         }
         return false;
     }
     if (!sendOnEvent(wire)) {
-        closeActiveSession();
+        closeActiveSession("session_server.cpp:863");
         return false;
     }
     return true;

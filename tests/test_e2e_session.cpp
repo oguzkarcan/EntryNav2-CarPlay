@@ -2105,4 +2105,23 @@ TEST_CASE(transcriptRegressionPins) {
     CHECK_EQ(std::string(kPinEncryptedTranscript), enc_hash);
 }
 
+TEST_CASE(screenHeaderOpcodeIsByteFourOnly) {
+    // Visit 9b: DiPlay ScreenStream.kt reads only header[4]; byte 5 must not turn a video frame
+    // (opcode 0) into an unknown message type.
+    uint8_t hd[stream::kScreenHeaderBytes];
+    memset(hd, 0, sizeof(hd));
+    hd[0] = 0x10U;  // payload size 16
+    hd[4] = 0x00U;  // video frame
+    hd[5] = 0x01U;
+    hd[6] = 0x02U;
+    stream::ScreenPacketHeader h;
+    REQUIRE(stream::parseScreenHeader(hd, sizeof(hd), h));
+    CHECK_EQ(static_cast<int>(stream::kOpVideoFrame), static_cast<int>(h.opcode));
+    CHECK_EQ(16U, h.payload_size);
+    hd[4] = 0x01U;
+    hd[5] = 0xffU;
+    REQUIRE(stream::parseScreenHeader(hd, sizeof(hd), h));
+    CHECK_EQ(static_cast<int>(stream::kOpVideoConfig), static_cast<int>(h.opcode));
+}
+
 int main() { return test_support::runAll("test_e2e_session"); }

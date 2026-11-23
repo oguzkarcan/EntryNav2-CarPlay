@@ -1511,6 +1511,90 @@ TEST_CASE(wiredSessionOpensAndClosesScopedFirewallHole) {
     server.stop();
 }
 
+TEST_CASE(wiredShortSessionLoopGivesUp) {
+    // Visit 9b: active wired sessions that end within seconds reset the retry backoff, so the
+    // teardown/retry loop never ended. After 5 short sessions in a row connectivity gives up.
+    g_fake_now_ns = 200000000000LL;
+    plat::Reactor reactor(&fakeClockNs);
+    REQUIRE(reactor.init());
+    plat::OsRandomSource rng;
+    pairing::Identity id;
+    REQUIRE(pairing::generateIdentity(rng, id));
+    pairing::InMemoryPairingStore store;
+    info::AirPlayConfig ap_cfg = info::bmwEntryNav2_800x480(false);
+    NoopSessionListener sl;
+    NoopMediaHandler mh;
+    plat::SessionServerConfig scfg;
+    scfg.control_port = 0U;
+    plat::SessionServer server(reactor, ap_cfg, id, store, rng, sl, mh, NULL, scfg);
+    REQUIRE(server.start(plat::Address::ipv4Loopback(0U)));
+
+    plat::CarPlayConnectivity conn(reactor, rng);
+    RecordingConnListener cl;
+    ReadyBulkUsbHost fake_usb;
+    FakeGateTapPort fake_tap;
+    conn.setListener(&cl);
+    conn.setUsbHostForTest(&fake_usb);
+    conn.setTapPortForTest(&fake_tap);
+
+    plat::CarPlayConnectivityConfig ccfg;
+    ccfg.enable_wired = true;
+    ccfg.iap2_tick_interval_ms = 0;
+    ccfg.wired_failure_retry_ms = 1000;
+    ccfg.wired_failure_retry_max_ms = 1000;
+    ccfg.wired_failure_max_attempts = 8U;
+    CHECK_EQ(10000, static_cast<int>(ccfg.wired_short_session_ms));
+    CHECK_EQ(5U, ccfg.wired_max_short_sessions);
+    REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+
+    carplay::usb::ConfigurationDescriptor cfg;
+    cfg.configuration_value = 1U;
+    carplay::usb::InterfaceDescriptor iface;
+    iface.number = 2U;
+    iface.interface_class = carplay::usb::kAppleIap2Class;
+    iface.interface_subclass = carplay::usb::kAppleIap2SubClass;
+    iface.interface_protocol = carplay::usb::kAppleIap2Protocol;
+    carplay::usb::EndpointDescriptor ep_in;
+    ep_in.address = 0x81U;
+    ep_in.attributes = carplay::usb::kEpTypeBulk;
+    ep_in.max_packet_size = 512U;
+    carplay::usb::EndpointDescriptor ep_out;
+    ep_out.address = 0x01U;
+    ep_out.attributes = carplay::usb::kEpTypeBulk;
+    ep_out.max_packet_size = 512U;
+    iface.endpoints.push_back(ep_in);
+    iface.endpoints.push_back(ep_out);
+    cfg.interfaces.push_back(iface);
+    const std::vector<carplay::usb::ConfigurationDescriptor> cfgs(1U, cfg);
+
+    for (int round = 1; round <= 5; ++round) {
+        REQUIRE(conn.usbBridge() != NULL);
+        const_cast<plat::UsbCarPlayBridge*>(conn.usbBridge())->onUsbDeviceArrived(
+            plat::UsbDeviceInfo(), carplay::usb::DeviceDescriptor(), cfgs);
+        REQUIRE(plat::kActiveWired == conn.activeTransport());
+        conn.onAirPlaySessionStarted();
+        CHECK_EQ(plat::kConnActiveSession, conn.state());
+        g_fake_now_ns += 300LL * 1000000LL;  // the session lasts 300 ms
+        conn.onAirPlaySessionEnded();
+        if (round < 5) {
+            CHECK(!conn.wiredGaveUp());
+            for (int i = 0; i < 150; ++i) {  // 1.5 s: past the 1 s retry
+                g_fake_now_ns += 10LL * 1000000LL;
+                reactor.runOnce(0);
+            }
+        }
+    }
+    CHECK(conn.wiredGaveUp());
+    for (int i = 0; i < 300; ++i) {
+        g_fake_now_ns += 10LL * 1000000LL;
+        reactor.runOnce(0);
+    }
+    CHECK(conn.wiredGaveUp());
+    CHECK(plat::kActiveWired != conn.activeTransport());
+    conn.stop();
+    server.stop();
+}
+
 }  // namespace
 
 int main() {

@@ -439,6 +439,12 @@ int main(int argc, char** argv) {
     // 4. Assemble daemon config: safe defaults -> carplay.conf -> explicit CLI overrides.
     carplay::platform::CarPlayDaemonConfig cfg;
     carplay::platform::applyDaemonFileConfig(file_cfg, cfg);
+    carplay::platform::setLogLevel(static_cast<carplay::platform::LogLevel>(file_cfg.log_level));
+    if (file_cfg.log_level != carplay::platform::kLogInfo) {
+        CARPLAY_LOG_WARN("daemon", "log_level=%s from %s",
+                         file_cfg.log_level >= carplay::platform::kLogDebug ? "debug" : "warn",
+                         resolved_config.c_str());
+    }
     if (file_cfg.usb_cfg_hold) {
         cfg.connectivity_config.usb_bridge_config.usbcfg_hold_path = usbcfg_hold_path;
     }

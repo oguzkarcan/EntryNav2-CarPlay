@@ -122,7 +122,9 @@ bool parseScreenHeader(const uint8_t* header_bytes,
     }
     out = ScreenPacketHeader();
     out.payload_size = readU32Le(header_bytes + 0);
-    out.opcode = readU16Le(header_bytes + kOpcodeOffset);
+    // Only byte 4 is the message type (DiPlay ScreenStream.kt: header[OPCODE_OFFSET] and 0xff).
+    // Visit 9: reading a 16-bit value made video frames whose byte 5 is non-zero unrecognised.
+    out.opcode = header_bytes[kOpcodeOffset];
     out.flags = readU16Le(header_bytes + kOpcodeOffset + 2U);
     out.ntp_timestamp = readU64Le(header_bytes + kSenderNtpOffset);
     out.sender_nanos = ntpToNanos(out.ntp_timestamp);

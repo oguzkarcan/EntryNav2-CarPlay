@@ -5,6 +5,7 @@
 
 #include "carplay/airplay_crypto.hpp"
 #include "carplay/ntp_timing.hpp"
+#include "carplay/platform/log.hpp"
 
 namespace carplay {
 namespace platform {
@@ -224,9 +225,15 @@ struct MediaEngine::ScreenSlot : public IoHandler, public SlotLifetime {
     size_t rx_head;
     std::vector<uint8_t> frame_plain;  // reused across frames
     std::vector<uint8_t> annexb_cfg;
+    // Visit 9b: why this screen stream ended (logged by terminate(); it closes the session).
+    const char* fail_reason;
+    uint64_t frames_seen;
+    uint64_t configs_seen;
+    uint64_t other_seen;
 
     ScreenSlot(MediaEngine* eng, int32_t t, const uint8_t k[crypto::kKeyBytes])
-        : engine(eng), type(t), frame_counter(0), rx_head(0) {
+        : engine(eng), type(t), frame_counter(0), rx_head(0), fail_reason("connection error"),
+          frames_seen(0), configs_seen(0), other_seen(0) {
         memcpy(key, k, crypto::kKeyBytes);
     }
 
@@ -686,6 +693,7 @@ struct MediaEngine::IapSlot : public IoHandler, public SlotLifetime {
         if (closing) {
             return;
         }
+        CARPLAY_LOG_WARN("media", "iAP tunnel stream ended; closing the AirPlay session");
         MediaEngine* eng = engine;
         if (eng->iap_stream_ == this) {
             eng->iap_stream_ = NULL;
@@ -710,6 +718,11 @@ void MediaEngine::ScreenSlot::onDataReady() {
         // ScreenStream.kt run(): EOF, a read error, an oversized body and a decrypt failure all
         // end in onClosed -> session.close().
         if (st != kIoOk || !processMessages()) {
+            if (st == kIoClosed) {
+                fail_reason = "peer closed the screen connection (EOF)";
+            } else if (st != kIoOk) {
+                fail_reason = "screen connection read error";
+            }
             terminate();  // no-op when a sink callback already released this slot
             return;
         }
@@ -726,9 +739,14 @@ bool MediaEngine::ScreenSlot::processMessages() {
         const uint8_t* hdr_ptr = &rx_buf[rx_head];
         stream::ScreenPacketHeader hdr;
         if (!stream::parseScreenHeader(hdr_ptr, stream::kScreenHeaderBytes, hdr)) {
+            fail_reason = "screen header parse failed";
             return false;
         }
         if (hdr.payload_size > engine->config_.max_screen_payload_bytes) {
+            fail_reason = "screen payload larger than max_screen_payload_bytes";
+            CARPLAY_LOG_WARN("media", "screen type %d: payload %u bytes exceeds the %u byte cap",
+                             static_cast<int>(type), static_cast<unsigned>(hdr.payload_size),
+                             static_cast<unsigned>(engine->config_.max_screen_payload_bytes));
             return false;
         }
         const size_t body_len = static_cast<size_t>(hdr.payload_size);
@@ -753,8 +771,18 @@ bool MediaEngine::ScreenSlot::processMessages() {
                                       ct_len,
                                       body_ptr + ct_len,
                                       frame_plain)) {
+                fail_reason = "video frame decrypt failed";
+                CARPLAY_LOG_WARN("media", "screen type %d: decrypt of frame #%llu (%u bytes, flags 0x%04x) failed",
+                                 static_cast<int>(type),
+                                 static_cast<unsigned long long>(frame_counter),
+                                 static_cast<unsigned>(body_len), static_cast<unsigned>(hdr.flags));
                 return false;
             }
+            if (frame_counter == 0U) {
+                CARPLAY_LOG_INFO("media", "screen type %d: first video frame decrypted (%u bytes)",
+                                 static_cast<int>(type), static_cast<unsigned>(body_len));
+            }
+            ++frames_seen;
             frame_counter += 1;
             convertFrameToAnnexBIfValid(frame_plain);
             const uint8_t* f_ptr = frame_plain.empty() ? NULL : &frame_plain[0];
@@ -764,6 +792,7 @@ bool MediaEngine::ScreenSlot::processMessages() {
                 return true;
             }
         } else if (hdr.opcode == stream::kOpVideoConfig) {
+            ++configs_seen;
             const uint8_t* cfg_ptr = NULL;
             size_t cfg_len = 0;
             // ScreenCodec.detectConfig: an avcC / hvcC box decides the codec. Only a bare record
@@ -792,8 +821,15 @@ bool MediaEngine::ScreenSlot::processMessages() {
             if (closing) {
                 return true;
             }
+        } else {
+            // Any other opcode: skipped (ScreenStream.kt onMessage has no else branch).
+            if (other_seen < 3U) {
+                CARPLAY_LOG_INFO("media", "screen type %d: skipped message opcode %u (%u bytes)",
+                                 static_cast<int>(type), static_cast<unsigned>(hdr.opcode),
+                                 static_cast<unsigned>(body_len));
+            }
+            ++other_seen;
         }
-        // Any other opcode: skipped (ScreenStream.kt onMessage has no else branch).
     }
 
     if (rx_head == rx_buf.size()) {
@@ -813,6 +849,13 @@ void MediaEngine::ScreenSlot::terminate() {
     if (closing) {
         return;
     }
+    CARPLAY_LOG_WARN("media",
+                     "screen type %d ended (%s) after %llu config(s), %llu frame(s), %llu other "
+                     "message(s); closing the AirPlay session",
+                     static_cast<int>(type), fail_reason,
+                     static_cast<unsigned long long>(configs_seen),
+                     static_cast<unsigned long long>(frames_seen),
+                     static_cast<unsigned long long>(other_seen));
     MediaEngine* eng = engine;
     const int32_t stream_type = type;
     bool removed = false;
