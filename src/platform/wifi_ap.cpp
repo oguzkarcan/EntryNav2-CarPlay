@@ -152,7 +152,10 @@ WifiApConfig::WifiApConfig()
       random_ssid_suffix_hex_chars(6U),
       random_passphrase_length(16U),
       band(kWifiBandAuto),
-      channel(36U),
+      // alpha.9: 2.4 GHz channel 6 for the hostapd fallback backend. The HU's regdomain is XA
+      // with every 5 GHz channel disabled in idle `iw list` (Visit 1), so channel 36 could not
+      // start; the car-native backend keeps whatever channel wland chooses.
+      channel(6U),
       country_code("DE"),
       ieee80211n(true),
       max_num_sta(4),

@@ -43,7 +43,19 @@ namespace wired_firewall {
 static const char* const kChainIn = "ENTRYCARPLAY_IN";
 static const char* const kChainOut = "ENTRYCARPLAY_OUT";
 static const char* const kDefaultInterface = "carplay0";
+// alpha.9: wireless CarPlay hole on the AP interface (wlan0 for the car-native AP, wlan1 for
+// hostapd). Separate chains so the wired and wireless holes never clobber each other.
+static const char* const kWirelessChainIn = "ENTRYCARPLAY_WIN";
+static const char* const kWirelessChainOut = "ENTRYCARPLAY_WOUT";
 }  // namespace wired_firewall
+
+/// alpha.9: defaults for the wireless AP hole (enabled, IPv6 + IPv4, ENTRYCARPLAY_WIN/WOUT, no
+/// linger). IPv6 is needed because the HU's ip6tables policy is DROP with nothing accepted on
+/// wlan0 (wireless CarPlay runs AirPlay over IPv6 link-local); IPv4 because BMW's CARPLAY.service
+/// wlan0 rules cover only fixed ports and 49152:65535 while our ephemeral AirPlay data ports come
+/// from ip_local_port_range (32768..), and the hostapd backend's udhcpd needs DHCP (UDP 67).
+struct WiredFirewallConfig;
+WiredFirewallConfig makeWirelessFirewallConfig();
 
 enum FirewallCmdKind {
     kFwCmdMustSucceed = 0,   // non-zero exit fails the sequence (retried a bounded number of times)

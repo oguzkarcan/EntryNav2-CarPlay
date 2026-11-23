@@ -32,6 +32,8 @@ struct DaemonFileConfig {
     uint32_t usb_config_stable_ms;    // `usb_config_stable_ms` (0..5000, default 750)
     bool wired_firewall;              // `wired_firewall` (default 1; only acts when wired=1)
     bool wired_firewall_ipv4;         // `wired_firewall_ipv4` (default 0): also iptables
+    bool wireless_firewall;           // `wireless_firewall` (default 1, alpha.9; only when wireless=1)
+    bool wireless_firewall_ipv4;      // `wireless_firewall_ipv4` (default 1, alpha.9)
     std::string wired_firewall_ip6tables;  // `wired_firewall_ip6tables` absolute path override
     bool wired_ncm_class_requests;    // `wired_ncm_class_requests` (default 1, visit 9)
     bool wired_ncm_device_mac;        // `wired_ncm_device_mac` (default 1, visit 9)
@@ -39,6 +41,7 @@ struct DaemonFileConfig {
     bool audio_over_bluetooth;        // `audio_output=carplay|bluetooth` (default carplay, visit 10)
     std::vector<std::string> audio_main_pcm;  // `audio_main_pcm` comma list (empty = built-in)
     std::vector<std::string> audio_alt_pcm;   // `audio_alt_pcm` comma list (empty = built-in)
+    bool vmost_audio_route;           // `vmost_audio_route` (default 1, alpha.9): OEM 0x315/0x31A
     bool ddp_lend_back;               // `ddp_lend_back` (default 0 until verified, visit 10)
     uint32_t ddp_max_stopped_sec;     // `ddp_max_stopped_sec` (30..300, default 180, visit 10)
 
@@ -75,6 +78,8 @@ struct DaemonFileConfig {
           usb_config_stable_ms(750U),
           wired_firewall(true),
           wired_firewall_ipv4(false),
+          wireless_firewall(true),
+          wireless_firewall_ipv4(true),
           wired_firewall_ip6tables(),
           wired_ncm_class_requests(true),
           wired_ncm_device_mac(true),
@@ -82,6 +87,7 @@ struct DaemonFileConfig {
           audio_over_bluetooth(false),
           audio_main_pcm(),
           audio_alt_pcm(),
+          vmost_audio_route(true),
           ddp_lend_back(false),
           ddp_max_stopped_sec(180U),
           has_control_port(false),

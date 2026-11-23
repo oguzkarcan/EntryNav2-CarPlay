@@ -80,6 +80,8 @@ void buildVmostStartResultAck(VmostMsgOut& m,
                               uint16_t len);
 
 extern const char kVmostLibrary[];
+/// alpha.9: tried when the soname is not on the loader path (no LD_LIBRARY_PATH).
+extern const char kVmostLibraryAbsolutePath[];
 extern const char* const kVmostFunctions[];
 static const size_t kVmostFunctionCount = 7U;
 

@@ -9,6 +9,7 @@
 #else
 #include <dlfcn.h>
 #include <pthread.h>
+#include <time.h>
 #endif
 
 #include "carplay/platform/evo_audio.hpp"
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include "carplay/platform/log.hpp"
+#include "carplay/platform/net_compat.hpp"
 #include "carplay/platform/thread.hpp"
 
 namespace carplay {
@@ -90,6 +92,7 @@ struct SyncLockCond {
     void lock() { EnterCriticalSection(&cs); }
     void unlock() { LeaveCriticalSection(&cs); }
     void wait() { SleepConditionVariableCS(&cv, &cs, INFINITE); }
+    void waitMs(uint32_t ms) { SleepConditionVariableCS(&cv, &cs, ms); }
     void signal() { WakeConditionVariable(&cv); }
     void broadcast() { WakeAllConditionVariable(&cv); }
 #else
@@ -97,7 +100,13 @@ struct SyncLockCond {
     pthread_cond_t cv;
     SyncLockCond() {
         pthread_mutex_init(&mu, NULL);
-        pthread_cond_init(&cv, NULL);
+        pthread_condattr_t attr;
+        pthread_condattr_init(&attr);
+#ifdef __linux__
+        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
+        pthread_cond_init(&cv, &attr);
+        pthread_condattr_destroy(&attr);
     }
     ~SyncLockCond() {
         pthread_cond_destroy(&cv);
@@ -106,6 +115,21 @@ struct SyncLockCond {
     void lock() { pthread_mutex_lock(&mu); }
     void unlock() { pthread_mutex_unlock(&mu); }
     void wait() { pthread_cond_wait(&cv, &mu); }
+    void waitMs(uint32_t ms) {
+        struct timespec ts;
+#ifdef __linux__
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
+        clock_gettime(CLOCK_REALTIME, &ts);
+#endif
+        ts.tv_sec += static_cast<time_t>(ms / 1000U);
+        ts.tv_nsec += static_cast<long>(ms % 1000U) * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&cv, &mu, &ts);
+    }
     void signal() { pthread_cond_signal(&cv); }
     void broadcast() { pthread_cond_broadcast(&cv); }
 #endif
@@ -348,8 +372,11 @@ EvoAudioConfig::EvoAudioConfig()
       duck_on_alt_stream(false),
       duck_ramp_ms(15U),
       conceal_packet_loss(false),
-      media_fallback_devices(1U, std::string("7ch")),
-      alt_fallback_devices() {}
+      media_fallback_devices(1U, std::string("plug:7ch")),
+      alt_fallback_devices(),
+      route_open_retry_ms(6000U),
+      alt_route_hold_ms(2000U),
+      media_route_hold_ms(0U) {}
 
 std::string selectAlsaDevice(const AudioStreamId& id, const EvoAudioConfig& cfg) {
     switch (classifyStreamRole(id)) {
@@ -471,6 +498,11 @@ struct EvoAudioSink::Impl {
         void* pcm;
         PcmRingBuffer ring;
 
+        // alpha.9 vMOST route wait: primary PCM retries while the route is being built.
+        int64_t retry_at_ms;        // 0 = open now
+        int64_t route_deadline_ms;  // 0 = not started
+        unsigned route_retries;
+
         // Per-stream ducking ramp state (accessed only by the worker thread after creation).
         int32_t duck_gain_cur_q15;
         int32_t ramp_start_q15;
@@ -499,6 +531,9 @@ struct EvoAudioSink::Impl {
               closing(false),
               start_seq(seq),
               pcm(NULL),
+              retry_at_ms(0),
+              route_deadline_ms(0),
+              route_retries(0U),
               duck_gain_cur_q15(initial_gain_q15),
               ramp_start_q15(initial_gain_q15),
               ramp_target_q15(initial_gain_q15),
@@ -533,6 +568,13 @@ struct EvoAudioSink::Impl {
     std::vector<void*> pending_close_pcms;
     Stats stats;
 
+    // alpha.9 vMOST routes (non-owning; NULL = none).
+    AudioRouteManager* routes;
+    uint16_t media_route;
+    uint16_t alt_route;
+    int64_t route_release_at_ms[2];  // per kRoleMedia / kRoleAlt, 0 = none scheduled
+    bool release_all_routes;         // stopAll(): give back every route after the closes
+
     explicit Impl(const EvoAudioConfig& cfg)
         : config(cfg),
           has_injected_api(false),
@@ -540,7 +582,95 @@ struct EvoAudioSink::Impl {
           quit(false),
           ducked(false),
           rr_cursor(0),
-          next_start_seq(0) {}
+          next_start_seq(0),
+          routes(NULL),
+          media_route(0U),
+          alt_route(0U),
+          release_all_routes(false) {
+        route_release_at_ms[0] = 0;
+        route_release_at_ms[1] = 0;
+    }
+
+    uint16_t routeForRole(StreamRole role) const {
+        if (routes == NULL) {
+            return 0U;
+        }
+        if (role == kRoleMedia) {
+            return media_route;
+        }
+        if (role == kRoleAlt) {
+            return alt_route;
+        }
+        return 0U;
+    }
+
+    bool roleLiveLocked(StreamRole role) const {
+        for (size_t i = 0; i < active_streams.size(); ++i) {
+            const StreamEntry* e = active_streams[i];
+            if (!e->closing && e->role == role && e->state != kFailed) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Decides which routes go back now (appended to `out`) and when the next one is due
+    // (`next_due_ms`, 0 = none). A role with live streams keeps its route; the media route is kept
+    // for the session unless media_route_hold_ms > 0.
+    void reconcileRoutesLocked(int64_t now, std::vector<uint16_t>& out, int64_t& next_due_ms) {
+        next_due_ms = 0;
+        if (routes == NULL) {
+            return;
+        }
+        for (int r = 0; r < 2; ++r) {
+            const StreamRole role = (r == 0) ? kRoleMedia : kRoleAlt;
+            const uint16_t route = routeForRole(role);
+            if (route == 0U) {
+                continue;
+            }
+            const uint32_t hold = (role == kRoleMedia) ? config.media_route_hold_ms
+                                                       : config.alt_route_hold_ms;
+            if (roleLiveLocked(role) || (role == kRoleMedia && hold == 0U) ||
+                !routes->isAsked(route)) {
+                route_release_at_ms[r] = 0;
+                continue;
+            }
+            if (route_release_at_ms[r] == 0) {
+                route_release_at_ms[r] = now + static_cast<int64_t>(hold);
+            }
+            if (now >= route_release_at_ms[r]) {
+                route_release_at_ms[r] = 0;
+                out.push_back(route);
+            } else if (next_due_ms == 0 || route_release_at_ms[r] < next_due_ms) {
+                next_due_ms = route_release_at_ms[r];
+            }
+        }
+    }
+
+    void releaseRoutes(const std::vector<uint16_t>& list, const char* why) {
+        for (size_t i = 0; i < list.size(); ++i) {
+            CARPLAY_LOG_INFO(kTag, "audio route: giving back vMOST route 0x%x (%s)",
+                             static_cast<unsigned>(list[i]), why);
+            routes->release(list[i]);
+            ScopedSyncLock lock(sync);
+            stats.route_releases += 1U;
+        }
+    }
+
+    // Every route the sink can hold that the manager still counts as asked.
+    void collectAskedRoutesLocked(std::vector<uint16_t>& out) {
+        route_release_at_ms[0] = 0;
+        route_release_at_ms[1] = 0;
+        if (routes == NULL) {
+            return;
+        }
+        const uint16_t list[2] = {media_route, alt_route};
+        for (int i = 0; i < 2; ++i) {
+            if (list[i] != 0U && routes->isAsked(list[i])) {
+                out.push_back(list[i]);
+            }
+        }
+    }
 
     ~Impl() {
         stop();
@@ -594,9 +724,15 @@ struct EvoAudioSink::Impl {
             sync.broadcast();
         }
         worker.join();
+        std::vector<uint16_t> give_back;
         {
             ScopedSyncLock lock(sync);
             started = false;
+            release_all_routes = false;
+            collectAskedRoutesLocked(give_back);
+        }
+        if (!give_back.empty()) {
+            releaseRoutes(give_back, "audio stopped");
         }
     }
 
@@ -676,6 +812,9 @@ struct EvoAudioSink::Impl {
         if (best != NULL) {
             best->ring.clear();
             best->state = kNeedOpen;
+            best->retry_at_ms = 0;
+            best->route_deadline_ms = 0;
+            best->route_retries = 0U;
             const int32_t resume_gain =
                 (best->role == kRoleMedia && isMediaDuckedLocked()) ? config.duck_gain_q15
                                                                     : kUnityGainQ15;
@@ -808,8 +947,11 @@ struct EvoAudioSink::Impl {
         }
     }
 
-    bool hasWorkLocked() const {
-        if (quit || !closing_streams.empty() || !pending_close_pcms.empty()) {
+    // `next_retry_ms` receives the earliest future retry_at_ms of a stream waiting for its route
+    // (0 = none), so the worker can sleep until then.
+    bool hasWorkLocked(int64_t now, int64_t& next_retry_ms) const {
+        next_retry_ms = 0;
+        if (quit || !closing_streams.empty() || !pending_close_pcms.empty() || release_all_routes) {
             return true;
         }
         for (size_t i = 0; i < active_streams.size(); ++i) {
@@ -818,7 +960,13 @@ struct EvoAudioSink::Impl {
                 continue;
             }
             if (e->state == kNeedOpen) {
-                return true;
+                if (e->retry_at_ms == 0 || e->retry_at_ms <= now) {
+                    return true;
+                }
+                if (next_retry_ms == 0 || e->retry_at_ms < next_retry_ms) {
+                    next_retry_ms = e->retry_at_ms;
+                }
+                continue;
             }
             if (e->state == kOpen && !e->ring.empty()) {
                 return true;
@@ -839,6 +987,11 @@ struct EvoAudioSink::Impl {
             unsigned int open_ch = 0;
             StreamRole open_role = kRoleMedia;
             unsigned int open_rate = 0;
+            int64_t open_deadline_ms = 0;
+            unsigned open_retries = 0U;
+
+            std::vector<uint16_t> give_back;
+            const char* give_back_why = "";
 
             StreamEntry* to_write = NULL;
             void* write_pcm = NULL;
@@ -853,29 +1006,63 @@ struct EvoAudioSink::Impl {
 
             {
                 ScopedSyncLock lock(sync);
-                while (!hasWorkLocked()) {
-                    sync.wait();
+                int64_t now = monotonicMillis();
+                for (;;) {
+                    now = monotonicMillis();
+                    int64_t next_retry = 0;
+                    int64_t next_release = 0;
+                    reconcileRoutesLocked(now, give_back, next_release);
+                    if (!give_back.empty()) {
+                        give_back_why = "no stream left on the role";
+                        break;
+                    }
+                    if (hasWorkLocked(now, next_retry)) {
+                        break;
+                    }
+                    int64_t due = next_retry;
+                    if (next_release != 0 && (due == 0 || next_release < due)) {
+                        due = next_release;
+                    }
+                    if (due == 0) {
+                        sync.wait();
+                    } else {
+                        sync.waitMs(due > now ? static_cast<uint32_t>(due - now) : 1U);
+                    }
                 }
 
                 // 1. Always drain closing streams & parked handles first so old ALSA handles close
                 //    before any new handle on the same device is opened.
-                if (!closing_streams.empty() || !pending_close_pcms.empty()) {
+                if (!give_back.empty()) {
+                    // Handled below, outside the lock.
+                } else if (!closing_streams.empty() || !pending_close_pcms.empty()) {
                     to_close.swap(closing_streams);
                     to_close_pcms.swap(pending_close_pcms);
                 } else if (quit) {
                     moveAllToClosingLocked();
                     to_close.swap(closing_streams);
+                } else if (release_all_routes) {
+                    // stopAll(): the handles are closed (step 1 ran first), now the routes.
+                    release_all_routes = false;
+                    collectAskedRoutesLocked(give_back);
+                    give_back_why = "session ended";
                 } else {
-                    // 2. Open any stream waiting to be opened.
+                    // 2. Open any stream waiting to be opened (and due, when waiting for a route).
                     for (size_t i = 0; i < active_streams.size(); ++i) {
                         StreamEntry* e = active_streams[i];
-                        if (!e->closing && e->state == kNeedOpen) {
+                        if (!e->closing && e->state == kNeedOpen &&
+                            (e->retry_at_ms == 0 || e->retry_at_ms <= now)) {
                             e->state = kOpening;
                             to_open = e;
                             open_role = e->role;
                             open_dev = e->device_name;
                             open_ch = e->target_channels;
                             open_rate = e->target_rate;
+                            if (routeForRole(e->role) != 0U && e->route_deadline_ms == 0) {
+                                e->route_deadline_ms =
+                                    now + static_cast<int64_t>(config.route_open_retry_ms);
+                            }
+                            open_deadline_ms = e->route_deadline_ms;
+                            open_retries = e->route_retries;
                             break;
                         }
                     }
@@ -914,6 +1101,11 @@ struct EvoAudioSink::Impl {
                 }
             }
 
+            if (!give_back.empty()) {
+                releaseRoutes(give_back, give_back_why);
+                continue;
+            }
+
             if (!to_close.empty() || !to_close_pcms.empty()) {
                 closeAndDeleteList(to_close);
                 closePcmList(to_close_pcms);
@@ -936,12 +1128,30 @@ struct EvoAudioSink::Impl {
             if (to_open != NULL) {
                 void* pcm = NULL;
                 int err = -1;
+                // alpha.9: ask the car for the role's vMOST route before the first open. While
+                // it is being built (and not refused), only the primary PCM is tried: `auxbt`
+                // releases 01ch once the car has switched source.
+                const uint16_t route = routeForRole(open_role);
+                bool route_wait = false;
+                AudioRouteState route_state = kRouteIdle;
+                if (route != 0U) {
+                    if (open_retries == 0U) {
+                        CARPLAY_LOG_INFO(kTag, "audio route: %s stream needs vMOST route 0x%x before "
+                                         "ALSA %s", open_role == kRoleMedia ? "main" : "alt",
+                                         static_cast<unsigned>(route), open_dev.c_str());
+                    }
+                    routes->acquire(route);  // no-op while asked
+                    route_state = routes->state(route);
+                    route_wait = monotonicMillis() < open_deadline_ms &&
+                                 route_state != kRouteRefused && route_state != kRouteFailed;
+                }
                 // Visit 10: primary device, then the role's fallback chain; 2ch then 1ch.
                 std::vector<std::string> candidates(1U, open_dev);
                 const std::vector<std::string>* extra =
-                    (open_role == kRoleMedia) ? &config.media_fallback_devices
-                    : (open_role == kRoleAlt) ? &config.alt_fallback_devices
-                                              : NULL;
+                    route_wait                ? NULL
+                    : (open_role == kRoleMedia) ? &config.media_fallback_devices
+                    : (open_role == kRoleAlt)   ? &config.alt_fallback_devices
+                                                : NULL;
                 if (extra != NULL) {
                     for (size_t c = 0; c < extra->size(); ++c) {
                         if ((*extra)[c] != open_dev && !(*extra)[c].empty()) {
@@ -975,6 +1185,10 @@ struct EvoAudioSink::Impl {
                             }
                             open_dev = candidates[c];
                             open_ch = ch;
+                        } else if (route_wait && open_retries > 0U) {
+                            CARPLAY_LOG_DEBUG(kTag, "audio route: open ALSA %s (%u Hz, %u ch) retry %u "
+                                              "failed: %s", candidates[c].c_str(), open_rate, ch,
+                                              open_retries, api.snd_strerror(err));
                         } else {
                             CARPLAY_LOG_WARN(kTag, "audio route: open ALSA %s (%u Hz, %u ch) failed: %s",
                                              candidates[c].c_str(), open_rate, ch,
@@ -998,6 +1212,22 @@ struct EvoAudioSink::Impl {
                     } else if (err < 0) {
                         stats.open_failures += 1;
                     }
+                } else if ((err < 0 || pcm == NULL) && route_wait) {
+                    // Retry the primary PCM while the car builds the route (bounded by
+                    // route_open_retry_ms, then the fallback chain runs once).
+                    to_open->state = kNeedOpen;
+                    to_open->route_retries += 1U;
+                    const unsigned shift = to_open->route_retries < 3U ? to_open->route_retries - 1U : 2U;
+                    to_open->retry_at_ms = monotonicMillis() + static_cast<int64_t>(250U << shift);
+                    stats.route_open_retries += 1;
+                    if (to_open->route_retries == 1U) {
+                        CARPLAY_LOG_WARN(kTag, "audio route: ALSA %s busy (%s); retrying for up to %u ms "
+                                         "while vMOST route 0x%x is %s", open_dev.c_str(),
+                                         api.snd_strerror(err),
+                                         static_cast<unsigned>(config.route_open_retry_ms),
+                                         static_cast<unsigned>(route),
+                                         audioRouteStateName(route_state));
+                    }
                 } else if (err < 0 || pcm == NULL) {
                     CARPLAY_LOG_ERROR(kTag, "cannot open ALSA playback %s (%u Hz, %u ch): %s",
                                       open_dev.c_str(), open_rate, open_ch, api.snd_strerror(err));
@@ -1011,8 +1241,15 @@ struct EvoAudioSink::Impl {
                     to_open->device_name = open_dev;
                     to_open->target_channels = open_ch;
                     stats.streams_opened += 1;
-                    CARPLAY_LOG_INFO(kTag, "opened ALSA playback %s (%u Hz, %u ch)",
-                                     open_dev.c_str(), open_rate, open_ch);
+                    if (route != 0U) {
+                        CARPLAY_LOG_INFO(kTag, "opened ALSA playback %s (%u Hz, %u ch) under vMOST "
+                                         "route 0x%x (%s, %u retries)", open_dev.c_str(), open_rate,
+                                         open_ch, static_cast<unsigned>(route),
+                                         audioRouteStateName(route_state), open_retries);
+                    } else {
+                        CARPLAY_LOG_INFO(kTag, "opened ALSA playback %s (%u Hz, %u ch)",
+                                         open_dev.c_str(), open_rate, open_ch);
+                    }
                 }
                 continue;
             }
@@ -1107,6 +1344,15 @@ EvoAudioSink::~EvoAudioSink() {
     stop();
     delete impl_;
     impl_ = NULL;
+}
+
+void EvoAudioSink::setRouteManager(AudioRouteManager* routes,
+                                   uint16_t media_route,
+                                   uint16_t alt_route) {
+    ScopedSyncLock lock(impl_->sync);
+    impl_->routes = routes;
+    impl_->media_route = routes != NULL ? media_route : 0U;
+    impl_->alt_route = routes != NULL ? alt_route : 0U;
 }
 
 void EvoAudioSink::setAlsaApi(const AlsaApi& api) {
@@ -1230,6 +1476,10 @@ void EvoAudioSink::stopAll() {
     ScopedSyncLock lock(impl_->sync);
     if (!impl_->active_streams.empty()) {
         impl_->moveAllToClosingLocked();
+        impl_->sync.signal();
+    }
+    if (impl_->routes != NULL && impl_->started && !impl_->quit) {
+        impl_->release_all_routes = true;
         impl_->sync.signal();
     }
 }

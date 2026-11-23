@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "carplay/audio_rtp.hpp"
+#include "carplay/platform/audio_route.hpp"
 #include "carplay/platform/media_engine.hpp"
 
 namespace carplay {
@@ -143,8 +144,21 @@ struct EvoAudioConfig {
     /// (conf `audio_main_pcm` / `audio_alt_pcm`, comma lists whose first entry is the primary).
     /// Each candidate is opened with the role's channel count and, if that fails for 2 channels,
     /// again with 1 channel (mono dshare slots such as "7ch"). Every attempt is logged.
-    std::vector<std::string> media_fallback_devices;  // default {"7ch"} (unused dshare slot)
+    /// alpha.9: the default is "plug:7ch" - /etc/asound.conf defines pcm.7ch as a bare dshare
+    /// (S32_LE, 8 ch) without a plug wrapper, so bare "7ch" fails S16_LE set_params (Visit 10).
+    std::vector<std::string> media_fallback_devices;  // default {"plug:7ch"} (unused dshare slot)
     std::vector<std::string> alt_fallback_devices;    // default empty
+
+    /// alpha.9 vMOST ConnectionMaster audio routes (see audio_route.hpp and
+    /// EvoAudioSink::setRouteManager()).
+    /// While a role's route is being built, its primary PCM is retried (250 ms doubling to 1 s)
+    /// for up to this long before the fallback chain is tried (`auxbt` releases 01ch only after
+    /// the car has switched source).
+    uint32_t route_open_retry_ms;     // default 6000
+    /// The alt route is given back this long after the last alt stream stops (prompts come in
+    /// bursts). The media route is kept for the AirPlay session unless media_route_hold_ms > 0.
+    uint32_t alt_route_hold_ms;       // default 2000
+    uint32_t media_route_hold_ms;     // default 0 = keep until session end / stop
 
     EvoAudioConfig();
 };
@@ -182,6 +196,8 @@ public:
         uint64_t write_errors;
         uint64_t packet_loss_events;
         uint64_t parked_frames_discarded;
+        uint64_t route_open_retries;  // primary PCM re-opens while a vMOST route was being built
+        uint64_t route_releases;      // RemoveHighSyncConnection requests issued by the sink
         size_t active_streams;
         size_t parked_streams;
 
@@ -195,6 +211,8 @@ public:
               write_errors(0),
               packet_loss_events(0),
               parked_frames_discarded(0),
+              route_open_retries(0),
+              route_releases(0),
               active_streams(0),
               parked_streams(0) {}
     };
@@ -205,6 +223,12 @@ public:
 
     /// Injects a custom AlsaApi (must be called before start()).
     void setAlsaApi(const AlsaApi& api);
+    /// alpha.9: attaches the vMOST route manager (non-owning, before start(); NULL = no routes)
+    /// with the route per role (0 = none; the daemon uses 0x315 for media on "entertainment" and
+    /// 0x31A for alt on "carplay_alt"). Before a media/alt stream's PCM is opened its route is
+    /// acquired; routes are released when the role goes idle (alt: after alt_route_hold_ms), on
+    /// stopAll() (session end) and on stop().
+    void setRouteManager(AudioRouteManager* routes, uint16_t media_route, uint16_t alt_route);
 
     /// Starts the playback worker thread. If no AlsaApi was injected, loads libasound.so.2.
     /// Returns false if libasound symbols are unavailable or thread creation fails.
@@ -232,7 +256,8 @@ public:
     void setDucked(bool ducked);
     bool isDucked() const;
 
-    /// Closes all active streams without stopping the worker thread.
+    /// Closes all active streams without stopping the worker thread, then gives back every
+    /// vMOST route the sink asked for (after the ALSA handles are closed).
     void stopAll();
 
     Stats stats() const;

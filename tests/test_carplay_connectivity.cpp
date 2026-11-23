@@ -390,6 +390,126 @@ TEST_CASE(unavailableAuthProviderFailsAuthCleanly) {
     server.stop();
 }
 
+// alpha.9: the HU's ip6tables policy is DROP with nothing accepted on wlan0, so wireless CarPlay
+// (AirPlay over IPv6 link-local on the car AP) needs the same scoped hole as carplay0, on the
+// active AP interface, in its own chains, removed on teardown and at stop().
+TEST_CASE(wirelessSessionOpensAndClosesApFirewallHole) {
+    g_fake_now_ns = 20000000000LL;
+    plat::Reactor reactor(&fakeClockNs);
+    REQUIRE(reactor.init());
+    plat::OsRandomSource rng;
+    pairing::Identity id;
+    REQUIRE(pairing::generateIdentity(rng, id));
+    pairing::InMemoryPairingStore store;
+    info::AirPlayConfig ap_cfg = info::bmwEntryNav2_800x480(false);
+    NoopSessionListener sl;
+    NoopMediaHandler mh;
+    plat::SessionServerConfig scfg;
+    scfg.control_port = 0U;
+    plat::SessionServer server(reactor, ap_cfg, id, store, rng, sl, mh, NULL, scfg);
+    REQUIRE(server.start(plat::Address::ipv4Loopback(0U)));
+
+    plat::CarPlayConnectivity conn(reactor, rng);
+    RecordingConnListener listener;
+    MockBtTransport mock_bt;
+    MockAuthProvider mock_auth;
+    MockWlanCtrl mock_wlan;
+    MockApReader mock_ap_reader;
+    MockHostapdCtrl mock_ctrl;
+
+    fake_netfilter::FakeNetfilter nf;
+    nf.loadBmwVisit7();
+    const std::string bmw = nf.dumpS();
+    nf.chains["ENTRYCARPLAY_WIN"];  // stale chain from a crashed run
+    conn.setFirewallExecOpsForTest(&nf);
+    conn.setListener(&listener);
+    conn.setBtTransportForTest(&mock_bt);
+    conn.setIap2AuthProvider(&mock_auth);
+    conn.wifiAp().setWlanControllerForTest(&mock_wlan);
+    conn.wifiAp().setAccessPointReaderForTest(&mock_ap_reader);
+    conn.wifiAp().setHostapdCtrlForTest(&mock_ctrl);
+    conn.wifiAp().setNativeCapabilityForTest(1);
+
+    plat::CarPlayConnectivityConfig ccfg;
+    ccfg.enable_wireless = true;
+    ccfg.iap2_tick_interval_ms = 20;
+    ccfg.handoff_timeout_ms = 200;
+    ccfg.start_mdns_on_wireless = false;
+    ccfg.wifi_ap_config.backend = plat::kWifiApBackendNative;
+    CHECK(!ccfg.wireless_firewall_config.enabled);  // library default off; carplay.conf enables it
+    CHECK_EQ(std::string("ENTRYCARPLAY_WIN"), ccfg.wireless_firewall_config.chain_in);
+    CHECK_EQ(std::string("ENTRYCARPLAY_WOUT"), ccfg.wireless_firewall_config.chain_out);
+    CHECK(ccfg.wireless_firewall_config.ipv4);
+    ccfg.wireless_firewall_config.enabled = true;
+    ccfg.wireless_firewall_config.ipv4 = false;  // one fake table
+    ccfg.wireless_firewall_config.ip6tables_path = "/bin/sh";  // never executed (fake ops)
+    ccfg.handoff_timeout_ms = 2000;
+    REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+    CHECK(conn.wirelessFirewall() == NULL);  // created once the AP interface is known
+
+    plat::BtAddr peer;
+    REQUIRE(plat::BtAddr::parse("AA:BB:CC:DD:EE:02", peer));
+    mock_bt.connectPeer(peer);
+
+    // Complete detect + SYN/ACK + Ident + Auth -> brings up AP -> kConnWirelessWaitingAirPlay.
+    mock_bt.rx(Bytes(iap2::kDetectSequence, iap2::kDetectSequence + iap2::kDetectSequenceBytes));
+    iap2::LinkPacket acc_syn;
+    REQUIRE(iap2::LinkPacket::decode(&mock_bt.tx[iap2::kDetectSequenceBytes],
+                                     mock_bt.tx.size() - iap2::kDetectSequenceBytes, acc_syn));
+    iap2::SynPayload dev_syn;
+    dev_syn.sessions.push_back(iap2::SynSession(10U, iap2::kSessionTypeControl, 2U));
+    iap2::LinkPacket syn_ack;
+    syn_ack.control = static_cast<uint8_t>(iap2::kCtrlSyn | iap2::kCtrlAck);
+    syn_ack.seq = 10U;
+    syn_ack.ack = acc_syn.seq;
+    REQUIRE(dev_syn.encode(syn_ack.payload));
+    Bytes raw_syn_ack;
+    REQUIRE(syn_ack.encode(raw_syn_ack));
+    mock_bt.rx(raw_syn_ack);
+
+    uint8_t dev_seq = 10U;
+    mock_bt.rx(buildPeerFramePacket(dev_seq, acc_syn.seq, 10U, iap2::msg::kStartIdentification));
+    mock_bt.rx(buildPeerFramePacket(dev_seq, acc_syn.seq, 10U, iap2::msg::kIdentificationAccepted));
+    mock_bt.rx(buildPeerFramePacket(dev_seq, acc_syn.seq, 10U, iap2::msg::kRequestAuthenticationCertificate));
+    iap2::ParameterList chal;
+    chal.addRaw(iap2::param::kAuthChallengeData, Bytes(16U, 0x11U));
+    mock_bt.rx(buildPeerFramePacket(dev_seq, acc_syn.seq, 10U,
+                                    iap2::msg::kRequestAuthenticationChallengeResponse, chal));
+    mock_bt.rx(buildPeerFramePacket(dev_seq, acc_syn.seq, 10U, iap2::msg::kAuthenticationSucceeded));
+
+    CHECK_EQ(plat::kConnWirelessWaitingAirPlay, conn.state());
+    CHECK_EQ(plat::kWifiApRunning, conn.wifiAp().state());
+    REQUIRE(conn.wirelessFirewall() != NULL);
+    for (int i = 0; i < 40; ++i) {
+        g_fake_now_ns += 10LL * 1000000LL;
+        reactor.runOnce(0);
+    }
+    CHECK_EQ(static_cast<int>(plat::kFirewallOpen),
+             static_cast<int>(conn.wirelessFirewall()->state()));
+    CHECK_EQ(std::string("-j ENTRYCARPLAY_WIN"), nf.chains["INPUT"][0]);
+    CHECK_EQ(1U, nf.countRule("INPUT", "-j ENTRYCARPLAY_WIN"));
+    CHECK_EQ(1U, nf.countRule("OUTPUT", "-j ENTRYCARPLAY_WOUT"));
+    CHECK_EQ(1U, nf.countRule("ENTRYCARPLAY_WIN", "-i wlan0 -j ACCEPT"));
+    CHECK_EQ(1U, nf.countRule("ENTRYCARPLAY_WOUT", "-o wlan0 -j ACCEPT"));
+    CHECK_EQ(0U, nf.countRule("INPUT", "-j ENTRYCARPLAY_IN"));  // the wired hole stays closed
+
+    // Handoff timeout -> wireless teardown closes the hole (no linger).
+    for (int i = 0; i < 260; ++i) {
+        g_fake_now_ns += 10LL * 1000000LL;
+        reactor.runOnce(0);
+    }
+    CHECK_EQ(plat::kWifiApStopped, conn.wifiAp().state());
+    CHECK_EQ(static_cast<int>(plat::kFirewallClosed),
+             static_cast<int>(conn.wirelessFirewall()->state()));
+    CHECK_EQ(bmw, nf.dumpS());
+    CHECK(nf.policy_changes.empty());
+
+    conn.stop();
+    CHECK(conn.wirelessFirewall() == NULL);
+    CHECK_EQ(bmw, nf.dumpS());
+    server.stop();
+}
+
 TEST_CASE(wirelessHandoffTimeoutTearsDownApAndReturnsToWaiting) {
     g_fake_now_ns = 20000000000LL;
     plat::Reactor reactor(&fakeClockNs);

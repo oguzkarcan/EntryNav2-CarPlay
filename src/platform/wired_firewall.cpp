@@ -95,6 +95,18 @@ std::string FirewallCommand::toString() const {
     return out;
 }
 
+WiredFirewallConfig makeWirelessFirewallConfig() {
+    WiredFirewallConfig c;
+    c.enabled = true;
+    c.ipv6 = true;
+    c.ipv4 = true;
+    c.interface_name = "wlan0";
+    c.chain_in = wired_firewall::kWirelessChainIn;
+    c.chain_out = wired_firewall::kWirelessChainOut;
+    c.close_linger_ms = 0;
+    return c;
+}
+
 WiredFirewallConfig::WiredFirewallConfig()
     : enabled(false),
       ipv6(true),

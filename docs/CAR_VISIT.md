@@ -1103,3 +1103,61 @@ Visit 7 (`2026-11-22 visit 7`, same `HU_ENTRYNAV2`, `/etc/version` `202402191339
 5. **Pull logs:** `grep -E "audio|evo_audio|ddp|mfi|airplay:|media: screen" /tmp/entry-carplay-service.log`, plus `last_run.txt`, `app.log` and the full service log.
 
 *Minor:* `media: screen type 110: skipped message opcode 2 (0 bytes)` about once per second is an empty keep-alive message on the screen stream and is harmless (the log is limited to the first three). The empty CarPlay home-screen tile next to Calendar was not investigated.
+
+### 20. Visit 10 Results & Visit 11 Runbook — OEM vMOST audio routes, wireless readiness
+
+**Visit 10 (alpha.8, `fbdde22`, 2017 F20 `HU_ENTRYNAV2`, `/etc/version` `202402191339`):**
+1. **Wired video and iDrive knob work** (133–1034 H.264 frames per session, 0 dropped; `older CCS (E5.01, C10/C20)`).
+2. **Test A / A2 (`audio_output=bluetooth`, `ddp_handoff=0`):** the MFi probe on the shared `/dev/i2c-0` **succeeded while DDPServer was running** (`dev=0x05 fw=0x01 proto=2.0 id=0x00000200`), and the unit ran **16+ minutes with 0 unexpected resets**. But the wired USB switch 2→6 failed while DDPServer was alive: with `detach_usbfs_driver=0` usbfs blocked the claim; with `detach_usbfs_driver=1` `SET_CONFIGURATION(6)` returned 0 and BMW's `DDPServer`/`vmostAuxInUSB` reset the iPhone to `bConfigurationValue=0` within 200–250 ms (8/8 retries). **Wired CarPlay therefore still needs DDPServer stopped; wireless does not.**
+3. **Test B (`audio_output=carplay`, `audio_main_pcm=entertainment,7ch`, `ddp_handoff=1`):** `entertainment` (`01ch`) failed with `destination channel specified in bindings is already used` (`auxbt` = `vmostAuxInBT` keeps `/dev/snd/pcmC0D0p` open even after DDPServer stops). Bare `7ch` failed with `Sample format not available for PLAYBACK` (`pcm.7ch` is a bare `dshare`, `S32_LE`, 8 ch, no `plug`). ResetMgr reset at `ddp_stopped_total_s=343` (~5 m 43 s, CoreDump 26): **stopping DDPServer causes the ~5.5–6.5 min reset.**
+4. **Test B2 (`audio_main_pcm=entertainment,plug:7ch,carplay_alt`, `ddp_handoff=1`, iDrive switched to FM radio):** with FM selected `auxbt` released `01ch` and `evo_audio: opened ALSA playback entertainment (44100 Hz, 2 ch)`, but **nothing was audible** (only FM): opening the PCM does not connect the TDM slot to the Dirana amplifier.
+5. **Explanation (AA-EntryNav, `platform/audio_route.*`):** BMW's audio manager connects a PCM to the speakers only when asked over vMOST `ConnectionMaster` (`FBlock 0x03`, `inst 0x00`): `0x053 BuildHighSyncConnection` / `0x054 RemoveHighSyncConnection`, `StartResultAck` (OpType 6), payload `[handle u16 BE][route u16 BE]`; the car answers `ProcessingAck` (0xA) about once per second, then `ResultAck` (0xD) or an error (0x9 / 0xF). Route `0x315` = CarPlay main media → `pcm.entertainment` (BT audio unselected so `auxbt` releases `01ch`, Dirana speakers, volume knob); `0x31A` = CarPlay alt audio → `pcm.carplay_alt` (radio ducked).
+
+**Changes in alpha.9:**
+- **vMOST audio routes** (`audio_route.{hpp,cpp}`, `vmost_audio_route=1` default, `--no-vmost-audio-route`). With `audio_output=carplay` the main stream asks for `0x315` before its first `entertainment` open and the alt stream for `0x31A` before `carplay_alt`. While the route is being built, only the primary PCM is retried (250 ms → 1 s backoff, up to 6 s); then the fallback chain runs once (immediately if the car refuses the route). `0x315` is kept for the AirPlay session; `0x31A` is given back 2 s after the last prompt. Every route asked for is removed (`0x054`) after the ALSA handles close on session end, `STOP`, daemon exit and SIGTERM/SIGINT exit, even if the build timed out.
+- Each request runs in a bounded child `carplayd --audio-route build|remove <hex>` (no shell; 12 s/6 s wait + 3 s margin; handle `0xA5nn`; one libvmostclient connection per process, carplayd's own is EvoKnob's). Log lines (`grep audio_route`): `BuildHighSyncConnection requested`, the child's `... StartResultAck handle 0xa5nn payload a5nn0315`, `ResultAck after N ms (K ProcessingAck) -> connected to the speakers` or `refused by the car (OpType 0x9)` / `no final answer`, and `vMOST route 0x315 build: granted in N ms`. `evo_audio` logs `opened ALSA playback entertainment ... under vMOST route 0x315 (held, N retries)`. At exit: `vMOST routes shut down (drained; ... builds=1 removes=1 granted=2 ...)`.
+- Default main chain is now `entertainment,plug:7ch`.
+- **Wireless fixes** (see `docs/CONNECTIVITY.md` "Wireless readiness audit"): Wi-Fi AP switch via `carplayd --wlan-ap on|off` child (the in-process vMOST session would have broken EvoKnob), scoped wireless firewall hole `ENTRYCARPLAY_WIN/WOUT` on the AP interface (IPv6 + IPv4), `libvmostclient` absolute-path fallback, hostapd fallback on 2.4 GHz channel 6, DDPServer logging for wireless.
+- `libEntryCarPlay.so` is unchanged (none of its objects changed), so Visit 11 can hot-swap `carplayd` alone.
+
+**Visit 11 Runbook (English).** Package: `carplay-visit.tar.gz` (alpha.9). Check `sha256sum -c carplay-visit.tar.gz.sha256`, then inside `carplay-visit/`: `sha256sum -c SHA256SUMS` and `BUILD_INFO.txt`.
+
+1. **Install (hot-swap carplayd only):** stop CarPlay from the menu, then
+   ```sh
+   scp carplay-visit/carplayd root@169.254.1.0:/tmp/carplayd.alpha9
+   ssh root@169.254.1.0 '
+     sha256sum /tmp/carplayd.alpha9; mount -o remount,rw /
+     cp /opt/carplay/carplayd /opt/carplay/carplayd.alpha8 && cp /tmp/carplayd.alpha9 /opt/carplay/carplayd
+     chmod 0755 /opt/carplay/carplayd; sync; mount -o remount,ro /
+     /opt/carplay/carplayd --version; /opt/carplay/carplayd --compat | grep -E "config|firewall|mfi"'
+   ```
+   `--compat` must show `vmost_audio_route=1` (and the wireless keys). Before any test, note `ls /var/local/data/ResetMgr/CoreDump/` and `pidof DDPServer vmostAuxInBT`.
+2. **Route helper dry run (no iPhone, ~1 min, optional but recommended):** with BMW radio playing, run
+   `ssh root@169.254.1.0 'LD_LIBRARY_PATH=/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib /opt/carplay/carplayd --audio-route build 315; echo rc=$?'`
+   Expect `ResultAck after ... -> connected to the speakers`, `rc=0`, and iDrive leaving its Bluetooth/radio source. Then `... --audio-route remove 315` (`rc=0`): the radio must come back. `rc=3` = the car refused, `rc=4` = no answer, `rc=5` = vMOST not reachable — send the output back and skip Test 1.
+3. **Test 1 — wired CarPlay + vMOST audio (~2 min):** `carplay.conf`:
+   ```
+   wired=1
+   wireless=0
+   mfi_i2c=/dev/i2c-0:0x10
+   ddp_handoff=1
+   audio_output=carplay
+   vmost_audio_route=1
+   audio_main_pcm=entertainment,plug:7ch
+   audio_alt_pcm=carplay_alt
+   ```
+   Reboot (or restart the service), plug the iPhone, start CarPlay, play music for ~30 s: **speakers must play CarPlay audio** and the **iDrive volume knob must change its level**. Trigger one Maps prompt or Siri (alt `0x31A`: radio ducked/prompt audible). Then end CarPlay from the menu **within ~2 min of the DDPServer stop** (the ~5.5 min reset still applies to `ddp_handoff=1`). Expected: `audio_route: vMOST route 0x315 remove: granted` and BMW radio/BT audio returns **without a reboot**. Grep: `grep -E "audio_route|evo_audio|audio route|ddp:" /tmp/entry-carplay-service.log`.
+4. **Test 2 — wireless CarPlay with DDPServer running (primary goal, ~10 min):** `carplay.conf`:
+   ```
+   wired=0
+   wireless=1
+   mfi_i2c=/dev/i2c-0:0x10
+   ddp_handoff=0
+   audio_output=carplay
+   vmost_audio_route=1
+   wireless_firewall=1
+   wireless_firewall_ipv4=1
+   ```
+   (Fallback variant: `audio_output=bluetooth` with the iPhone paired to the car.) Pair/connect the iPhone over Bluetooth, start wireless CarPlay. Expected log order: ALPS slot 5 borrow, iAP2 identification + MFi auth (shared bus, DDPServer alive), `evo-wlan: helper --wlan-ap on 2000: exit=0 ... switched_on_by_us=...`, `car-native Wi-Fi AP ready on wlan0`, `wireless firewall: opening ACCEPT hole on wlan0`, `firewall: ... rc=0`, `0x5703` / `0x4301` sent, then AirPlay `/info` + pair-verify over Wi-Fi and the iDrive knob still working (EvoKnob unaffected by the AP switch). While it runs: `ssh ... 'ip6tables -S | grep ENTRYCARPLAY; iptables -S | grep ENTRYCARPLAY; iw dev; pidof DDPServer'`. Keep the session > 8 min: **0 resets expected** (`ddp: DDPServer stopped` must never appear). Verify audio (route `0x315`), then end CarPlay, start **Android Auto** (AA-EntryNav) and back to CarPlay **without a reboot**; after CarPlay stops, `ip6tables -S | grep -c ENTRYCARPLAY` must print `0`.
+5. **Pull logs and state:** service log, `app.log`, `last_run.txt`, CoreDump listing (compare with step 1), `ip6tables -S`, `iptables -S`, `cat /proc/asound/card0/pcm0p/sub0/status` while music plays.
+6. **Rollback:** `cp /opt/carplay/carplayd.alpha8 /opt/carplay/carplayd` (rw remount), or `vmost_audio_route=0` / `wireless_firewall=0` in `carplay.conf`.

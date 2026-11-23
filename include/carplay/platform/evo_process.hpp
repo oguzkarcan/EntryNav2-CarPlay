@@ -39,6 +39,13 @@ bool runCommand(const std::string& executable,
                 int timeout_ms = 2000,
                 CommandReport* diagnostic = NULL);
 
+/// alpha.9: path of this process's own `carplayd` binary for helper subprocesses
+/// (`carplayd --audio-route ...`, `carplayd --wlan-ap ...`). libvmostclient allows one vmostd
+/// connection per process and carplayd's belongs to EvoKnob, so every other vMOST request runs in
+/// a short child. Returns "" (with `why_out`) when /proc/self/exe is unreadable or is not named
+/// carplayd* - a host test binary must never re-execute itself as a helper.
+std::string selfHelperExecutable(std::string* why_out = NULL);
+
 }  // namespace platform
 }  // namespace carplay
 

@@ -30,6 +30,7 @@
 #include <linux/nl80211.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 #endif
@@ -1003,6 +1004,183 @@ TEST_CASE(wifiLinkParsersFormattingAndLog) {
     ::close(listen_fd);
 #endif
 }
+
+// =================================================================================================
+// alpha.9: out-of-process vMOST WLAN requests (one libvmostclient connection per process)
+// =================================================================================================
+
+TEST_CASE(wlanHelperResultLineFormatAndParse) {
+    plat::WlanRequestResult r;
+    r.connected = true;
+    r.state_before = 0;
+    r.sent = true;
+    r.state_after = 1;
+    r.reply_op = 13;
+    r.messages = 3U;
+    r.switched_on_by_us = true;
+    const std::string line = plat::formatWlanHelperResult(true, r);
+    CHECK_EQ(std::string("wlan-ap-result ok=1 connected=1 state_before=0 sent=1 state_after=1 "
+                         "reply_op=13 messages=3 switched_on_by_us=1"),
+             line);
+    bool ok = false;
+    plat::WlanRequestResult back;
+    REQUIRE(plat::parseWlanHelperResult("[I] evo-wlan: log line\n" + line + "\n", ok, back));
+    CHECK(ok);
+    CHECK(back.connected);
+    CHECK_EQ(0, back.state_before);
+    CHECK(back.sent);
+    CHECK_EQ(1, back.state_after);
+    CHECK_EQ(13, back.reply_op);
+    CHECK_EQ(3U, back.messages);
+    CHECK(back.switched_on_by_us);
+
+    plat::WlanRequestResult none;
+    CHECK(plat::parseWlanHelperResult(plat::formatWlanHelperResult(false, none), ok, back));
+    CHECK(!ok);
+    CHECK_EQ(-1, back.state_before);
+    CHECK_EQ(-1, back.reply_op);
+    CHECK(!plat::parseWlanHelperResult("", ok, back));
+    CHECK(!plat::parseWlanHelperResult("x wlan-ap-result ok=1", ok, back));  // not at line start
+    CHECK(!plat::parseWlanHelperResult("wlan-ap-result ok=1 connected=1", ok, back));  // truncated
+    CHECK(!plat::parseWlanHelperResult(
+        "wlan-ap-result ok=7 connected=1 state_before=0 sent=1 state_after=1 reply_op=13 messages=3 "
+        "switched_on_by_us=1",
+        ok, back));
+    CHECK(plat::wlanHelperTimeoutMs(2000U) > 2000U + 1500U);
+}
+
+#ifndef _WIN32
+namespace {
+
+std::string writeHelperScript(const char* body) {
+    char path[] = "/tmp/carplay_wlan_helper_XXXXXX";
+    const int fd = mkstemp(path);
+    if (fd < 0) {
+        return std::string();
+    }
+    const std::string text = std::string("#!/bin/sh\n") + body;
+    const ssize_t n = write(fd, text.data(), text.size());
+    close(fd);
+    if (n != static_cast<ssize_t>(text.size()) || chmod(path, 0700) != 0) {
+        unlink(path);
+        return std::string();
+    }
+    return std::string(path);
+}
+
+bool pumpUntil(plat::Reactor& reactor, const int* counter, int target, int timeout_ms = 8000) {
+    const int64_t deadline = plat::monotonicMillis() + timeout_ms;
+    while (*counter < target && plat::monotonicMillis() < deadline) {
+        reactor.runOnce(10);
+    }
+    return *counter >= target;
+}
+
+}  // namespace
+
+TEST_CASE(subprocessWlanControllerRunsHelperOffTheReactor) {
+    plat::Reactor reactor;
+    REQUIRE(reactor.init());
+    // Echoes the args it got, then a result line matching the verb.
+    const std::string helper = writeHelperScript(
+        "echo \"[I] evo-wlan: helper args $1 $2 $3\" 1>&2\n"
+        "if [ \"$2\" = on ]; then\n"
+        "  echo 'wlan-ap-result ok=1 connected=1 state_before=0 sent=1 state_after=1 reply_op=13 "
+        "messages=4 switched_on_by_us=1'\n"
+        "  exit 0\n"
+        "fi\n"
+        "echo 'wlan-ap-result ok=0 connected=1 state_before=-1 sent=1 state_after=-1 reply_op=9 "
+        "messages=1 switched_on_by_us=0'\n"
+        "exit 1\n");
+    REQUIRE(!helper.empty());
+    {
+        plat::SubprocessWlanController ctrl(reactor, helper);
+        RecordingWlanListener l;
+        ctrl.setListener(&l);
+        ctrl.setAvailableForTest(1);
+        CHECK(ctrl.isAvailable());
+        CHECK(!ctrl.isBusy());
+
+        std::string err;
+        REQUIRE(ctrl.beginEnable(2000U, &err));
+        CHECK(ctrl.isBusy());
+        CHECK(!ctrl.beginEnable(2000U, &err));  // one at a time
+        CHECK(err.find("in progress") != std::string::npos);
+        REQUIRE(pumpUntil(reactor, &l.enable_calls, 1));
+        CHECK(!ctrl.isBusy());
+        CHECK(l.last_enable_ok);
+        CHECK(l.last_enable_result.switched_on_by_us);
+        CHECK_EQ(0, l.last_enable_result.state_before);
+        CHECK_EQ(13, l.last_enable_result.reply_op);
+
+        REQUIRE(ctrl.beginDisable(1000U, &err));
+        REQUIRE(pumpUntil(reactor, &l.disable_calls, 1));
+        CHECK(!l.last_disable_ok);
+        CHECK_EQ(9, l.last_disable_result.reply_op);
+        CHECK(l.last_error.find("switch off") != std::string::npos);
+
+        // cancel() drops the pending result: the listener is never called.
+        REQUIRE(ctrl.beginEnable(2000U, &err));
+        ctrl.cancel();
+        CHECK(!ctrl.isBusy());
+        for (int i = 0; i < 100; ++i) {
+            reactor.runOnce(10);
+        }
+        CHECK_EQ(1, l.enable_calls);
+
+        // restoreSync runs `off` synchronously (after the cancelled helper finished).
+        CHECK(!ctrl.restoreSync(1000U, &err));
+        CHECK(!err.empty());
+        ctrl.setListener(NULL);
+    }
+    {
+        // A helper that prints no result line, and one that cannot be spawned.
+        const std::string mute = writeHelperScript("exit 0\n");
+        REQUIRE(!mute.empty());
+        plat::SubprocessWlanController ctrl(reactor, mute);
+        RecordingWlanListener l;
+        ctrl.setListener(&l);
+        std::string err;
+        REQUIRE(ctrl.beginEnable(500U, &err));
+        REQUIRE(pumpUntil(reactor, &l.enable_calls, 1));
+        CHECK(!l.last_enable_ok);
+        CHECK(l.last_error.find("no result line") != std::string::npos);
+        ctrl.setListener(NULL);
+        unlink(mute.c_str());
+
+        plat::SubprocessWlanController missing(reactor, "/nonexistent/carplayd");
+        plat::WlanRequestResult r;
+        CHECK(!missing.runHelper(true, 500U, r, err));
+        CHECK(err.find("spawn_error") != std::string::npos);
+    }
+    {
+        // Default executable = this test binary: refused, never re-executed.
+        plat::SubprocessWlanController self(reactor);
+        std::string err;
+        CHECK(!self.beginEnable(500U, &err));
+        CHECK(err.find("not carplayd") != std::string::npos);
+        CHECK(!self.isBusy());
+    }
+    unlink(helper.c_str());
+}
+
+TEST_CASE(wlanHelperMainUsesSyncVmostRequest) {
+    const plat::VmostApi api = makeFakeVmostApi();
+    CHECK_EQ(2, plat::wlanApHelperMain("toggle", "2000", &api));
+    CHECK_EQ(2, plat::wlanApHelperMain("on", "50", &api));
+    CHECK_EQ(2, plat::wlanApHelperMain("on", "abc", &api));
+    CHECK_EQ(2, plat::wlanApHelperMain("on", NULL, &api));
+
+    FakeVmostBus bus;
+    REQUIRE(bus.openPair());
+    bus.initial_state = 0;
+    g_bus = &bus;
+    CHECK_EQ(0, plat::wlanApHelperMain("on", "300", &api));
+    REQUIRE(bus.sent.size() == 2U);
+    CHECK_BYTES_EQ(test_support::hexToBytes("574101"), bus.sent[1].data);
+    g_bus = NULL;
+}
+#endif
 
 int main() {
     return test_support::runAll("test_evo_wlan");

@@ -3,8 +3,13 @@
 #include "carplay/platform/evo_wlan.hpp"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include <sstream>
+#include <vector>
+
+#include "carplay/platform/evo_process.hpp"
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/net_compat.hpp"
 
@@ -665,6 +670,322 @@ void EvoWlanController::onTimer(uint32_t timer_id) {
     if (mode_ == kModeDisableWaitAck) {
         completeOperation(false, false, "timed out waiting for SelectWLANState3(0) reply");
     }
+}
+
+// ---- alpha.9: SubprocessWlanController ----
+
+std::string formatWlanHelperResult(bool ok, const WlanRequestResult& r) {
+    char buf[200];
+    snprintf(buf, sizeof(buf),
+             "wlan-ap-result ok=%d connected=%d state_before=%d sent=%d state_after=%d reply_op=%d "
+             "messages=%u switched_on_by_us=%d",
+             ok ? 1 : 0, r.connected ? 1 : 0, r.state_before, r.sent ? 1 : 0, r.state_after,
+             r.reply_op, r.messages, r.switched_on_by_us ? 1 : 0);
+    return std::string(buf);
+}
+
+namespace {
+bool parseIntField(const std::string& line, const char* key, long lo, long hi, long& out) {
+    const std::string needle = std::string(" ") + key + "=";
+    const size_t at = line.find(needle);
+    if (at == std::string::npos) {
+        return false;
+    }
+    const char* p = line.c_str() + at + needle.size();
+    char* end = NULL;
+    const long v = strtol(p, &end, 10);
+    if (end == p || (*end != '\0' && *end != ' ' && *end != '\r') || v < lo || v > hi) {
+        return false;
+    }
+    out = v;
+    return true;
+}
+}  // namespace
+
+bool parseWlanHelperResult(const std::string& text, bool& ok, WlanRequestResult& r) {
+    static const char kPrefix[] = "wlan-ap-result";
+    size_t at = text.find(kPrefix);
+    if (at == std::string::npos || (at > 0U && text[at - 1U] != '\n')) {
+        return false;
+    }
+    size_t end = text.find('\n', at);
+    if (end == std::string::npos) {
+        end = text.size();
+    }
+    const std::string line = text.substr(at, end - at);
+    long okv = 0, conn = 0, before = 0, sent = 0, after = 0, op = 0, msgs = 0, ours = 0;
+    if (!parseIntField(line, "ok", 0, 1, okv) || !parseIntField(line, "connected", 0, 1, conn) ||
+        !parseIntField(line, "state_before", -1, 255, before) ||
+        !parseIntField(line, "sent", 0, 1, sent) ||
+        !parseIntField(line, "state_after", -1, 255, after) ||
+        !parseIntField(line, "reply_op", -1, 15, op) ||
+        !parseIntField(line, "messages", 0, 1000000, msgs) ||
+        !parseIntField(line, "switched_on_by_us", 0, 1, ours)) {
+        return false;
+    }
+    ok = okv != 0;
+    r = WlanRequestResult();
+    r.connected = conn != 0;
+    r.state_before = static_cast<int>(before);
+    r.sent = sent != 0;
+    r.state_after = static_cast<int>(after);
+    r.reply_op = static_cast<int>(op);
+    r.messages = static_cast<unsigned>(msgs);
+    r.switched_on_by_us = ours != 0;
+    return true;
+}
+
+int wlanApHelperMain(const char* verb, const char* wait_ms_text, const VmostApi* api_override) {
+    const bool on = verb != NULL && strcmp(verb, "on") == 0;
+    const bool off = verb != NULL && strcmp(verb, "off") == 0;
+    char* end = NULL;
+    const unsigned long wait = wait_ms_text != NULL ? strtoul(wait_ms_text, &end, 10) : 0UL;
+    if ((!on && !off) || wait_ms_text == NULL || end == wait_ms_text || *end != '\0' || wait < 100UL ||
+        wait > 30000UL) {
+        printf("wlan-ap: usage: --wlan-ap on|off <wait_ms 100..30000>\n");
+        return 2;
+    }
+    WlanRequestResult r;
+    const bool ok = on ? requestWlanAccessPoint(static_cast<unsigned>(wait), &r, api_override)
+                       : releaseWlanAccessPoint(static_cast<unsigned>(wait), &r, api_override);
+    const std::string line = formatWlanHelperResult(ok, r);
+    printf("%s\n", line.c_str());
+    fflush(stdout);
+    return ok ? 0 : 1;
+}
+
+unsigned wlanHelperTimeoutMs(unsigned wait_ms) {
+    // requestWlanAccessPoint: Get (<= 1 s) + SelectWLANState3 wait + state wait (<= 0.5 s),
+    // plus load/connect/register.
+    return wait_ms + 1000U + 500U + 3000U;
+}
+
+SubprocessWlanController::SubprocessWlanController(Reactor& reactor, const std::string& executable)
+    : reactor_(reactor),
+      listener_(NULL),
+      executable_(executable),
+      available_override_(-1),
+      worker_(),
+      worker_started_(false),
+      mu_(),
+      busy_(false),
+      running_(false),
+      req_on_(false),
+      req_wait_ms_(0U),
+      generation_(0U),
+      req_generation_(0U),
+      res_ready_(false),
+      res_ok_(false),
+      res_(),
+      res_error_() {}
+
+SubprocessWlanController::~SubprocessWlanController() {
+    cancel();
+    joinWorker();
+    reactor_.cancelPosted(&SubprocessWlanController::onPosted, this);
+}
+
+bool SubprocessWlanController::isAvailable() const {
+    if (available_override_ >= 0) {
+        return available_override_ > 0;
+    }
+    return isVmostDaemonPresent();
+}
+
+bool SubprocessWlanController::isBusy() const {
+    LockGuard lock(mu_);
+    return busy_;
+}
+
+void SubprocessWlanController::joinWorker() {
+    if (worker_started_) {
+        worker_.join();
+        worker_started_ = false;
+    }
+}
+
+bool SubprocessWlanController::runHelper(bool on,
+                                         unsigned wait_ms,
+                                         WlanRequestResult& result,
+                                         std::string& error) {
+    result = WlanRequestResult();
+    error.clear();
+    std::string exe = executable_;
+    if (exe.empty()) {
+        exe = selfHelperExecutable(&error);
+        if (exe.empty()) {
+            return false;
+        }
+    }
+    char wait_buf[16];
+    snprintf(wait_buf, sizeof(wait_buf), "%u", wait_ms);
+    std::vector<std::string> args;
+    args.push_back("--wlan-ap");
+    args.push_back(on ? "on" : "off");
+    args.push_back(wait_buf);
+    std::string out;
+    CommandReport rep;
+    const unsigned bound = wlanHelperTimeoutMs(wait_ms);
+    const int64_t t0 = monotonicMillis();
+    runCommand(exe, args, out, static_cast<int>(bound), &rep);
+    const unsigned ms = static_cast<unsigned>(monotonicMillis() - t0);
+    bool ok = false;
+    const bool parsed = parseWlanHelperResult(rep.text, ok, result);
+    CARPLAY_LOG_INFO(kTag, "helper `--wlan-ap %s %u`: exit=%d signal=%d timed_out=%d in %u ms: %s",
+                     on ? "on" : "off", wait_ms, rep.exit_code, rep.signal, rep.timed_out ? 1 : 0, ms,
+                     parsed ? formatWlanHelperResult(ok, result).c_str() : "no result line");
+    if (rep.spawn_error != 0 || rep.timed_out || rep.signal != 0 || !parsed) {
+        std::ostringstream oss;
+        oss << "vMOST WLAN helper " << (on ? "on" : "off") << " failed (spawn_error=" << rep.spawn_error
+            << " timed_out=" << (rep.timed_out ? 1 : 0) << " signal=" << rep.signal
+            << " exit=" << rep.exit_code << (parsed ? "" : ", no result line") << ")";
+        error = oss.str();
+        return false;
+    }
+    if (!ok) {
+        error = on ? "failed to enable car-native Wi-Fi AP via vMOST"
+                   : "failed to switch off car-native Wi-Fi AP via vMOST";
+    }
+    return ok;
+}
+
+bool SubprocessWlanController::begin(bool on, unsigned timeout_ms, std::string* error_out) {
+    {
+        LockGuard lock(mu_);
+        if (busy_) {
+            setError(error_out, "vMOST WLAN operation already in progress");
+            return false;
+        }
+    }
+    // A cancelled helper may still be finishing (bounded by wlanHelperTimeoutMs).
+    joinWorker();
+    reactor_.cancelPosted(&SubprocessWlanController::onPosted, this);
+    if (executable_.empty()) {
+        std::string why;
+        if (selfHelperExecutable(&why).empty()) {
+            setError(error_out, why);
+            return false;
+        }
+    }
+    {
+        LockGuard lock(mu_);
+        busy_ = true;
+        running_ = true;
+        req_on_ = on;
+        req_wait_ms_ = timeout_ms > 0U ? timeout_ms : (on ? 2000U : 1000U);
+        generation_ += 1U;
+        req_generation_ = generation_;
+        res_ready_ = false;
+        res_ok_ = false;
+        res_ = WlanRequestResult();
+        res_error_.clear();
+    }
+    if (!worker_.start(&SubprocessWlanController::workerEntry, this)) {
+        LockGuard lock(mu_);
+        busy_ = false;
+        running_ = false;
+        setError(error_out, "cannot start vMOST WLAN helper thread");
+        return false;
+    }
+    worker_started_ = true;
+    return true;
+}
+
+bool SubprocessWlanController::beginEnable(unsigned timeout_ms, std::string* error_out) {
+    return begin(true, timeout_ms, error_out);
+}
+
+bool SubprocessWlanController::beginDisable(unsigned timeout_ms, std::string* error_out) {
+    return begin(false, timeout_ms, error_out);
+}
+
+void SubprocessWlanController::workerEntry(void* arg) {
+    SubprocessWlanController* self = static_cast<SubprocessWlanController*>(arg);
+    bool on = false;
+    unsigned wait = 0U;
+    unsigned gen = 0U;
+    {
+        LockGuard lock(self->mu_);
+        on = self->req_on_;
+        wait = self->req_wait_ms_;
+        gen = self->req_generation_;
+    }
+    WlanRequestResult r;
+    std::string err;
+    const bool ok = self->runHelper(on, wait, r, err);
+    bool post = false;
+    {
+        LockGuard lock(self->mu_);
+        self->running_ = false;
+        if (self->busy_ && gen == self->generation_) {
+            self->res_ready_ = true;
+            self->res_ok_ = ok;
+            self->res_ = r;
+            self->res_error_ = err;
+            post = true;
+        }
+    }
+    if (post && !self->reactor_.post(&SubprocessWlanController::onPosted, self)) {
+        CARPLAY_LOG_WARN(kTag, "vMOST WLAN helper result could not be posted to the reactor");
+        LockGuard lock(self->mu_);
+        self->busy_ = false;
+        self->res_ready_ = false;
+    }
+}
+
+void SubprocessWlanController::onPosted(void* ctx) {
+    static_cast<SubprocessWlanController*>(ctx)->deliver();
+}
+
+void SubprocessWlanController::deliver() {
+    bool on = false;
+    bool ok = false;
+    WlanRequestResult r;
+    std::string err;
+    {
+        LockGuard lock(mu_);
+        if (!busy_ || !res_ready_) {
+            return;
+        }
+        busy_ = false;
+        res_ready_ = false;
+        on = req_on_;
+        ok = res_ok_;
+        r = res_;
+        err = res_error_;
+    }
+    joinWorker();  // the helper thread posted as its last step
+    WlanControllerListener* l = listener_;
+    if (l == NULL) {
+        return;
+    }
+    if (on) {
+        l->onWlanEnableResult(ok, r, err);
+    } else {
+        l->onWlanDisableResult(ok, r, err);
+    }
+}
+
+void SubprocessWlanController::cancel() {
+    LockGuard lock(mu_);
+    if (busy_) {
+        generation_ += 1U;
+        busy_ = false;
+        res_ready_ = false;
+    }
+}
+
+bool SubprocessWlanController::restoreSync(unsigned timeout_ms, std::string* error_out) {
+    cancel();
+    joinWorker();
+    reactor_.cancelPosted(&SubprocessWlanController::onPosted, this);
+    WlanRequestResult r;
+    std::string err;
+    if (!runHelper(false, timeout_ms > 0U ? timeout_ms : 1000U, r, err)) {
+        setError(error_out, err.empty() ? "failed to switch off car-native Wi-Fi AP via vMOST" : err);
+        return false;
+    }
+    return true;
 }
 
 }  // namespace platform

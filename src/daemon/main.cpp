@@ -13,8 +13,10 @@
 #include <string>
 #include <vector>
 
+#include "carplay/platform/audio_route.hpp"
 #include "carplay/platform/carplay_daemon.hpp"
 #include "carplay/platform/compat_check.hpp"
+#include "carplay/platform/evo_wlan.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/net_compat.hpp"
@@ -88,6 +90,10 @@ void printUsage(const char* argv0) {
         "  --compat               Run dry-run vehicle compatibility self-check and exit\n"
         "  --self-check           Alias for --compat\n"
         "  --compat-mfi-read      With --compat and --mfi-i2c/mfi_i2c=, read CP reg 0x00 (risk: bus contention)\n"
+        "  --vmost-audio-route    Ask vMOST for OEM CarPlay audio routes 0x315/0x31A (default, conf vmost_audio_route=1)\n"
+        "  --no-vmost-audio-route Do not request vMOST audio routes\n"
+        "  --audio-route build|remove HEX  Internal helper: one vMOST ConnectionMaster route request, then exit\n"
+        "  --wlan-ap on|off WAIT_MS        Internal helper: one vMOST WLAN 0xA0.01 SelectWLANState3 request, then exit\n"
         "  --firewall-cleanup     Remove the wired CarPlay ip6tables/iptables ACCEPT hole (ENTRYCARPLAY_IN/OUT) and exit\n"
         "  --service              Supervisor compatibility flag (default mode)\n"
         "  --version              Show version information and exit\n"
@@ -131,6 +137,8 @@ struct CliOverrides {
     bool has_mfi_i2c;
     carplay::platform::MfiI2cConfig mfi_i2c_config;
     bool has_ddp_handoff;
+    bool has_vmost_audio_route;
+    bool vmost_audio_route;
     bool ddp_handoff;
     bool has_ddp_restore;
     carplay::platform::DdpRestoreMode ddp_restore;
@@ -168,6 +176,8 @@ struct CliOverrides {
           has_mfi_i2c(false),
           mfi_i2c_config(),
           has_ddp_handoff(false),
+          has_vmost_audio_route(false),
+          vmost_audio_route(true),
           ddp_handoff(false),
           has_ddp_restore(false),
           ddp_restore(carplay::platform::kDdpRestoreRebootPrompt) {}
@@ -176,6 +186,16 @@ struct CliOverrides {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // alpha.9: vMOST route helper, spawned by carplayd itself (audio_route.hpp). libvmostclient
+    // allows one connection per process and the daemon's belongs to EvoKnob. Nothing else of the
+    // daemon starts here: no config, no crash guard, no hardware.
+    if (argc == 4 && strcmp(argv[1], "--audio-route") == 0) {
+        return carplay::platform::audioRouteHelperMain(argv[2], argv[3]);
+    }
+    // alpha.9: car-native Wi-Fi AP switch (vMOST WLAN 0xA0.01), same one-connection reason.
+    if (argc == 4 && strcmp(argv[1], "--wlan-ap") == 0) {
+        return carplay::platform::wlanApHelperMain(argv[2], argv[3]);
+    }
     CliOverrides cli;
 
     for (int i = 1; i < argc; ++i) {
@@ -284,6 +304,12 @@ int main(int argc, char** argv) {
         } else if (strcmp(arg, "--ddp-handoff") == 0) {
             cli.has_ddp_handoff = true;
             cli.ddp_handoff = true;
+        } else if (strcmp(arg, "--vmost-audio-route") == 0) {
+            cli.has_vmost_audio_route = true;
+            cli.vmost_audio_route = true;
+        } else if (strcmp(arg, "--no-vmost-audio-route") == 0) {
+            cli.has_vmost_audio_route = true;
+            cli.vmost_audio_route = false;
         } else if (strcmp(arg, "--no-ddp-handoff") == 0) {
             cli.has_ddp_handoff = true;
             cli.ddp_handoff = false;
@@ -333,7 +359,13 @@ int main(int argc, char** argv) {
         fw_cfg.ip6tables_path = fw_file_cfg.wired_firewall_ip6tables;
         carplay::platform::Reactor fw_reactor;
         carplay::platform::WiredFirewall fw(fw_reactor, fw_cfg);
-        return fw.cleanupSync(6000) ? 0 : 1;
+        const bool wired_ok = fw.cleanupSync(6000);
+        // alpha.9: the wireless AP hole (ENTRYCARPLAY_WIN/WOUT) as well.
+        carplay::platform::WiredFirewallConfig wfw_cfg = carplay::platform::makeWirelessFirewallConfig();
+        wfw_cfg.ip6tables_path = fw_file_cfg.wired_firewall_ip6tables;
+        carplay::platform::WiredFirewall wfw(fw_reactor, wfw_cfg);
+        const bool wireless_ok = wfw.cleanupSync(6000);
+        return (wired_ok && wireless_ok) ? 0 : 1;
     }
 
     if (cli.compat_mode) {
@@ -501,6 +533,9 @@ int main(int argc, char** argv) {
     }
     if (cli.has_ddp_handoff) {
         cfg.ddp_handoff_config.enabled = cli.ddp_handoff;
+    }
+    if (cli.has_vmost_audio_route) {
+        cfg.vmost_audio_route = cli.vmost_audio_route;
     }
     if (cli.has_ddp_restore) {
         cfg.ddp_handoff_config.restore_mode = cli.ddp_restore;

@@ -201,7 +201,11 @@ CarPlayConnectivityConfig::CarPlayConnectivityConfig()
       wired_device_identifier_from_mac(true),
       wired_short_session_ms(10000),
       wired_max_short_sessions(5U),
-      sdp_socket_path("/var/run/sdp") {
+      sdp_socket_path("/var/run/sdp"),
+      wireless_firewall_config(makeWirelessFirewallConfig()) {
+    // Like wired_firewall_config: off unless carplay.conf (applyDaemonFileConfig, default
+    // wireless_firewall=1) enables it, so host tests never run the real ip6tables.
+    wireless_firewall_config.enabled = false;
     usb_bridge_config.auto_request_carplay_switch = true;
     usb_host_config.detach_kernel_driver = true;
     usb_bridge_config.detach_kernel_driver = true;
@@ -264,6 +268,7 @@ CarPlayConnectivity::CarPlayConnectivity(Reactor& reactor, pairing::RandomSource
       wired_iap2_session_(NULL),
       firewall_ops_override_(NULL),
       wired_firewall_(NULL),
+      wireless_firewall_(NULL),
       state_(kConnStopped),
       active_mode_(kActiveNone),
       state_entered_ms_(0),
@@ -814,6 +819,12 @@ void CarPlayConnectivity::stop() {
         delete wired_firewall_;
         wired_firewall_ = NULL;
     }
+    if (wireless_firewall_ != NULL) {
+        wireless_firewall_->stopSync(4000);
+        delete wireless_firewall_;
+        wireless_firewall_ = NULL;
+        wireless_firewall_interface_.clear();
+    }
 
     active_mode_ = kActiveNone;
     wireless_transport_ready_ = false;
@@ -998,6 +1009,51 @@ void CarPlayConnectivity::handleWirelessIap2Ready() {
     std::string err;
     if (!wifi_ap_.start(config_.wifi_ap_config, &err)) {
         teardownWirelessSession("WifiAp start failed: " + err, true);
+        return;
+    }
+    // alpha.9: the backend is resolved in start(): open the hole on the AP interface before the
+    // phone joins (0x5703 / 0x4301 follow once the AP is up).
+    openWirelessFirewall((wifi_ap_.activeBackend() == kWifiApBackendNative)
+                             ? config_.wifi_ap_config.native_interface_name
+                             : config_.wifi_ap_config.interface_name,
+                         "wireless Wi-Fi AP starting");
+}
+
+void CarPlayConnectivity::openWirelessFirewall(const std::string& iface, const char* reason) {
+    if (!config_.wireless_firewall_config.enabled || iface.empty() || !started_ || stopping_) {
+        return;
+    }
+    if (wireless_firewall_ != NULL &&
+        wireless_firewall_->wantOpen() == false && wireless_firewall_->busy() == false &&
+        wireless_firewall_interface_ != iface) {
+        // A different AP backend/interface than last time: rebuild for the new interface.
+        wireless_firewall_->stopSync(4000);
+        delete wireless_firewall_;
+        wireless_firewall_ = NULL;
+    }
+    if (wireless_firewall_ == NULL) {
+        WiredFirewallConfig fw_cfg = config_.wireless_firewall_config;
+        fw_cfg.interface_name = iface;
+        wireless_firewall_ = new WiredFirewall(reactor_, fw_cfg, firewall_ops_override_);
+        wireless_firewall_interface_ = iface;
+        if (!wireless_firewall_->start()) {
+            delete wireless_firewall_;
+            wireless_firewall_ = NULL;
+            CARPLAY_LOG_WARN(kTag, "wireless firewall: no ip6tables/iptables; %s traffic stays subject "
+                             "to the head unit's DROP policy", iface.c_str());
+            return;
+        }
+    } else if (wireless_firewall_interface_ != iface) {
+        CARPLAY_LOG_WARN(kTag, "wireless firewall: hole is on %s, AP now on %s (rebuilt next session)",
+                         wireless_firewall_interface_.c_str(), iface.c_str());
+    }
+    CARPLAY_LOG_INFO(kTag, "wireless firewall: opening ACCEPT hole on %s (%s)", iface.c_str(), reason);
+    wireless_firewall_->requestOpen(reason);
+}
+
+void CarPlayConnectivity::closeWirelessFirewall(const char* reason) {
+    if (wireless_firewall_ != NULL && started_ && !stopping_) {
+        wireless_firewall_->requestClose(reason, 0);
     }
 }
 
@@ -1148,6 +1204,7 @@ void CarPlayConnectivity::handleWifiApStarted(const WifiCredentials& creds) {
         ? config_.wifi_ap_config.native_interface_name
         : config_.wifi_ap_config.interface_name;
     wifi_link_log_.enable(ap_iface.c_str());
+    openWirelessFirewall(ap_iface, "Wi-Fi AP ready");  // idempotent
     if (listener_ != NULL) {
         listener_->onWirelessCredentialsReady(creds);
     }
@@ -1276,6 +1333,7 @@ void CarPlayConnectivity::teardownWirelessSession(const std::string& reason, boo
     wifi_creds_adapter_.clearCredentials();
     wifi_ap_.stopSync();
     active_wifi_creds_ = WifiCredentials();
+    closeWirelessFirewall("wireless session torn down");
 
     bt_adapter_.setSession(NULL);
     if (wireless_iap2_session_ != NULL &&

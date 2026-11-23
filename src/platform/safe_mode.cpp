@@ -200,6 +200,18 @@ bool loadDaemonConfigFile(const std::string& path,
                 return false;
             }
             out.wired_firewall_ipv4 = b;
+        } else if (key == "wireless_firewall") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for wireless_firewall";
+                return false;
+            }
+            out.wireless_firewall = b;
+        } else if (key == "wireless_firewall_ipv4") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for wireless_firewall_ipv4";
+                return false;
+            }
+            out.wireless_firewall_ipv4 = b;
         } else if (key == "wired_firewall_ip6tables") {
             if (!val.empty() && (val[0] != '/' || val.find("..") != std::string::npos ||
                                  val.find_first_of(" \t;|&$`'\"") != std::string::npos)) {
@@ -229,6 +241,12 @@ bool loadDaemonConfigFile(const std::string& path,
                 return false;
             }
             (key == "audio_main_pcm" ? out.audio_main_pcm : out.audio_alt_pcm) = list;
+        } else if (key == "vmost_audio_route") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for vmost_audio_route";
+                return false;
+            }
+            out.vmost_audio_route = b;
         } else if (key == "ddp_lend_back") {
             if (!parseBoolValue(val, b)) {
                 error_out = path + ": invalid boolean for ddp_lend_back";
@@ -381,6 +399,10 @@ void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig
     daemon_cfg.connectivity_config.wired_firewall_config.ipv4 = file_cfg.wired_firewall_ipv4;
     daemon_cfg.connectivity_config.wired_firewall_config.ip6tables_path =
         file_cfg.wired_firewall_ip6tables;
+    daemon_cfg.connectivity_config.wireless_firewall_config.enabled = file_cfg.wireless_firewall;
+    daemon_cfg.connectivity_config.wireless_firewall_config.ipv4 = file_cfg.wireless_firewall_ipv4;
+    daemon_cfg.connectivity_config.wireless_firewall_config.ip6tables_path =
+        file_cfg.wired_firewall_ip6tables;
     daemon_cfg.connectivity_config.usb_bridge_config.ncm_class_requests =
         file_cfg.wired_ncm_class_requests;
     daemon_cfg.connectivity_config.usb_bridge_config.ncm_use_device_mac =
@@ -408,6 +430,7 @@ void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig
     daemon_cfg.ddp_handoff_config.restore_mode = file_cfg.ddp_restore;
     daemon_cfg.ddp_handoff_config.lend_back = file_cfg.ddp_lend_back;
     daemon_cfg.audio_over_bluetooth = file_cfg.audio_over_bluetooth;
+    daemon_cfg.vmost_audio_route = file_cfg.vmost_audio_route;
     if (!file_cfg.audio_main_pcm.empty()) {
         daemon_cfg.audio_config.media_device = file_cfg.audio_main_pcm[0];
         daemon_cfg.audio_config.media_fallback_devices.assign(file_cfg.audio_main_pcm.begin() + 1,

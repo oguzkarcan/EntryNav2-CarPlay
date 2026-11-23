@@ -909,6 +909,9 @@ CompatReport runCompatChecks(const CompatCheckConfig& config, CompatSystemOps* o
                 << " ncm_class_requests=" << (file_cfg.wired_ncm_class_requests ? "1" : "0")
                 << " ncm_device_mac=" << (file_cfg.wired_ncm_device_mac ? "1" : "0")
                 << " audio_output=" << (file_cfg.audio_over_bluetooth ? "bluetooth" : "carplay")
+                << " vmost_audio_route=" << (file_cfg.vmost_audio_route ? "1" : "0")
+                << " wireless_firewall=" << (file_cfg.wireless_firewall ? "1" : "0")
+                << " wireless_firewall_ipv4=" << (file_cfg.wireless_firewall_ipv4 ? "1" : "0")
                 << " ddp_lend_back=" << (file_cfg.ddp_lend_back ? "1" : "0")
                 << " mfi_i2c="
                 << (file_cfg.mfi_i2c_config.enabled ? file_cfg.mfi_i2c_config.device_path

@@ -17,6 +17,7 @@
 #include <string>
 
 #include "carplay/platform/reactor.hpp"
+#include "carplay/platform/thread.hpp"
 #include "carplay/platform/vmost_client.hpp"
 
 namespace carplay {
@@ -183,6 +184,82 @@ private:
     bool got_final_reply_;
     bool got_state_after_;
     AliveState* alive_state_;
+};
+
+// ---- alpha.9: out-of-process vMOST WLAN requests ----
+//
+// libvmostclient keeps ONE vmostd connection (and one message callback) per process. Inside
+// carplayd that connection belongs to EvoKnob (iDrive controller + volume); a second in-process
+// session (EvoWlanController) would replace the knob's callback and its disconnect()/dlclose()
+// would tear the knob's connection down (wireless bring-up killed the iDrive controller). On the
+// car WifiAp therefore uses SubprocessWlanController, which runs every request in
+// `carplayd --wlan-ap on|off <wait_ms>` (wlanApHelperMain) through runCommand(), without a shell
+// and with a hard timeout, and reports the result on the Reactor thread.
+
+/// One parseable result line printed by the helper:
+/// "wlan-ap-result ok=1 connected=1 state_before=0 sent=1 state_after=1 reply_op=13 messages=3 switched_on_by_us=1"
+std::string formatWlanHelperResult(bool ok, const WlanRequestResult& r);
+/// Finds and parses that line anywhere in `text`. False if absent or malformed.
+bool parseWlanHelperResult(const std::string& text, bool& ok, WlanRequestResult& r);
+
+/// Helper process entry point: `carplayd --wlan-ap on|off <wait_ms>`. Exit 0 = ok, 1 = failed,
+/// 2 = bad arguments. `api_override` is for tests (NULL = the real libvmostclient).
+int wlanApHelperMain(const char* verb, const char* wait_ms_text, const VmostApi* api_override = NULL);
+
+/// Subprocess wall-clock bound for one helper request with the given vMOST wait.
+unsigned wlanHelperTimeoutMs(unsigned wait_ms);
+
+class SubprocessWlanController : public IWlanController {
+public:
+    /// `executable` empty = selfHelperExecutable() (must be carplayd).
+    explicit SubprocessWlanController(Reactor& reactor, const std::string& executable = std::string());
+    virtual ~SubprocessWlanController();
+
+    virtual void setListener(WlanControllerListener* listener) { listener_ = listener; }
+    /// vmostd socket present (the helper does the rest).
+    virtual bool isAvailable() const;
+    virtual bool isBusy() const;
+    virtual bool beginEnable(unsigned timeout_ms, std::string* error_out = NULL);
+    virtual bool beginDisable(unsigned timeout_ms, std::string* error_out = NULL);
+    /// Drops the pending result (the bounded helper still runs to completion in the background).
+    virtual void cancel();
+    /// Runs `--wlan-ap off` synchronously (after joining any running helper).
+    virtual bool restoreSync(unsigned timeout_ms, std::string* error_out = NULL);
+
+    /// Test hook: forces isAvailable() (-1 = probe vmostd, 0 = false, 1 = true).
+    void setAvailableForTest(int available) { available_override_ = available; }
+
+    /// Runs one helper request synchronously (used by the worker and restoreSync).
+    bool runHelper(bool on, unsigned wait_ms, WlanRequestResult& result, std::string& error);
+
+private:
+    SubprocessWlanController(const SubprocessWlanController&) = delete;
+    SubprocessWlanController& operator=(const SubprocessWlanController&) = delete;
+
+    bool begin(bool on, unsigned timeout_ms, std::string* error_out);
+    void joinWorker();
+    static void workerEntry(void* arg);
+    static void onPosted(void* ctx);
+    void deliver();
+
+    Reactor& reactor_;
+    WlanControllerListener* listener_;
+    std::string executable_;
+    int available_override_;
+    Thread worker_;
+    bool worker_started_;
+    mutable Mutex mu_;
+    // Guarded by mu_:
+    bool busy_;           // a request whose result will be delivered
+    bool running_;        // the helper thread has not finished
+    bool req_on_;
+    unsigned req_wait_ms_;
+    unsigned generation_;
+    unsigned req_generation_;
+    bool res_ready_;
+    bool res_ok_;
+    WlanRequestResult res_;
+    std::string res_error_;
 };
 
 }  // namespace platform

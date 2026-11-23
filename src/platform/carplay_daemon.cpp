@@ -63,6 +63,8 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       media_engine_(NULL),
       mfi_backend_override_(NULL),
       ddp_ops_override_(NULL),
+      audio_route_runner_override_(NULL),
+      audio_routes_(NULL),
       ddp_handoff_(NULL),
       mfi_auth_(NULL),
       server_(NULL),
@@ -183,8 +185,10 @@ bool CarPlayDaemon::start() {
             chain += "," + config_.audio_config.media_fallback_devices[i];
         }
         CARPLAY_LOG_INFO("audio", "audio route: audio_output=carplay: main ALSA chain %s, alt %s, "
-                         "telephony %s", chain.c_str(), config_.audio_config.alt_device.c_str(),
-                         config_.audio_config.telephony_device.c_str());
+                         "telephony %s, vmost_audio_route=%d", chain.c_str(),
+                         config_.audio_config.alt_device.c_str(),
+                         config_.audio_config.telephony_device.c_str(),
+                         config_.vmost_audio_route ? 1 : 0);
     }
     display_width_ = w;
     display_height_ = h;
@@ -237,6 +241,36 @@ bool CarPlayDaemon::start() {
     }
 
     if (config_.enable_audio) {
+        // alpha.9: OEM CarPlay audio routes via vMOST ConnectionMaster (0x315 / 0x31A).
+        if (!config_.audio_over_bluetooth && config_.vmost_audio_route) {
+            const uint16_t media_route =
+                config_.audio_config.media_device == "entertainment" ? kAudioRouteMedia : 0U;
+            const uint16_t alt_route =
+                config_.audio_config.alt_device == "carplay_alt" ? kAudioRouteAlt : 0U;
+            if (media_route != 0U || alt_route != 0U) {
+                audio_routes_ = new AudioRouteManager(audio_route_runner_override_);
+                if (audio_routes_->start()) {
+                    audio_sink_.setRouteManager(audio_routes_, media_route, alt_route);
+                    CARPLAY_LOG_INFO("audio", "audio route: vMOST ConnectionMaster routes enabled: main "
+                                     "0x%x, alt 0x%x (0 = none; helper `carplayd --audio-route`)",
+                                     static_cast<unsigned>(media_route),
+                                     static_cast<unsigned>(alt_route));
+                } else {
+                    delete audio_routes_;
+                    audio_routes_ = NULL;
+                    CARPLAY_LOG_WARN("audio", "audio route: vMOST route thread unavailable; "
+                                     "CarPlay audio may stay silent");
+                }
+            } else {
+                CARPLAY_LOG_INFO("audio", "audio route: vmost_audio_route=1 but main %s / alt %s have "
+                                 "no OEM route (needs entertainment / carplay_alt)",
+                                 config_.audio_config.media_device.c_str(),
+                                 config_.audio_config.alt_device.c_str());
+            }
+        } else if (!config_.audio_over_bluetooth) {
+            CARPLAY_LOG_WARN("audio", "audio route: vmost_audio_route=0: no OEM route requested; ALSA "
+                             "output is silent unless the car already routes the PCM (Visit 10)");
+        }
         if (!audio_sink_.start()) {
             CARPLAY_LOG_WARN("daemon", "CarPlayDaemon: EvoAudioSink unavailable");
         }
@@ -281,6 +315,11 @@ bool CarPlayDaemon::start() {
     started_ = true;
 
     if (config_.mfi_i2c_config.enabled && config_.ddp_handoff_config.enabled) {
+        if (config_.enable_wireless) {
+            CARPLAY_LOG_WARN("daemon", "CarPlayDaemon: ddp_handoff=1 with wireless=1 stops DDPServer: "
+                             "BMW Bluetooth audio ends and ResetMgr resets the unit after ~5.5-6.5 min "
+                             "(Visit 10, CoreDump 26). Wireless does not need it: set ddp_handoff=0");
+        }
         DdpHandoffConfig ddp_cfg = config_.ddp_handoff_config;
         if (ddp_cfg.i2c_device_path == "/dev/i2c-0" && !config_.mfi_i2c_config.device_path.empty()) {
             ddp_cfg.i2c_device_path = config_.mfi_i2c_config.device_path;
@@ -291,6 +330,12 @@ bool CarPlayDaemon::start() {
             return false;
         }
     } else {
+        if (config_.mfi_i2c_config.enabled) {
+            CARPLAY_LOG_INFO("daemon", "CarPlayDaemon: DDPServer left running (ddp_handoff=0): MFi on "
+                             "%s shared with DDPServer (Visit 10: probe ok, 0 resets)%s",
+                             config_.mfi_i2c_config.device_path.c_str(),
+                             config_.enable_wireless ? "; wireless keeps BMW BT/AA intact" : "");
+        }
         if (config_.ddp_handoff_config.enabled && !config_.mfi_i2c_config.enabled) {
             CARPLAY_LOG_INFO("daemon",
                              "CarPlayDaemon: ddp_handoff enabled but mfi_i2c is off; skipping DDPServer stop");
@@ -515,6 +560,20 @@ void CarPlayDaemon::stop() {
     }
 
     audio_sink_.stop();
+    if (audio_routes_ != NULL) {
+        // Give every held route back so BMW FM/BT/Android Auto audio returns without a reboot.
+        const std::vector<uint16_t> held = audio_routes_->askedRoutes();
+        const bool drained = audio_routes_->shutdown(kAudioRouteRemoveWaitMs + kAudioRouteHelperMarginMs +
+                                                     1000U);
+        const AudioRouteManager::Stats st = audio_routes_->stats();
+        CARPLAY_LOG_INFO("audio", "audio route: vMOST routes shut down (%s; %u still asked at stop; "
+                         "builds=%u removes=%u granted=%u refused=%u failed=%u cancelled=%u)",
+                         drained ? "drained" : "TIMED OUT", static_cast<unsigned>(held.size()),
+                         st.builds, st.removes, st.granted, st.refused, st.failed, st.cancelled);
+        audio_sink_.setRouteManager(NULL, 0U, 0U);
+        delete audio_routes_;
+        audio_routes_ = NULL;
+    }
     video_.stop();
     video_running_ = false;
 

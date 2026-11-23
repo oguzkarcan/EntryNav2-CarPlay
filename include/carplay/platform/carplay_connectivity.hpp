@@ -172,6 +172,12 @@ struct CarPlayConnectivityConfig {
     /// Scoped ip6tables ACCEPT hole for the wired TAP (Visit 7; `wired_firewall`, enabled by
     /// carplay.conf when wired=1). interface_name follows tap_config.interface_name.
     WiredFirewallConfig wired_firewall_config;
+    /// alpha.9: scoped ACCEPT hole on the Wi-Fi AP interface for wireless CarPlay
+    /// (`wireless_firewall`, `wireless_firewall_ipv4`; chains ENTRYCARPLAY_WIN/WOUT). Opened once
+    /// the AP backend is known (interface = the active AP interface), closed on wireless teardown
+    /// and daemon stop. Only used when enable_wireless. Disabled by default here; carplay.conf
+    /// (`wireless_firewall`, default 1) enables it.
+    WiredFirewallConfig wireless_firewall_config;
 
     CarPlayConnectivityConfig();
 };
@@ -234,6 +240,7 @@ public:
     const iap2::Session* wiredIap2Session() const { return wired_iap2_session_; }
     const UsbCarPlayBridge* usbBridge() const { return usb_bridge_; }
     const WiredFirewall* wiredFirewall() const { return wired_firewall_; }
+    const WiredFirewall* wirelessFirewall() const { return wireless_firewall_; }
     const BtTransport* btTransport() const { return bt_transport_; }
 
     uint64_t rejectedConcurrentAttempts() const { return rejected_concurrent_attempts_; }
@@ -420,6 +427,8 @@ private:
     bool handleWirelessStartSessionRequested(const iap2::CarPlayAvailability& avail,
                                              iap2::StartSessionConfig& out);
 
+    void openWirelessFirewall(const std::string& iface, const char* reason);
+    void closeWirelessFirewall(const char* reason);
     void handleWifiApStarted(const WifiCredentials& creds);
     void handleWifiApStopped();
     void handleWifiApRestarting(int attempt, const std::string& reason);
@@ -511,6 +520,8 @@ private:
     iap2::Session* wired_iap2_session_;
     FirewallExecOps* firewall_ops_override_;
     WiredFirewall* wired_firewall_;
+    WiredFirewall* wireless_firewall_;
+    std::string wireless_firewall_interface_;
 
     ConnectivityState state_;
     ActiveTransportMode active_mode_;

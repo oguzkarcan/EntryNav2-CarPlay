@@ -48,6 +48,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <utility>
 
 namespace {
 
@@ -1855,6 +1856,30 @@ struct SimPhone {
     }
 };
 
+class RecordingRouteRunner : public plat::AudioRouteRunner {
+public:
+    virtual plat::AudioRouteResult run(bool build, uint16_t route, std::string& detail) {
+        detail = "recorded";
+        plat::LockGuard lock(mu_);
+        calls_.push_back(std::make_pair(build, route));
+        return plat::kAudioRouteGranted;
+    }
+    size_t count(bool build, uint16_t route) {
+        plat::LockGuard lock(mu_);
+        size_t n = 0U;
+        for (size_t i = 0; i < calls_.size(); ++i) {
+            if (calls_[i].first == build && calls_[i].second == route) {
+                ++n;
+            }
+        }
+        return n;
+    }
+
+private:
+    plat::Mutex mu_;
+    std::vector<std::pair<bool, uint16_t> > calls_;
+};
+
 TEST_CASE(testCarPlayDaemonEndToEndIntegration) {
 #ifdef _WIN32
     return;
@@ -2014,9 +2039,13 @@ TEST_CASE(testCarPlayDaemonEndToEndIntegration) {
     alsa_api.snd_strerror = &mockAlsaStrerror;
     daemon.audioSink().setAlsaApi(alsa_api);
     daemon.mic().setAlsaApi(alsa_api);
+    // alpha.9: vMOST route requests go to a recorder instead of the `--audio-route` helper.
+    RecordingRouteRunner route_runner;
+    daemon.setAudioRouteRunnerForTest(&route_runner);
 
     REQUIRE(daemon.start());
     CHECK(daemon.isStarted());
+    REQUIRE(daemon.audioRoutes() != NULL);
     // Verified dynamic display resolution from LayerManagerControl!
     CHECK_EQ(1280U, daemon.displayWidth());
     CHECK_EQ(480U, daemon.displayHeight());
@@ -2204,6 +2233,10 @@ TEST_CASE(testCarPlayDaemonEndToEndIntegration) {
         plat::LockGuard lock(hal.mu);
         CHECK(hal.alsa_frames_written > 0ULL);
     }
+    // The main stream asked for OEM route 0x315 (entertainment) before its PCM opened.
+    CHECK(daemon.audioRoutes()->waitIdle(2000U));
+    CHECK_EQ(1U, static_cast<unsigned>(route_runner.count(true, plat::kAudioRouteMedia)));
+    CHECK_EQ(0U, static_cast<unsigned>(route_runner.count(false, plat::kAudioRouteMedia)));
 
     // Send a touch UDP frame to daemon.touch().boundUdpPort() -> phone receives hidSendReport!
     const size_t cmds_before_touch = phone.event_commands.size();
@@ -2312,10 +2345,12 @@ TEST_CASE(testCarPlayDaemonEndToEndIntegration) {
     CHECK(daemon.isFocusOwned());
     CHECK(daemon.isPictureShown());
 
-    // Clean stop
+    // Clean stop gives 0x315 back (BMW radio/BT audio returns without a reboot).
     daemon.stop();
     CHECK(!daemon.isStarted());
     CHECK(!plat::pathExists(state_file));
+    CHECK(daemon.audioRoutes() == NULL);
+    CHECK_EQ(1U, static_cast<unsigned>(route_runner.count(false, plat::kAudioRouteMedia)));
 
     hal.closeVmostPipe();
     g_hal = NULL;

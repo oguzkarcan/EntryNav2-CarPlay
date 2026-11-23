@@ -23,6 +23,7 @@
 #include "carplay/airplay_info.hpp"
 #include "carplay/airplay_session.hpp"
 #include "carplay/pairing.hpp"
+#include "carplay/platform/audio_route.hpp"
 #include "carplay/platform/carplay_connectivity.hpp"
 #include "carplay/platform/ddp_handoff.hpp"
 #include "carplay/platform/evo_audio.hpp"
@@ -92,6 +93,10 @@ struct CarPlayDaemonConfig {
     /// Visit 10 (conf `audio_output=bluetooth`): offer no CarPlay audio so the iPhone keeps its
     /// audio on the car's Bluetooth link, like Android Auto on this unit.
     bool audio_over_bluetooth;
+    /// alpha.9 (conf `vmost_audio_route`, default 1): with audio_output=carplay, ask BMW's vMOST
+    /// ConnectionMaster for the OEM CarPlay routes 0x315 (main -> "entertainment") / 0x31A
+    /// (alt -> "carplay_alt") before opening those PCMs, and give them back on teardown.
+    bool vmost_audio_route;
     EvoMicConfig mic_config;
     EvoKnobConfig knob_config;
     SessionServerConfig server_config;
@@ -130,6 +135,7 @@ struct CarPlayDaemonConfig {
           video_config(),
           audio_config(),
           audio_over_bluetooth(false),
+          vmost_audio_route(true),
           mic_config(),
           knob_config(),
           server_config(),
@@ -218,6 +224,11 @@ public:
     void setMfiI2cBackendForTest(I2cBackend* backend) { mfi_backend_override_ = backend; }
     /// Test hook: inject a non-owning fake DdpHandoffOps before start().
     void setDdpHandoffOpsForTest(DdpHandoffOps* ops) { ddp_ops_override_ = ops; }
+    /// Test hook: inject a non-owning vMOST route runner before start() (instead of the
+    /// `carplayd --audio-route` helper subprocess).
+    void setAudioRouteRunnerForTest(AudioRouteRunner* runner) { audio_route_runner_override_ = runner; }
+    /// alpha.9: the vMOST route manager (NULL unless audio_output=carplay + vmost_audio_route).
+    AudioRouteManager* audioRoutes() { return audio_routes_; }
     bool hasStartupFailure() const { return startup_failure_; }
     bool ddpNeedsReboot() const { return ddp_needs_reboot_; }
     /// Visit 10: DDPServer currently stopped by us / number of stop windows / total stopped ms.
@@ -305,6 +316,8 @@ private:
     MediaEngine* media_engine_;
     I2cBackend* mfi_backend_override_;
     DdpHandoffOps* ddp_ops_override_;
+    AudioRouteRunner* audio_route_runner_override_;
+    AudioRouteManager* audio_routes_;
     DdpHandoff* ddp_handoff_;
     I2cMfiAuthProvider* mfi_auth_;
     SessionServer* server_;

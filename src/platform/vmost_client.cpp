@@ -11,6 +11,7 @@ namespace carplay {
 namespace platform {
 
 const char kVmostLibrary[] = "libvmostclient.so.1";
+const char kVmostLibraryAbsolutePath[] = "/usr/local/lib/libvmostclient.so.1";
 
 const char* const kVmostFunctions[] = {
     "vmostConnect",
@@ -193,11 +194,23 @@ VmostClient::Load VmostClient::load() {
     if (lib_ == NULL) {
         lib_ = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     }
-    if (lib_ == NULL) {
+    if (lib_ == NULL && g_test_library.empty()) {
+        // alpha.9: the library lives in /usr/local/lib, which is not in the loader's default
+        // path (Visit 1: vmostctl failed rc=127 without LD_LIBRARY_PATH). The service and the
+        // HMI launcher export LD_LIBRARY_PATH; a manual run or a helper with a scrubbed
+        // environment falls back to the absolute path.
         const char* why = dlerror();
         error_ = why != NULL ? why : "";
+        lib_ = dlopen(kVmostLibraryAbsolutePath, RTLD_NOW | RTLD_LOCAL);
+    }
+    if (lib_ == NULL) {
+        const char* why = dlerror();
+        if (why != NULL) {
+            error_ = error_.empty() ? std::string(why) : (error_ + "; " + why);
+        }
         return kNoLibrary;
     }
+    error_.clear();
 
     bool complete = resolveSymbol(lib_, kVmostFunctions[0], connect);
     complete &= resolveSymbol(lib_, kVmostFunctions[1], shadowRegister);

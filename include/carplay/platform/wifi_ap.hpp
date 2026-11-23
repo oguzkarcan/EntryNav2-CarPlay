@@ -76,7 +76,7 @@ struct WifiApConfig {
     size_t random_passphrase_length;
 
     WifiBand band;
-    uint8_t channel;
+    uint8_t channel;  // hostapd backend only; default 6 (2.4 GHz: 5 GHz disabled under regdomain XA)
     std::string country_code;
     bool ieee80211n;
     int max_num_sta;
@@ -299,7 +299,9 @@ private:
     SupervisedProcess default_hostapd_proc_;
     SupervisedProcess default_udhcpd_proc_;
     HostapdCtrl default_ctrl_;
-    EvoWlanController default_wlan_ctrl_;
+    // alpha.9: out-of-process (`carplayd --wlan-ap`): an in-process vMOST session would clobber
+    // EvoKnob's libvmostclient connection (one per process).
+    SubprocessWlanController default_wlan_ctrl_;
     EvoAccessPointReader default_ap_reader_;
     IChildProcess* hostapd_proc_override_;
     IChildProcess* udhcpd_proc_override_;

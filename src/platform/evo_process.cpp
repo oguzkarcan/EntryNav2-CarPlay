@@ -24,6 +24,35 @@ namespace {
 static const size_t kMaxCommandOutputBytes = 65536U;
 }  // namespace
 
+std::string selfHelperExecutable(std::string* why_out) {
+#ifdef _WIN32
+    if (why_out != NULL) {
+        *why_out = "helper subprocesses are not available on Windows";
+    }
+    return std::string();
+#else
+    char path[512];
+    const ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1U);
+    if (n <= 0) {
+        if (why_out != NULL) {
+            *why_out = "cannot resolve /proc/self/exe";
+        }
+        return std::string();
+    }
+    path[n] = '\0';
+    const std::string exe(path);
+    const size_t slash = exe.rfind('/');
+    const std::string base = (slash == std::string::npos) ? exe : exe.substr(slash + 1U);
+    if (base.compare(0, 8, "carplayd") != 0) {
+        if (why_out != NULL) {
+            *why_out = "refusing to spawn " + exe + " as a helper (not carplayd)";
+        }
+        return std::string();
+    }
+    return exe;
+#endif
+}
+
 bool runCommand(const std::string& executable,
                 const std::vector<std::string>& args,
                 std::string& output,

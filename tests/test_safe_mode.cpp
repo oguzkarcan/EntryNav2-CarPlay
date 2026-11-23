@@ -431,9 +431,33 @@ TEST_CASE(parsesAudioRoutingAndDdpLendBackKeys) {
     CHECK_EQ(std::string("carplay_alt"), dcfg.audio_config.alt_device);
     CHECK(dcfg.ddp_handoff_config.lend_back);
     CHECK_EQ(120000, static_cast<int>(dcfg.ddp_handoff_config.max_stopped_ms));
+    // alpha.9: vMOST OEM routes default on; built-in main fallback is plug:7ch.
+    CHECK(fcfg.vmost_audio_route);
+    CHECK(dcfg.vmost_audio_route);
+    {
+        plat::CarPlayDaemonConfig defaults;
+        CHECK(defaults.vmost_audio_route);
+        REQUIRE(defaults.audio_config.media_fallback_devices.size() == 1U);
+        CHECK_EQ(std::string("plug:7ch"), defaults.audio_config.media_fallback_devices[0]);
+        CHECK_EQ(std::string("entertainment"), defaults.audio_config.media_device);
+        CHECK_EQ(std::string("carplay_alt"), defaults.audio_config.alt_device);
+    }
+    {
+        const std::string off = "vmost_audio_route=0\naudio_main_pcm=entertainment,plug:7ch,carplay_alt\n";
+        REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(off.data()), off.size()));
+        plat::DaemonFileConfig f;
+        std::string e;
+        REQUIRE(plat::loadDaemonConfigFile(conf, f, e));
+        CHECK(!f.vmost_audio_route);
+        plat::CarPlayDaemonConfig d;
+        plat::applyDaemonFileConfig(f, d);
+        CHECK(!d.vmost_audio_route);
+        REQUIRE(d.audio_config.media_fallback_devices.size() == 2U);
+        CHECK_EQ(std::string("plug:7ch"), d.audio_config.media_fallback_devices[0]);
+    }
 
     const char* bad[] = {"audio_output=speaker\n", "audio_main_pcm=a;b\n", "audio_main_pcm=a,,b\n",
-                         "ddp_max_stopped_sec=900\n"};
+                         "ddp_max_stopped_sec=900\n", "vmost_audio_route=maybe\n"};
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
         const std::string b = bad[i];
         REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(b.data()), b.size()));
