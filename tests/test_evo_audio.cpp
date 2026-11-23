@@ -1113,6 +1113,51 @@ TEST_CASE(alsaRecoveryFatalErrorsAndReopen) {
     CHECK(hasActiveOpensZero(NULL));
 }
 
+TEST_CASE(mainAudioFallsBackWhenEntertainmentIsBusy) {
+    // Visit 10: "entertainment" (dshare 0/1) is held by vmostAuxInBT; the main stream must move on
+    // to the next device of the chain instead of staying silent.
+    mockState().reset();
+    {
+        plat::LockGuard lock(mockState().mu);
+        mockState().fail_open_err = -EBUSY;
+        mockState().fail_open_device = "entertainment";
+    }
+    plat::EvoAudioConfig cfg;
+    REQUIRE(cfg.media_fallback_devices.size() == 1U);
+    CHECK_EQ(std::string("7ch"), cfg.media_fallback_devices[0]);
+    plat::EvoAudioSink sink(makeMockApi(), cfg);
+    REQUIRE(sink.start());
+    const plat::AudioStreamId media_id(100, "media");
+    audio::AudioFormat fmt;
+    fmt.codec = audio::kCodecLpcm;
+    fmt.sample_rate = 44100U;
+    fmt.channels = 2U;
+    sink.onAudioStarted(media_id, fmt, 0U);
+    const int16_t pcm[4] = {1, 2, 3, 4};
+    sink.onAudioPcm(media_id, fmt, pcm, 4U, 1U, 0U);
+    WrittenCountCtx w = {"7ch", 2U};
+    REQUIRE(waitForCondition(&hasWrittenSamples, &w));
+    CHECK_EQ(0U, static_cast<unsigned int>(sink.stats().open_failures));
+    sink.stop();
+
+    // A custom chain: every candidate busy -> one recorded open failure, no hang.
+    mockState().reset();
+    {
+        plat::LockGuard lock(mockState().mu);
+        mockState().fail_open_err = -EBUSY;
+    }
+    plat::EvoAudioConfig cfg2;
+    cfg2.media_device = "entertainment";
+    cfg2.media_fallback_devices.clear();
+    cfg2.media_fallback_devices.push_back("a4a_int");
+    cfg2.media_fallback_devices.push_back("7ch");
+    plat::EvoAudioSink sink2(makeMockApi(), cfg2);
+    REQUIRE(sink2.start());
+    sink2.onAudioStarted(media_id, fmt, 0U);
+    REQUIRE(waitForCondition(&hasOpenFailureAtLeast, &sink2));
+    sink2.stop();
+}
+
 TEST_CASE(ringBufferBoundedOverflow) {
     mockState().reset();
     {

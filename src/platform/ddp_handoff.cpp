@@ -161,11 +161,40 @@ bool isDdpServerExePath(const std::string& exe_path, const std::string& suffix) 
     return clean.compare(clean.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+namespace {
+bool spawnSystemctl(const char* verb,
+                    const std::string& systemctl_path,
+                    const std::string& service_name,
+                    int64_t& child_pid_out,
+                    int& pipe_fd_out,
+                    std::string& error_out);
+}  // namespace
+
 bool PosixDdpHandoffOps::startSystemctlStop(const std::string& systemctl_path,
                                               const std::string& service_name,
                                               int64_t& child_pid_out,
                                               int& pipe_fd_out,
                                               std::string& error_out) {
+    return spawnSystemctl("stop", systemctl_path, service_name, child_pid_out, pipe_fd_out,
+                          error_out);
+}
+
+bool PosixDdpHandoffOps::startSystemctlStart(const std::string& systemctl_path,
+                                               const std::string& service_name,
+                                               int64_t& child_pid_out,
+                                               int& pipe_fd_out,
+                                               std::string& error_out) {
+    return spawnSystemctl("start", systemctl_path, service_name, child_pid_out, pipe_fd_out,
+                          error_out);
+}
+
+namespace {
+bool spawnSystemctl(const char* verb,
+                    const std::string& systemctl_path,
+                    const std::string& service_name,
+                    int64_t& child_pid_out,
+                    int& pipe_fd_out,
+                    std::string& error_out) {
     child_pid_out = -1;
     pipe_fd_out = -1;
 
@@ -213,7 +242,7 @@ bool PosixDdpHandoffOps::startSystemctlStop(const std::string& systemctl_path,
 
         const char* argv[] = {
             systemctl_path.c_str(),
-            "stop",
+            verb,
             service_name.c_str(),
             NULL
         };
@@ -226,6 +255,7 @@ bool PosixDdpHandoffOps::startSystemctlStop(const std::string& systemctl_path,
     pipe_fd_out = pipefd[0];
     return true;
 }
+}  // namespace
 
 bool PosixDdpHandoffOps::pollSystemctlStop(int64_t child_pid,
                                              bool& exited_out,
@@ -514,7 +544,7 @@ void DdpHandoff::cancel() {
 }
 
 void DdpHandoff::handlePipeEvent(bool is_error) {
-    if (state_ != kStoppingService || systemctl_fd_ < 0) {
+    if ((state_ != kStoppingService && state_ != kStartingService) || systemctl_fd_ < 0) {
         return;
     }
     char buf[512];
@@ -534,6 +564,10 @@ void DdpHandoff::handlePipeEvent(bool is_error) {
         reactor_.remove(static_cast<SocketHandle>(systemctl_fd_));
         systemctl_registered_ = false;
     }
+    if (state_ == kStartingService) {
+        checkRestartAndFinish();
+        return;
+    }
     checkSystemctlAndAdvance();
 }
 
@@ -547,6 +581,121 @@ void DdpHandoff::handleTimer(uint32_t timer_id) {
     }
     if (state_ == kWaitingExit) {
         evaluateWaitExit();
+        return;
+    }
+    if (state_ == kStartingService) {
+        checkRestartAndFinish();
+    }
+}
+
+bool DdpHandoff::beginRestart(Callback* callback, int64_t restart_timeout_ms) {
+    if (state_ != kIdle) {
+        return false;
+    }
+    callback_ = callback;
+    if (restart_timeout_ms < 1000) {
+        restart_timeout_ms = 1000;
+    }
+    if (restart_timeout_ms > 60000) {
+        restart_timeout_ms = 60000;
+    }
+    CARPLAY_LOG_INFO(kTag, "starting %s again (wait <= %lld ms)", config_.service_name.c_str(),
+                     static_cast<long long>(restart_timeout_ms));
+    std::string start_err;
+    if (!ops_->startSystemctlStart(config_.systemctl_path, config_.service_name, systemctl_pid_,
+                                   systemctl_fd_, start_err)) {
+        finishRestart(false, std::string("systemctl start launch failed: ") + start_err);
+        return true;
+    }
+    state_ = kStartingService;
+    deadline_ns_ = reactor_.now() + restart_timeout_ms * 1000000LL;
+    if (systemctl_fd_ >= 0 &&
+        reactor_.add(static_cast<SocketHandle>(systemctl_fd_), &pipe_handler_, kPollIn)) {
+        systemctl_registered_ = true;
+    }
+    timer_id_ = reactor_.startTimer(effectivePollMs(), effectivePollMs(), &poll_timer_);
+    if (timer_id_ == Reactor::kNoTimer) {
+        finishRestart(false, "failed to start DDP restart Reactor timer");
+        return true;
+    }
+    checkRestartAndFinish();
+    return true;
+}
+
+void DdpHandoff::startServiceDetached() {
+    int64_t pid = -1;
+    int fd = -1;
+    std::string err;
+    if (ops_->startSystemctlStart(config_.systemctl_path, config_.service_name, pid, fd, err)) {
+        CARPLAY_LOG_INFO(kTag, "started `%s start %s` (pid %lld) without waiting (daemon exit)",
+                         config_.systemctl_path.c_str(), config_.service_name.c_str(),
+                         static_cast<long long>(pid));
+        if (fd >= 0) {
+            close(fd);
+        }
+    } else {
+        CARPLAY_LOG_ERROR(kTag, "could not start %s at exit: %s", config_.service_name.c_str(),
+                          err.c_str());
+    }
+}
+
+void DdpHandoff::checkRestartAndFinish() {
+    if (state_ != kStartingService) {
+        return;
+    }
+    bool exited = false;
+    int exit_code = -1;
+    std::string poll_err;
+    if (!ops_->pollSystemctlStop(systemctl_pid_, exited, exit_code, poll_err)) {
+        finishRestart(false, std::string("systemctl start poll failed: ") + poll_err);
+        return;
+    }
+    if (!exited) {
+        if (reactor_.now() >= deadline_ns_) {
+            finishRestart(false, "systemctl start timed out (child sent SIGTERM)");
+        }
+        return;
+    }
+    systemctl_pid_ = -1;
+    std::ostringstream oss;
+    oss << "systemctl start exited " << exit_code;
+    finishRestart(exit_code == 0, oss.str());
+}
+
+void DdpHandoff::finishRestart(bool ok, const std::string& detail) {
+    Callback* cb = callback_;
+    cleanupAsyncResources();
+    state_ = kIdle;
+    callback_ = NULL;
+    std::vector<int64_t> pids;
+    std::string scan_err;
+    ops_->findDdpServerPids(config_.proc_root, config_.ddp_exe_suffix, pids, scan_err);
+    std::vector<DdpProcHolder> holders;
+    std::string holder_err;
+    bool ddp_holds_i2c = false;
+    if (ops_->findI2cHolders(config_.proc_root, config_.i2c_device_path, holders, holder_err)) {
+        for (size_t i = 0U; i < holders.size(); ++i) {
+            if (hasPid(pids, holders[i].pid)) {
+                ddp_holds_i2c = true;
+            }
+        }
+    }
+    const bool alive = !pids.empty();
+    std::ostringstream oss;
+    oss << detail << "; DDPServer pids=" << pids.size();
+    if (alive) {
+        oss << " (first " << pids[0] << ")";
+    }
+    oss << ", " << config_.i2c_device_path << " holders=" << holders.size()
+        << (ddp_holds_i2c ? " incl. DDPServer" : "");
+    if (ok && alive) {
+        CARPLAY_LOG_INFO(kTag, "DDPServer restarted: %s", oss.str().c_str());
+    } else {
+        CARPLAY_LOG_ERROR(kTag, "DDPServer restart %s: %s", ok ? "found no process" : "failed",
+                          oss.str().c_str());
+    }
+    if (cb != NULL) {
+        cb->onDdpRestartFinished(ok && alive, pids.size(), ddp_holds_i2c, oss.str());
     }
 }
 

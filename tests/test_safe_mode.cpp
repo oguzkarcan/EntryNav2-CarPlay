@@ -405,6 +405,45 @@ TEST_CASE(parsesLogLevelKey) {
     removeTempDir(dir);
 }
 
+TEST_CASE(parsesAudioRoutingAndDdpLendBackKeys) {
+    const std::string dir = makeTempDir("safe_mode_audio");
+    const std::string conf = plat::joinPath(dir, "carplay.conf");
+    const std::string txt =
+        "audio_output=bluetooth\n"
+        "audio_main_pcm=entertainment,7ch\n"
+        "audio_alt_pcm=carplay_alt\n"
+        "ddp_lend_back=1\n"
+        "ddp_max_stopped_sec=120\n";
+    REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(txt.data()), txt.size()));
+    plat::DaemonFileConfig fcfg;
+    CHECK(!fcfg.audio_over_bluetooth);
+    CHECK(!fcfg.ddp_lend_back);
+    std::string err;
+    REQUIRE(plat::loadDaemonConfigFile(conf, fcfg, err));
+    CHECK(fcfg.audio_over_bluetooth);
+    REQUIRE(fcfg.audio_main_pcm.size() == 2U);
+    plat::CarPlayDaemonConfig dcfg;
+    plat::applyDaemonFileConfig(fcfg, dcfg);
+    CHECK(dcfg.audio_over_bluetooth);
+    CHECK_EQ(std::string("entertainment"), dcfg.audio_config.media_device);
+    REQUIRE(dcfg.audio_config.media_fallback_devices.size() == 1U);
+    CHECK_EQ(std::string("7ch"), dcfg.audio_config.media_fallback_devices[0]);
+    CHECK_EQ(std::string("carplay_alt"), dcfg.audio_config.alt_device);
+    CHECK(dcfg.ddp_handoff_config.lend_back);
+    CHECK_EQ(120000, static_cast<int>(dcfg.ddp_handoff_config.max_stopped_ms));
+
+    const char* bad[] = {"audio_output=speaker\n", "audio_main_pcm=a;b\n", "audio_main_pcm=a,,b\n",
+                         "ddp_max_stopped_sec=900\n"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        const std::string b = bad[i];
+        REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(b.data()), b.size()));
+        plat::DaemonFileConfig f;
+        std::string e;
+        CHECK(!plat::loadDaemonConfigFile(conf, f, e));
+    }
+    removeTempDir(dir);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

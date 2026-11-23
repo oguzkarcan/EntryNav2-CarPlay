@@ -74,6 +74,9 @@ Both transports default to **disabled** (`false`) in `CarPlayDaemonConfig` and `
 | `wired_ncm_class_requests` (`carplay.conf`) | `1` | Sends the CDC-NCM parameter requests (`GET_NTB_PARAMETERS`, `SET_NTB_FORMAT` if NTB-32 is offered, `SET_NTB_INPUT_SIZE` if needed) while the data interface is in alternate setting 0, before `SET_INTERFACE(data, 1)` (NCM 1.0 / Linux `cdc_ncm` order). `0` = DiPlay behaviour: claim + `SET_INTERFACE(data, 1)` only, NTB-16 defaults assumed (Visit 9). |
 | `wired_ncm_device_mac` (`carplay.conf`) | `1` | Uses the NCM `iMACAddress` as the TAP (host) MAC and as the wired `0x4301` `deviceIdentifier` (DiPlay `ncm.hostMac`). `0` = derived TAP MAC + AirPlay `deviceID` (Visit 8 behaviour). |
 | `log_level` (`carplay.conf`) | `info` | `debug`, `info` or `warn`; applied with `setLogLevel()` at carplayd start (Visit 9b). |
+| `audio_output` (`carplay.conf`) | `carplay` | `bluetooth` offers no CarPlay audio in `/info` so the iPhone keeps audio on the car's Bluetooth link (needs `ddp_handoff=0`, Visit 10). |
+| `audio_main_pcm` / `audio_alt_pcm` (`carplay.conf`) | `entertainment,7ch` / `carplay_alt` | ALSA PCM chains tried in order (2 ch, then 1 ch), every attempt logged. |
+| `ddp_lend_back` / `ddp_max_stopped_sec` (`carplay.conf`) | `0` / `180` | Optional: restart DDPServer once MFi is not needed and cap each stop window (Visit 10, unverified). |
 | `usb_config_stable_ms` (`carplay.conf`, `0..5000`) | `750` | How long the target configuration must stay in sysfs after a switch before it counts as applied (revert detector). |
 | `ddp_handoff` (`--ddp-handoff` / `carplay.conf`) | `false` | Never touches `DistributedDeviceProtocol.service` (`DDPServer`) unless explicitly enabled with `mfi_i2c`. On end (`ddp_restore=reboot_prompt`), records `ddp_needs_reboot` instead of restarting `DDPServer`. |
 | `handoff_timeout_ms` | `30000` | Maximum wait during AP startup / AirPlay TCP handoff (`0` disables). |

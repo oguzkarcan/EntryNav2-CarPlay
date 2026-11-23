@@ -91,6 +91,18 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       in_call_(false),
       night_mode_(false),
       picture_shown_(false),
+      ddp_down_(false),
+      ddp_reacquiring_(false),
+      ddp_restarted_(false),
+      ddp_holds_i2c_(false),
+      ddp_ceiling_fired_(false),
+      mfi_probe_done_(false),
+      ddp_windows_(0U),
+      ddp_restart_failures_(0U),
+      ddp_down_since_ms_(0),
+      ddp_down_total_ms_(0),
+      ddp_next_restart_ms_(0),
+      session_active_since_ms_(-1),
       breadcrumb_state_(-1),
       breadcrumb_ms_(0),
       breadcrumb_writes_(0U),
@@ -152,6 +164,27 @@ bool CarPlayDaemon::start() {
         w = 800U;
         h = 480U;
         info::bmwEntryNav2ForDisplay(800, 480, config_.touch_enabled, airplay_config_);
+    }
+    // Visit 10: route CarPlay audio like Android Auto on this unit. With audio_over_bluetooth the
+    // receiver offers no CarPlay audio (DiPlay disableAudioOutput: audio feature bits cleared, no
+    // audioFormats/audioLatencies), so the iPhone keeps media and calls on its Bluetooth link and
+    // BMW's own Bluetooth source plays them.
+    airplay_config_.disable_audio_output = config_.audio_over_bluetooth;
+    if (config_.audio_over_bluetooth) {
+        CARPLAY_LOG_INFO("audio", "audio route: audio_output=bluetooth: CarPlay audio not offered; "
+                         "the iPhone keeps audio on Bluetooth (BMW BT source)%s",
+                         (config_.ddp_handoff_config.enabled && config_.mfi_i2c_config.enabled)
+                             ? "; WARNING: ddp_handoff=1 stops DDPServer, which ends BMW Bluetooth "
+                               "audio until a reboot"
+                             : "");
+    } else {
+        std::string chain = config_.audio_config.media_device;
+        for (size_t i = 0; i < config_.audio_config.media_fallback_devices.size(); ++i) {
+            chain += "," + config_.audio_config.media_fallback_devices[i];
+        }
+        CARPLAY_LOG_INFO("audio", "audio route: audio_output=carplay: main ALSA chain %s, alt %s, "
+                         "telephony %s", chain.c_str(), config_.audio_config.alt_device.c_str(),
+                         config_.audio_config.telephony_device.c_str());
     }
     display_width_ = w;
     display_height_ = h;
@@ -329,9 +362,31 @@ void CarPlayDaemon::recordDdpNeedsReboot(const char* reason) {
 void CarPlayDaemon::onDdpHandoffFinished(bool ok,
                                          bool did_stop_ddp,
                                          const std::string& detail) {
+    const int64_t now_ms = reactor_.now() / 1000000LL;
     if (did_stop_ddp) {
         ddp_was_stopped_ = true;
+        if (!ddp_down_) {
+            ddp_down_ = true;
+            ddp_down_since_ms_ = now_ms;
+            ddp_ceiling_fired_ = false;
+            ++ddp_windows_;
+            CARPLAY_LOG_INFO("ddp", "DDPServer stopped: window %u starts at t=%lld ms (%s; total "
+                             "stopped before: %lld ms)",
+                             ddp_windows_, static_cast<long long>(now_ms),
+                             ddp_reacquiring_ ? "re-acquire for MFi" : "initial handoff",
+                             static_cast<long long>(ddp_down_total_ms_));
+        }
         recordDdpNeedsReboot("ddp_stopped");
+        writeBreadcrumb("DDPServer stopped");
+    }
+    if (ddp_reacquiring_) {
+        ddp_reacquiring_ = false;
+        if (!ok) {
+            CARPLAY_LOG_ERROR("ddp", "re-acquiring %s from DDPServer failed (%s); MFi signing may "
+                              "collide with DDPServer",
+                              config_.mfi_i2c_config.device_path.c_str(), detail.c_str());
+        }
+        return;  // the MFi provider and connectivity are already running
     }
     if (stopping_) {
         return;
@@ -354,6 +409,7 @@ void CarPlayDaemon::onDdpHandoffFinished(bool ok,
 }
 
 void CarPlayDaemon::onProbeComplete(bool ok, const MfiChipInfo& info) {
+    mfi_probe_done_ = true;
     if (ok) {
         CARPLAY_LOG_INFO("daemon",
                          "CarPlayDaemon: MFi coprocessor ready (addr=0x%02x dev_ver=0x%02x fw=0x%02x proto=%u.%u id=0x%08x)",
@@ -400,6 +456,11 @@ void CarPlayDaemon::stop() {
     }
     if (ddp_handoff_ != NULL) {
         ddp_handoff_->cancel();
+        if (ddp_down_ && config_.ddp_handoff_config.lend_back) {
+            ddp_handoff_->startServiceDetached();  // never leave DDPServer down after we exit
+            ddp_down_total_ms_ = ddpStoppedTotalMs();
+            ddp_down_ = false;
+        }
         delete ddp_handoff_;
         ddp_handoff_ = NULL;
     }
@@ -655,9 +716,113 @@ void CarPlayDaemon::onTimer(uint32_t /*timer_id*/) {
     stepVisibility();
     const int st = static_cast<int>(connectivity_.state());
     const int64_t now_ms = reactor_.now() / 1000000LL;
+    if (st == static_cast<int>(kConnActiveSession)) {
+        if (session_active_since_ms_ < 0) {
+            session_active_since_ms_ = now_ms;
+        }
+    } else {
+        session_active_since_ms_ = -1;
+    }
+    stepDdp(now_ms);
+    if (!started_ || stopping_) {
+        return;
+    }
     if (st != breadcrumb_state_ || now_ms - breadcrumb_ms_ >= 30000) {
         writeBreadcrumb(st != breadcrumb_state_ ? "state change" : "periodic");
     }
+}
+
+int64_t CarPlayDaemon::ddpStoppedTotalMs() const {
+    int64_t total = ddp_down_total_ms_;
+    if (ddp_down_) {
+        total += reactor_.now() / 1000000LL - ddp_down_since_ms_;
+    }
+    return total;
+}
+
+void CarPlayDaemon::stepDdp(int64_t now_ms) {
+    const DdpHandoffConfig& c = config_.ddp_handoff_config;
+    if (ddp_handoff_ == NULL || !c.lend_back || stopping_ || ddp_handoff_->isRunning()) {
+        return;
+    }
+    const ConnectivityState st = connectivity_.state();
+    const bool wired_busy = (st == kConnWiredConfiguring || st == kConnWiredIap2 ||
+                             st == kConnWiredWaitingAirPlay);
+    if (ddp_down_) {
+        if (now_ms < ddp_next_restart_ms_ || ddp_restart_failures_ >= 3U) {
+            return;
+        }
+        const int64_t down_ms = now_ms - ddp_down_since_ms_;
+        if (c.max_stopped_ms > 0 && down_ms >= c.max_stopped_ms && !ddp_ceiling_fired_) {
+            ddp_ceiling_fired_ = true;
+            CARPLAY_LOG_WARN("ddp", "DDPServer stopped for %lld ms (ceiling %lld ms): ending the "
+                             "wired session and restarting DDPServer",
+                             static_cast<long long>(down_ms),
+                             static_cast<long long>(c.max_stopped_ms));
+            connectivity_.abandonWiredSession("DDPServer downtime ceiling reached");
+            beginDdpRestart("downtime ceiling", now_ms);
+            return;
+        }
+        if (mfi_auth_ != NULL && (mfi_auth_->isBusy() || !mfi_probe_done_)) {
+            return;  // an I2C operation is running or the certificate is not cached yet
+        }
+        if (st == kConnActiveSession) {
+            if (session_active_since_ms_ >= 0 && now_ms - session_active_since_ms_ >= c.active_lend_ms) {
+                beginDdpRestart("AirPlay session active", now_ms);
+            }
+        } else if (!wired_busy && down_ms >= c.idle_lend_ms) {
+            beginDdpRestart("no wired session in progress", now_ms);
+        }
+        return;
+    }
+    // DDPServer runs again. If it re-opened the I2C device, take it back before the next MFi use.
+    if (ddp_restarted_ && ddp_holds_i2c_ && st == kConnWiredConfiguring) {
+        CARPLAY_LOG_INFO("ddp", "wired session starting and DDPServer holds %s: stopping it again",
+                         config_.mfi_i2c_config.device_path.c_str());
+        ddp_reacquiring_ = true;
+        ddp_holds_i2c_ = false;
+        if (!ddp_handoff_->begin(this)) {
+            ddp_reacquiring_ = false;
+        }
+    }
+}
+
+void CarPlayDaemon::beginDdpRestart(const char* reason, int64_t now_ms) {
+    CARPLAY_LOG_INFO("ddp", "restarting DDPServer (%s) after %lld ms stopped in window %u",
+                     reason, static_cast<long long>(now_ms - ddp_down_since_ms_), ddp_windows_);
+    if (!ddp_handoff_->beginRestart(this, config_.ddp_handoff_config.restart_timeout_ms)) {
+        ddp_next_restart_ms_ = now_ms + 30000;
+    }
+}
+
+void CarPlayDaemon::onDdpRestartFinished(bool ok,
+                                         size_t ddp_pids,
+                                         bool ddp_holds_i2c,
+                                         const std::string& detail) {
+    const int64_t now_ms = reactor_.now() / 1000000LL;
+    if (!ok) {
+        ++ddp_restart_failures_;
+        ddp_next_restart_ms_ = now_ms + 30000;
+        CARPLAY_LOG_ERROR("ddp", "DDPServer restart attempt %u failed (%s)%s",
+                          ddp_restart_failures_, detail.c_str(),
+                          ddp_restart_failures_ >= 3U ? "; no further attempts" : "; retry in 30 s");
+        writeBreadcrumb("DDPServer restart failed");
+        return;
+    }
+    const int64_t window_ms = now_ms - ddp_down_since_ms_;
+    ddp_down_total_ms_ += window_ms;
+    ddp_down_ = false;
+    ddp_restarted_ = true;
+    ddp_holds_i2c_ = ddp_holds_i2c;
+    ddp_restart_failures_ = 0U;
+    CARPLAY_LOG_INFO("ddp", "DDPServer running again at t=%lld ms: window %u lasted %lld ms, total "
+                     "stopped %lld ms, %u process(es), holds %s: %s",
+                     static_cast<long long>(now_ms), ddp_windows_,
+                     static_cast<long long>(window_ms),
+                     static_cast<long long>(ddp_down_total_ms_),
+                     static_cast<unsigned>(ddp_pids), ddp_holds_i2c ? "the I2C device" : "no I2C fd",
+                     detail.c_str());
+    writeBreadcrumb("DDPServer restarted");
 }
 
 void CarPlayDaemon::writeBreadcrumb(const char* note) {
@@ -684,10 +849,13 @@ void CarPlayDaemon::writeBreadcrumb(const char* note) {
     const int n = snprintf(buf, sizeof(buf),
                            "# carplayd breadcrumb: rewritten every 30 s and on each state change\n"
                            "utc=%s\nmonotonic_s=%lld\npid=%ld\nconn_state=%s\nnote=%s\n"
-                           "ddp_stopped=%d\nwrites=%llu\n",
+                           "ddp_stopped=%d\nddp_windows=%u\nddp_stopped_total_s=%lld\n"
+                           "ddp_ever_stopped=%d\nwrites=%llu\n",
                            utc, static_cast<long long>(now_ms / 1000LL), pid,
                            connectivityStateName(connectivity_.state()),
-                           note != NULL ? note : "", ddp_was_stopped_ ? 1 : 0,
+                           note != NULL ? note : "", ddp_down_ ? 1 : 0, ddp_windows_,
+                           static_cast<long long>(ddpStoppedTotalMs() / 1000LL),
+                           ddp_was_stopped_ ? 1 : 0,
                            static_cast<unsigned long long>(breadcrumb_writes_));
     if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) {
         return;

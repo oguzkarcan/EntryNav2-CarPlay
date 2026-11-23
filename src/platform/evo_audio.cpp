@@ -347,7 +347,9 @@ EvoAudioConfig::EvoAudioConfig()
       duck_gain_q15(8192),
       duck_on_alt_stream(false),
       duck_ramp_ms(15U),
-      conceal_packet_loss(false) {}
+      conceal_packet_loss(false),
+      media_fallback_devices(1U, std::string("7ch")),
+      alt_fallback_devices() {}
 
 std::string selectAlsaDevice(const AudioStreamId& id, const EvoAudioConfig& cfg) {
     switch (classifyStreamRole(id)) {
@@ -835,6 +837,7 @@ struct EvoAudioSink::Impl {
             StreamEntry* to_open = NULL;
             std::string open_dev;
             unsigned int open_ch = 0;
+            StreamRole open_role = kRoleMedia;
             unsigned int open_rate = 0;
 
             StreamEntry* to_write = NULL;
@@ -869,6 +872,7 @@ struct EvoAudioSink::Impl {
                         if (!e->closing && e->state == kNeedOpen) {
                             e->state = kOpening;
                             to_open = e;
+                            open_role = e->role;
                             open_dev = e->device_name;
                             open_ch = e->target_channels;
                             open_rate = e->target_rate;
@@ -931,22 +935,52 @@ struct EvoAudioSink::Impl {
 
             if (to_open != NULL) {
                 void* pcm = NULL;
-                int err = api.snd_pcm_open(&pcm, open_dev.c_str(), alsa::kStreamPlayback,
-                                           alsa::kOpenBlock);
-                if (err >= 0) {
-                    err = api.snd_pcm_set_params(pcm,
-                                                 alsa::kFormatS16Le,
-                                                 alsa::kAccessRwInterleaved,
-                                                 open_ch,
-                                                 open_rate,
-                                                 config.soft_resample,
-                                                 config.latency_us);
-                    if (err < 0 && pcm != NULL) {
-                        api.snd_pcm_close(pcm);
-                        pcm = NULL;
+                int err = -1;
+                // Visit 10: primary device, then the role's fallback chain; 2ch then 1ch.
+                std::vector<std::string> candidates(1U, open_dev);
+                const std::vector<std::string>* extra =
+                    (open_role == kRoleMedia) ? &config.media_fallback_devices
+                    : (open_role == kRoleAlt) ? &config.alt_fallback_devices
+                                              : NULL;
+                if (extra != NULL) {
+                    for (size_t c = 0; c < extra->size(); ++c) {
+                        if ((*extra)[c] != open_dev && !(*extra)[c].empty()) {
+                            candidates.push_back((*extra)[c]);
+                        }
                     }
-                } else {
-                    pcm = NULL;
+                }
+                for (size_t c = 0; c < candidates.size() && pcm == NULL; ++c) {
+                    const unsigned int tries = (open_ch == 2U) ? 2U : 1U;
+                    for (unsigned int t = 0; t < tries && pcm == NULL; ++t) {
+                        const unsigned int ch = (t == 0U) ? open_ch : 1U;
+                        err = api.snd_pcm_open(&pcm, candidates[c].c_str(), alsa::kStreamPlayback,
+                                               alsa::kOpenBlock);
+                        if (err >= 0) {
+                            err = api.snd_pcm_set_params(pcm, alsa::kFormatS16Le,
+                                                         alsa::kAccessRwInterleaved, ch, open_rate,
+                                                         config.soft_resample, config.latency_us);
+                            if (err < 0 && pcm != NULL) {
+                                api.snd_pcm_close(pcm);
+                                pcm = NULL;
+                            }
+                        } else {
+                            pcm = NULL;
+                        }
+                        if (pcm != NULL) {
+                            if (c > 0U || ch != open_ch) {
+                                CARPLAY_LOG_WARN(kTag, "audio route: %s stream -> fallback ALSA %s "
+                                                 "(%u ch, primary %s unavailable)",
+                                                 open_role == kRoleMedia ? "main" : "alt",
+                                                 candidates[c].c_str(), ch, open_dev.c_str());
+                            }
+                            open_dev = candidates[c];
+                            open_ch = ch;
+                        } else {
+                            CARPLAY_LOG_WARN(kTag, "audio route: open ALSA %s (%u Hz, %u ch) failed: %s",
+                                             candidates[c].c_str(), open_rate, ch,
+                                             api.snd_strerror(err));
+                        }
+                    }
                 }
 
                 ScopedSyncLock lock(sync);
@@ -974,6 +1008,8 @@ struct EvoAudioSink::Impl {
                 } else {
                     to_open->pcm = pcm;
                     to_open->state = kOpen;
+                    to_open->device_name = open_dev;
+                    to_open->target_channels = open_ch;
                     stats.streams_opened += 1;
                     CARPLAY_LOG_INFO(kTag, "opened ALSA playback %s (%u Hz, %u ch)",
                                      open_dev.c_str(), open_rate, open_ch);

@@ -60,6 +60,33 @@ bool parseUintRange(const std::string& v, unsigned long min_val, unsigned long m
 
 }  // namespace
 
+namespace {
+// Comma list of ALSA PCM names: [A-Za-z0-9_.:-], 1..8 entries, each 1..64 chars.
+bool parsePcmList(const std::string& val, std::vector<std::string>& out) {
+    out.clear();
+    std::string cur;
+    for (size_t i = 0; i <= val.size(); ++i) {
+        const char ch = (i < val.size()) ? val[i] : ',';
+        if (ch == ',') {
+            if (cur.empty() || cur.size() > 64U) {
+                return false;
+            }
+            out.push_back(cur);
+            cur.clear();
+            continue;
+        }
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == ':' ||
+                        ch == '-';
+        if (!ok) {
+            return false;
+        }
+        cur += ch;
+    }
+    return !out.empty() && out.size() <= 8U;
+}
+}  // namespace
+
 bool loadDaemonConfigFile(const std::string& path,
                           DaemonFileConfig& out,
                           std::string& error_out) {
@@ -186,6 +213,34 @@ bool loadDaemonConfigFile(const std::string& path,
                 return false;
             }
             out.wired_ncm_class_requests = b;
+        } else if (key == "audio_output") {
+            if (val == "carplay") {
+                out.audio_over_bluetooth = false;
+            } else if (val == "bluetooth") {
+                out.audio_over_bluetooth = true;
+            } else {
+                error_out = path + ": invalid audio_output (carplay|bluetooth)";
+                return false;
+            }
+        } else if (key == "audio_main_pcm" || key == "audio_alt_pcm") {
+            std::vector<std::string> list;
+            if (!parsePcmList(val, list)) {
+                error_out = path + ": invalid " + key + " (comma list of ALSA PCM names)";
+                return false;
+            }
+            (key == "audio_main_pcm" ? out.audio_main_pcm : out.audio_alt_pcm) = list;
+        } else if (key == "ddp_lend_back") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for ddp_lend_back";
+                return false;
+            }
+            out.ddp_lend_back = b;
+        } else if (key == "ddp_max_stopped_sec") {
+            if (!parseUintRange(val, 30UL, 300UL, u)) {
+                error_out = path + ": invalid ddp_max_stopped_sec (30..300)";
+                return false;
+            }
+            out.ddp_max_stopped_sec = static_cast<uint32_t>(u);
         } else if (key == "log_level") {
             if (val == "debug") {
                 out.log_level = 3;
@@ -351,6 +406,20 @@ void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig
     daemon_cfg.mfi_i2c_config = file_cfg.mfi_i2c_config;
     daemon_cfg.ddp_handoff_config.enabled = file_cfg.ddp_handoff;
     daemon_cfg.ddp_handoff_config.restore_mode = file_cfg.ddp_restore;
+    daemon_cfg.ddp_handoff_config.lend_back = file_cfg.ddp_lend_back;
+    daemon_cfg.audio_over_bluetooth = file_cfg.audio_over_bluetooth;
+    if (!file_cfg.audio_main_pcm.empty()) {
+        daemon_cfg.audio_config.media_device = file_cfg.audio_main_pcm[0];
+        daemon_cfg.audio_config.media_fallback_devices.assign(file_cfg.audio_main_pcm.begin() + 1,
+                                                              file_cfg.audio_main_pcm.end());
+    }
+    if (!file_cfg.audio_alt_pcm.empty()) {
+        daemon_cfg.audio_config.alt_device = file_cfg.audio_alt_pcm[0];
+        daemon_cfg.audio_config.alt_fallback_devices.assign(file_cfg.audio_alt_pcm.begin() + 1,
+                                                            file_cfg.audio_alt_pcm.end());
+    }
+    daemon_cfg.ddp_handoff_config.max_stopped_ms =
+        static_cast<int64_t>(file_cfg.ddp_max_stopped_sec) * 1000LL;
     if (file_cfg.mfi_i2c_config.enabled && !file_cfg.mfi_i2c_config.device_path.empty()) {
         daemon_cfg.ddp_handoff_config.i2c_device_path = file_cfg.mfi_i2c_config.device_path;
     }

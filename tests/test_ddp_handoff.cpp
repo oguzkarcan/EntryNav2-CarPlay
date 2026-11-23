@@ -54,7 +54,22 @@ public:
     bool did_stop_ddp;
     std::string detail;
 
-    RecordingHandoffCallback() : called(false), ok(false), did_stop_ddp(false) {}
+    RecordingHandoffCallback()
+        : called(false), ok(false), did_stop_ddp(false), restart_called(false), restart_ok(false),
+          restart_pids(0U), restart_holds_i2c(false) {}
+
+    bool restart_called;
+    bool restart_ok;
+    size_t restart_pids;
+    bool restart_holds_i2c;
+
+    virtual void onDdpRestartFinished(bool ok_in, size_t pids, bool holds, const std::string& d) {
+        restart_called = true;
+        restart_ok = ok_in;
+        restart_pids = pids;
+        restart_holds_i2c = holds;
+        detail = d;
+    }
 
     virtual void onDdpHandoffFinished(bool ok_in, bool did_stop_in, const std::string& detail_in) {
         called = true;
@@ -120,6 +135,31 @@ public:
             exited_out = false;
             exit_code_out = -1;
         }
+        return true;
+    }
+
+    int start_service_calls = 0;
+    bool start_service_ok = true;
+    std::vector<int64_t> pids_after_start;
+    bool holds_i2c_after_start = false;
+
+    virtual bool startSystemctlStart(const std::string& /*systemctl_path*/,
+                                     const std::string& /*service_name*/,
+                                     int64_t& child_pid_out,
+                                     int& pipe_fd_out,
+                                     std::string& error_out) {
+        ++start_service_calls;
+        if (!start_service_ok) {
+            error_out = "fake start failure";
+            return false;
+        }
+        poll_systemctl_calls = 0;
+        ddp_pids = pids_after_start;
+        if (holds_i2c_after_start && !pids_after_start.empty()) {
+            i2c_holders.push_back(plat::DdpProcHolder(pids_after_start[0], "DDPServer"));
+        }
+        child_pid_out = 9002;
+        pipe_fd_out = -1;
         return true;
     }
 
@@ -439,6 +479,67 @@ TEST_CASE(ddpHandoffStateMachineSuccessAndHolderAbort) {
         CHECK(cb.called);
         CHECK(!cb.ok);
         CHECK(cb.did_stop_ddp);
+    }
+}
+
+TEST_CASE(ddpRestartReportsProcessesAndI2cHolder) {
+    plat::Reactor reactor;
+    REQUIRE(reactor.init());
+    plat::DdpHandoffConfig cfg;
+    cfg.enabled = true;
+    cfg.poll_interval_ms = 10;
+    {
+        FakeDdpHandoffOps ops;
+        ops.pids_after_start.push_back(777);
+        ops.systemctl_polls_until_exit = 3;
+        plat::DdpHandoff handoff(reactor, cfg, &ops);
+        RecordingHandoffCallback cb;
+        REQUIRE(handoff.beginRestart(&cb, 2000));
+        CHECK(!handoff.beginRestart(&cb, 2000));  // busy
+        for (int i = 0; i < 40 && !cb.restart_called; ++i) {
+            reactor.runOnce(10);
+        }
+        CHECK(cb.restart_called);
+        CHECK(cb.restart_ok);
+        CHECK_EQ(1U, cb.restart_pids);
+        CHECK(!cb.restart_holds_i2c);
+        CHECK_EQ(1, ops.start_service_calls);
+        CHECK_EQ(0, ops.sigterm_calls);
+        CHECK(!handoff.isRunning());
+    }
+    {
+        FakeDdpHandoffOps ops;
+        ops.pids_after_start.push_back(778);
+        ops.holds_i2c_after_start = true;
+        plat::DdpHandoff handoff(reactor, cfg, &ops);
+        RecordingHandoffCallback cb;
+        REQUIRE(handoff.beginRestart(&cb, 2000));
+        for (int i = 0; i < 40 && !cb.restart_called; ++i) {
+            reactor.runOnce(10);
+        }
+        CHECK(cb.restart_ok);
+        CHECK(cb.restart_holds_i2c);
+    }
+    {
+        // systemctl exits but no DDPServer process appears -> failure reported.
+        FakeDdpHandoffOps ops;
+        plat::DdpHandoff handoff(reactor, cfg, &ops);
+        RecordingHandoffCallback cb;
+        REQUIRE(handoff.beginRestart(&cb, 2000));
+        for (int i = 0; i < 40 && !cb.restart_called; ++i) {
+            reactor.runOnce(10);
+        }
+        CHECK(cb.restart_called);
+        CHECK(!cb.restart_ok);
+    }
+    {
+        FakeDdpHandoffOps ops;
+        ops.start_service_ok = false;
+        plat::DdpHandoff handoff(reactor, cfg, &ops);
+        RecordingHandoffCallback cb;
+        REQUIRE(handoff.beginRestart(&cb, 2000));
+        CHECK(cb.restart_called);
+        CHECK(!cb.restart_ok);
     }
 }
 

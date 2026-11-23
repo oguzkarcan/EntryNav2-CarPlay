@@ -89,6 +89,9 @@ struct CarPlayDaemonConfig {
     StorageOptions storage_options;
     EvoVideoConfig video_config;
     EvoAudioConfig audio_config;
+    /// Visit 10 (conf `audio_output=bluetooth`): offer no CarPlay audio so the iPhone keeps its
+    /// audio on the car's Bluetooth link, like Android Auto on this unit.
+    bool audio_over_bluetooth;
     EvoMicConfig mic_config;
     EvoKnobConfig knob_config;
     SessionServerConfig server_config;
@@ -126,6 +129,7 @@ struct CarPlayDaemonConfig {
           storage_options(),
           video_config(),
           audio_config(),
+          audio_over_bluetooth(false),
           mic_config(),
           knob_config(),
           server_config(),
@@ -181,6 +185,13 @@ public:
     // Visit 9: <data_dir>/last_run.txt survives a head-unit reset, so an unexpected reboot can be
     // timed against carplayd's last state (rewritten every 30 s and on each state change).
     void writeBreadcrumb(const char* note);
+    // Visit 10: DDPServer lend-back policy (see DdpHandoffConfig::lend_back).
+    void stepDdp(int64_t now_ms);
+    void beginDdpRestart(const char* reason, int64_t now_ms);
+    virtual void onDdpRestartFinished(bool ok,
+                                      size_t ddp_pids,
+                                      bool ddp_holds_i2c,
+                                      const std::string& detail);
 
     /// Injects a control command directly on the Reactor thread (or via submitControlCommand).
     void handleControlCommand(const ControlCommand& cmd);
@@ -209,6 +220,10 @@ public:
     void setDdpHandoffOpsForTest(DdpHandoffOps* ops) { ddp_ops_override_ = ops; }
     bool hasStartupFailure() const { return startup_failure_; }
     bool ddpNeedsReboot() const { return ddp_needs_reboot_; }
+    /// Visit 10: DDPServer currently stopped by us / number of stop windows / total stopped ms.
+    bool ddpStopped() const { return ddp_down_; }
+    unsigned ddpStopWindows() const { return ddp_windows_; }
+    int64_t ddpStoppedTotalMs() const;
 
     // ---- TimerHandler (Reactor thread) ----
     virtual void onTimer(uint32_t timer_id);
@@ -322,6 +337,18 @@ private:
     bool in_call_;
     bool night_mode_;
     bool picture_shown_;
+    bool ddp_down_;
+    bool ddp_reacquiring_;
+    bool ddp_restarted_;
+    bool ddp_holds_i2c_;
+    bool ddp_ceiling_fired_;
+    bool mfi_probe_done_;
+    unsigned ddp_windows_;
+    unsigned ddp_restart_failures_;
+    int64_t ddp_down_since_ms_;
+    int64_t ddp_down_total_ms_;
+    int64_t ddp_next_restart_ms_;
+    int64_t session_active_since_ms_;
     int breadcrumb_state_;
     int64_t breadcrumb_ms_;
     uint64_t breadcrumb_writes_;

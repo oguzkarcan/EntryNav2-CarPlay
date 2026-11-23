@@ -58,6 +58,13 @@ struct DdpHandoffConfig {
     int64_t wait_exit_timeout_ms;  // clamped to [50, 5000], default: 5000
     int64_t poll_interval_ms;      // default: 50
     DdpRestoreMode restore_mode;   // default: kDdpRestoreRebootPrompt
+    // Visit 10: the head unit reset ~5.5-6.5 min after DDPServer was stopped (3 data points), so
+    // DDPServer is only kept down while /dev/i2c-0 is needed (conf `ddp_lend_back`, default 1).
+    bool lend_back;                // restart DDPServer when MFi is no longer needed
+    int64_t max_stopped_ms;        // hard ceiling per stop window (conf `ddp_max_stopped_sec`)
+    int64_t idle_lend_ms;          // restart after this long with no wired session in progress
+    int64_t active_lend_ms;        // restart this long after the AirPlay session became active
+    int64_t restart_timeout_ms;    // bound for `systemctl start`
 
     DdpHandoffConfig()
         : enabled(false),
@@ -68,7 +75,12 @@ struct DdpHandoffConfig {
           i2c_device_path("/dev/i2c-0"),
           wait_exit_timeout_ms(5000),
           poll_interval_ms(50),
-          restore_mode(kDdpRestoreRebootPrompt) {}
+          restore_mode(kDdpRestoreRebootPrompt),
+          lend_back(false),
+          max_stopped_ms(180000),
+          idle_lend_ms(15000),
+          active_lend_ms(2000),
+          restart_timeout_ms(15000) {}
 };
 
 /// OS process & /proc inspection boundary for host fake injection.
@@ -83,6 +95,22 @@ public:
                                     int64_t& child_pid_out,
                                     int& pipe_fd_out,
                                     std::string& error_out) = 0;
+
+    /// Visit 10: spawns `systemctl_path start service_name` the same way (default: unsupported,
+    /// so older test doubles keep compiling). Polled with pollSystemctlStop() / cleaned up with
+    /// cleanupSystemctlStop(), which are verb-agnostic.
+    virtual bool startSystemctlStart(const std::string& systemctl_path,
+                                     const std::string& service_name,
+                                     int64_t& child_pid_out,
+                                     int& pipe_fd_out,
+                                     std::string& error_out) {
+        (void)systemctl_path;
+        (void)service_name;
+        child_pid_out = -1;
+        pipe_fd_out = -1;
+        error_out = "systemctl start not supported by this DdpHandoffOps";
+        return false;
+    }
 
     /// Non-blocking waitpid(WNOHANG) check for the systemctl child process.
     virtual bool pollSystemctlStop(int64_t child_pid,
@@ -117,6 +145,12 @@ public:
                                     int& pipe_fd_out,
                                     std::string& error_out);
 
+    virtual bool startSystemctlStart(const std::string& systemctl_path,
+                                     const std::string& service_name,
+                                     int64_t& child_pid_out,
+                                     int& pipe_fd_out,
+                                     std::string& error_out);
+
     virtual bool pollSystemctlStop(int64_t child_pid,
                                    bool& exited_out,
                                    int& exit_code_out,
@@ -149,6 +183,18 @@ public:
         virtual void onDdpHandoffFinished(bool ok,
                                           bool did_stop_ddp,
                                           const std::string& detail) = 0;
+        /// Visit 10: result of beginRestart(). `ddp_pids` = live DDPServer processes afterwards,
+        /// `ddp_holds_i2c` = one of them has the I2C device open (we must stop it again before
+        /// the next MFi operation).
+        virtual void onDdpRestartFinished(bool ok,
+                                          size_t ddp_pids,
+                                          bool ddp_holds_i2c,
+                                          const std::string& detail) {
+            (void)ok;
+            (void)ddp_pids;
+            (void)ddp_holds_i2c;
+            (void)detail;
+        }
     };
 
     DdpHandoff(Reactor& reactor, const DdpHandoffConfig& config, DdpHandoffOps* ops_override = NULL);
@@ -157,6 +203,14 @@ public:
     /// Begins the asynchronous handoff sequence. Result is delivered once via `callback`
     /// (unless `cancel()` is called first).
     bool begin(Callback* callback);
+
+    /// Visit 10: asynchronously runs `systemctl start <service>` (bounded by `restart_timeout_ms`,
+    /// SIGTERM-only cleanup), then reports the live DDPServer PIDs and whether DDPServer holds the
+    /// I2C device via Callback::onDdpRestartFinished(). Returns false if busy.
+    bool beginRestart(Callback* callback, int64_t restart_timeout_ms = 15000);
+
+    /// Spawns `systemctl start <service>` and does not wait (daemon exit path, never blocks).
+    void startServiceDetached();
 
     /// Aborts any in-flight systemctl/wait sequence without delivering a completion callback.
     void cancel();
@@ -170,7 +224,8 @@ private:
     enum State {
         kIdle = 0,
         kStoppingService = 1,
-        kWaitingExit = 2
+        kWaitingExit = 2,
+        kStartingService = 3
     };
 
     class PipeHandler : public IoHandler {
@@ -198,6 +253,8 @@ private:
     void terminateDdpAndVerifyBus();
     void evaluateWaitExit();
     void finish(bool ok, const std::string& detail);
+    void checkRestartAndFinish();
+    void finishRestart(bool ok, const std::string& detail);
     void cleanupAsyncResources();
     int64_t effectiveTimeoutMs() const;
     int64_t effectivePollMs() const;

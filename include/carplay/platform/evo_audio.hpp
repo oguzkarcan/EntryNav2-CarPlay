@@ -139,6 +139,13 @@ struct EvoAudioConfig {
     uint32_t duck_ramp_ms;            // default 15 ms linear per-frame Q15 ramp on duck change (0 = instant)
     bool conceal_packet_loss;         // default false: queue 20 ms silence on onAudioPacketLost
 
+    /// Visit 10: devices tried in order after `media_device` / `alt_device` fails to open
+    /// (conf `audio_main_pcm` / `audio_alt_pcm`, comma lists whose first entry is the primary).
+    /// Each candidate is opened with the role's channel count and, if that fails for 2 channels,
+    /// again with 1 channel (mono dshare slots such as "7ch"). Every attempt is logged.
+    std::vector<std::string> media_fallback_devices;  // default {"7ch"} (unused dshare slot)
+    std::vector<std::string> alt_fallback_devices;    // default empty
+
     EvoAudioConfig();
 };
 

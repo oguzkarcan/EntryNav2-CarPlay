@@ -917,6 +917,14 @@ void CarPlayConnectivity::onAirPlaySessionEnded() {
     }
 }
 
+void CarPlayConnectivity::abandonWiredSession(const std::string& reason) {
+    if (!started_ || stopping_ || in_teardown_ || active_mode_ != kActiveWired) {
+        return;
+    }
+    wired_session_started_ms_ = -1;
+    teardownWiredSession(reason, true, true);
+}
+
 void CarPlayConnectivity::onAirPlayIapMessage(const uint8_t* data, size_t len) {
     (void)data;
     CARPLAY_LOG_DEBUG(kTag, "received AirPlay type-130 iAP2 payload (%zu bytes)", len);

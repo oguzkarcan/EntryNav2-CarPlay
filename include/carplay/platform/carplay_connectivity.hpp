@@ -211,6 +211,9 @@ public:
     // ---- AirPlay SessionServer notifications (Reactor thread) ----
     void onAirPlaySessionStarted();
     void onAirPlaySessionEnded();
+    /// Visit 10: ends an in-progress or active wired session as a failure (normal retry backoff
+    /// applies), e.g. when the DDPServer downtime ceiling is reached. No-op otherwise.
+    void abandonWiredSession(const std::string& reason);
     void onAirPlayIapMessage(const uint8_t* data, size_t len);
 
     // ---- State & Diagnostics ----
