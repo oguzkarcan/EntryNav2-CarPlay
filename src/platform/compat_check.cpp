@@ -918,6 +918,8 @@ CompatReport runCompatChecks(const CompatCheckConfig& config, CompatSystemOps* o
                 << " ddp_handoff=" << (file_cfg.ddp_handoff ? "1" : "0")
                 << " usb_own_isolate=" << (file_cfg.usb_own_isolate ? "1" : "0")
                 << " usb_own_return=" << usbOwnReturnName(file_cfg.usb_own_return)
+                << " wired_current_ma=" << file_cfg.wired_available_current_ma
+                << " fast_reattach=" << (file_cfg.wired_fast_reattach ? "1" : "0")
                 << " wired_firewall=" << (file_cfg.wired_firewall ? "1" : "0")
                 << " ncm_class_requests=" << (file_cfg.wired_ncm_class_requests ? "1" : "0")
                 << " ncm_device_mac=" << (file_cfg.wired_ncm_device_mac ? "1" : "0")

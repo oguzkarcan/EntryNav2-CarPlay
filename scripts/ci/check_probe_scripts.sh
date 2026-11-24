@@ -395,6 +395,8 @@ printf 'carplayd\n' > "$FAKE_ROOT/proc/106/comm"
 ln -s /dev/null "$FAKE_ROOT/proc/106/fd/0"
 ln -s /dev/bus/usb/003/106 "$FAKE_ROOT/proc/106/fd/12"
 printf 'bash\n' > "$FAKE_ROOT/proc/107/comm"
+mkdir -p "$FAKE_ROOT/sys/kernel/debug/48890000.usb"
+printf 'host\n' > "$FAKE_ROOT/sys/kernel/debug/48890000.usb/mode"
 BEFORE_REVERT_HASH=$(find "$FAKE_ROOT" -type f -exec sha256sum {} + | sort | sha256sum)
 PATH="$STUB_BIN:$PATH" sh scripts/probe/usb_revert_probe.sh --probe-root "$FAKE_ROOT" \
     --out-dir "$REVERT_OUT" --static-only --no-tar >/dev/null
@@ -418,6 +420,8 @@ if grep -q '^106:carplayd /dev/null' "$REVERT_OUT/static.txt"; then
 fi
 grep -q 'rule: MISSING (/etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules)' "$REVERT_OUT/static.txt"
 grep -q 'flag: absent (/run/entry-carplayd-usbcfg-hold)' "$REVERT_OUT/static.txt"
+grep -q 'otg mode: host' "$REVERT_OUT/static.txt"
+grep -q 'own flag: absent (/run/entry-carplayd-usbown)' "$REVERT_OUT/static.txt"
 grep -q 'use iap configuration' "$REVERT_OUT/static.txt"
 grep -q '/usr/local/lib/cinemo/cinemo/libcinemo_iap2.so size=.*bConfigurationValue.=1' "$REVERT_OUT/static.txt"
 grep -q '/dev/bus/usb/001: ' "$REVERT_OUT/static.txt"
@@ -445,6 +449,9 @@ mkdir -p "$CAP_ROOT/run"
     printf '2\n' > "$D11/bConfigurationValue"
     mkdir "$D11/1-1:2.0"
     rmdir "$D11/1-1:6.0" "$D11/1-1:6.3"
+    sleep 1
+    # alpha.11: the iPhone drops off the bus -> drops.txt captures the DDPS/USBC traces.
+    mv "$D11" "$CAP_ROOT/sys/bus/usb/gone-1-1"
 ) &
 FLIP_PID=$!
 PATH="$STUB_BIN:$PATH" sh scripts/probe/usb_revert_probe.sh --probe-root "$CAP_ROOT" \
@@ -457,6 +464,10 @@ grep -q ' CHANGE cfg=2 dev=1/2 port=1-1 if=\[1-1:2.0\] hold=1 ' "$REVERT_CAP/sam
 grep -q '106:carplayd /dev/bus/usb/003/106' "$REVERT_CAP/holders.txt"
 grep -q '^SYNC ' "$REVERT_CAP/samples.txt"
 grep -q 'holders at change #1' "$REVERT_CAP/holders.txt"
+grep -q ' otg=host' "$REVERT_CAP/samples.txt"
+grep -q '^=== drop #1 at uptime .* otg=host' "$REVERT_CAP/drops.txt"
+grep -q -- '--- /tmp/Mediaplayer/103_DDPS_1.txt (last 80 lines)' "$REVERT_CAP/drops.txt"
+grep -q -- '--- /tmp/Mediaplayer/104_USBC_1.txt (last 80 lines)' "$REVERT_CAP/drops.txt"
 grep -q '105:vmostAuxInUSB /dev/bus/usb/001/002' "$REVERT_CAP/holders.txt"
 grep -q 'KERNEL\[100.000000\]' "$REVERT_CAP/udev_monitor.txt"
 grep -q 'stop_reason=duration' "$REVERT_CAP/clock.txt"

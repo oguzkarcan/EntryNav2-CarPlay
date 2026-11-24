@@ -521,6 +521,49 @@ TEST_CASE(parsesUsbOwnIsolationKeys) {
     removeTempDir(dir);
 }
 
+TEST_CASE(parsesWiredCurrentAndFastReattachKeys) {
+    // alpha.11: the iAP2 PowerSourceUpdate current is configurable for the Visit 13 A/B test.
+    const std::string dir = makeTempDir("safe_mode_current");
+    const std::string conf = plat::joinPath(dir, "carplay.conf");
+    {
+        plat::DaemonFileConfig f;
+        CHECK_EQ(2400U, f.wired_available_current_ma);
+        CHECK(f.wired_fast_reattach);
+        plat::CarPlayDaemonConfig d;
+        plat::applyDaemonFileConfig(f, d);
+        CHECK_EQ(2400U, static_cast<unsigned>(d.connectivity_config.wired_available_current_ma));
+        CHECK(d.connectivity_config.wired_fast_reattach);
+    }
+    const char* good[] = {"wired_available_current_ma=500\nwired_fast_reattach=0\n",
+                          "wired_available_current_ma=1000\n", "wired_available_current_ma=2400\n"};
+    const unsigned expect[] = {500U, 1000U, 2400U};
+    for (size_t i = 0; i < 3U; ++i) {
+        const std::string t = good[i];
+        REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(t.data()), t.size()));
+        plat::DaemonFileConfig f;
+        std::string e;
+        REQUIRE(plat::loadDaemonConfigFile(conf, f, e));
+        CHECK_EQ(expect[i], f.wired_available_current_ma);
+        CHECK_EQ(i != 0U, f.wired_fast_reattach);
+        plat::CarPlayDaemonConfig d;
+        plat::applyDaemonFileConfig(f, d);
+        CHECK_EQ(expect[i], static_cast<unsigned>(d.connectivity_config.wired_available_current_ma));
+        CHECK_EQ(i != 0U, d.connectivity_config.wired_fast_reattach);
+    }
+    const char* bad[] = {"wired_available_current_ma=499\n", "wired_available_current_ma=2401\n",
+                         "wired_available_current_ma=1.5A\n", "wired_available_current_ma=\n",
+                         "wired_fast_reattach=2\n"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        const std::string b = bad[i];
+        REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(b.data()), b.size()));
+        plat::DaemonFileConfig f;
+        std::string e;
+        CHECK(!plat::loadDaemonConfigFile(conf, f, e));
+        CHECK(e.find("wired_") != std::string::npos);
+    }
+    removeTempDir(dir);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

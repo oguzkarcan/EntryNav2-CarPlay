@@ -1304,3 +1304,109 @@ Visit 7 (`2026-11-22 visit 7`, same `HU_ENTRYNAV2`, `/etc/version` `202402191339
    - `udevadm control --reload-rules`
    - Or keep alpha.10 with `usb_own_isolate=0` (and `ddp_handoff=1` for the old wired flow).
    - `rm -f /run/entry-carplayd-usbown` is always safe.
+
+### 22. Visit 12 Results & Visit 13 Runbook — physical USB link drops, fast re-attach, configurable charging current
+
+**Visit 12 (alpha.10, `ec733c3`, same 2017 F20 `HU_ENTRYNAV2`, `/etc/version` `202402191339`; Test 1 = `ddp_handoff=0`, `detach_usbfs_driver=0`, `usb_own_isolate=1`, `audio_output=bluetooth`):**
+1. **Path A worked on the car.**
+   - Every Apple node carplayd opened was `0600 0:0` (e.g. `usbown: /dev/bus/usb/003/080 (6 configs): node 0600 0:0 -> isolated`).
+   - DDPServer (pid 579, alive the whole time) only got `Failed to open '/dev/bus/usb/003/098' for RW (error: 13)` / `NmeUSBDevicesCache … unaccessible` while it polled. It never touched the phone.
+   - No usbfs claim, no detach, no ResetMgr reset, and BMW Bluetooth audio kept playing (DDPServer's `NmeIAPDBusEntryEvoAudio` trace streamed samples throughout).
+2. **The shared `/dev/i2c-0` MFi bus worked with DDPServer running.** Examples: `certificate read succeeded after 9 NACK/busy retries … in 765 ms`, `challenge signing succeeded after 5 NACK/busy retries (last errno 121) in 338 ms`.
+3. **Wired CarPlay, the iDrive knob and Bluetooth speaker audio all worked together for 175.8 s** (394 → 570 s): 2287 H.264 frames, 0 dropped, 21944 NCM frames, 0 NCM errors, 0 head-unit resets. CarPlay was active again from 683 s until STOP at about 707 s.
+4. **vMOST probe (`v12_vmost_errorack.txt`):**
+   - `0x31A` → `ErrorAck payload a51d0701031a (SenderHandle 0xa51d; ErrorCode 0x07 parameter not available; ErrorInfo 01031a)`: parameter #1, connection `0x031A`, does not exist in this car's audio manager.
+   - `0x315` → no answer in 12 s (`0 unrelated vMOST messages received`).
+   - So on this uncoded F20, the permanent audio architecture is `audio_output=bluetooth` with DDPServer alive.
+5. **The 570 s drop and the startup "flicker" are physical USB link failures, not BMW software or carplayd.** Clock alignment: dmesg ≈ carplayd log + 0.75–0.85 s, and DDPServer's `/tmp/Mediaplayer` traces use the dmesg clock (DDPS `643.976 Failed to open '/dev/bus/usb/003/111' (error: 2)` ↔ dmesg `643.918 USB disconnect, device number 111`).
+   - **570 s:**
+     - The session was healthy up to the last `/feedback` at 569.38. Then came `570.021 NCM Bulk IN URB status=-71` ×3 (EPROTO at the link layer), then dmesg `570.870 USB disconnect, device number 80`.
+     - After that dmesg shows `Device not responding to set address` / `device not accepting address 83/85/89, error -71` and `device descriptor read/8, error -71`, and phones that did enumerate dropped off again within 20–700 ms, until about 654 s.
+     - carplayd issued nothing unusual before the `-71`.
+     - Excluded:
+       - there is no `reset high-speed USB device` line after boot (no port reset by anyone)
+       - there is no xhci/dwc3 teardown or role-switch message (no OTG mode change)
+       - DDPServer could not open the node
+   - **Startup (328–394 s):** the same `error -71` address failures appear **at 328–330 s, before carplayd started (335.9 s)** and before any iAP2 power negotiation, and again at 341 s and 391 s.
+     - Sessions were cut by `USB device removed` at 350.4 s (54 frames) and 384.0 s (959 frames). Attempts were lost at 354.8 s and 388.4 s (`USB device removed`) and 390.7 s (`bridge disconnected before session ready`).
+     - The iDrive flicker in `app.log` (`CarPlay stepped aside: event 50 -> iDrive main menu` / `CarPlay comes up`) is the hold machine following those session ends.
+   - **`/sys/kernel/debug/48890000.usb/mode`:** DDPServer's `NmeIAPOTG` transport is configured with `otg_driver = /sys/kernel/debug/48890000.usb/mode`. Its trace only shows the config dump (`Create(...)`, after the drop) and no write, and dmesg shows no role switch. The DDPS tails cover 621 s, 643–645 s and 705–707 s only, so a capture of the 570 s window is still missing (alpha.11 probe: `otg=` column + `drops.txt`).
+   - Which physical part fails (cable, connector, port power, or the phone's USB side) cannot be told from the logs.
+6. **Recovery was slow.** The retry backoff waited 16 s and then 30 s (627 → 648 → 683 s) while the phone re-enumerated many times, so CarPlay was gone for about 113 s after the 570 s drop. One misleading line: `kernel configuration 6 was reverted to 6 by another agent` at 351.8 s (sysfs still said 6, interface 6.0 had vanished mid-drop).
+
+**Changes in alpha.11:**
+- **Bus-level drop-offs no longer use up the wired give-up.**
+  - Teardown reasons `consecutive USB URB errors`, `the iPhone left the bus` and `disconnected before session ready` (`CarPlayConnectivity::isWiredBusDropReason`) use their own backoff: 1 s, 2 s, 4 s, then capped at 5 s, unlimited.
+  - Log line: `wired USB link drop-off #N (bus-level, not counted toward the 8-attempt give-up; k/8 used): retry in N ms or as soon as the iPhone re-enumerates`.
+  - Protocol failures keep the 1 s … 30 s / 8-attempt give-up. The short-session AirPlay cap still applies to sessions that end on their own.
+  - A switch that loses the device is now reported as `USB SET_CONFIGURATION(6) lost: the iPhone left the bus`.
+- **Fast re-attach** (`wired_fast_reattach=1` default):
+  - While a retry timer is pending, carplayd reads `/sys/bus/usb/devices/<port>/{idVendor,busnum,devnum,removable}` every 250 ms. It never opens a node.
+  - When a **new** Apple device instance appears (a different devnum, or a device after an empty reading), it retries at once, at most once per second.
+  - Log line: `wired fast re-attach: new Apple USB device 3-1@3/83 (was 3-1@3/80); retrying now instead of waiting for the backoff timer`.
+- **`wired_available_current_ma`** (`carplay.conf`, 500..2400, default 2400, unchanged): the current offered to the iPhone in the iAP2 PowerSourceUpdate.
+  - Logged at start (`wired iAP2 PowerSourceUpdate: N mA available …`).
+  - Shown in `--compat` (`config` line `wired_current_ma=N fast_reattach=0|1`).
+- **`usb_host`:** a configuration whose interfaces vanish while sysfs still says 6 is logged as `configuration 6 lost interfaces … the iPhone is dropping off the bus, not a configuration revert`, and counts as a bus drop-off.
+- **`usb_revert_probe.sh`:**
+  - `static.txt` lists `/sys/kernel/debug/48890000.usb/mode` (`ls -la` + content).
+  - Samples carry `otg=<mode>` (shell builtin read, no fork).
+  - Each time the Apple device disappears, `drops.txt` gets the OTG mode plus the last 80 lines of every `/tmp/Mediaplayer/*_DDPS_*` and `*_USBC_*` trace (≤ 10 captures).
+  - The header documents the dmesg/carplayd clock offset.
+- Unchanged: `libEntryCarPlay.so` (byte-identical to alpha.6–10) and `99-ipod_entrycarplay-usbcfg.rules` (identical to alpha.10). **Visit 13 only hot-swaps `/opt/carplay/carplayd`.**
+
+**Visit 13 Runbook (English).** Package: the `EntryNav2-CarPlay-visit13/` folder (`carplay-visit.tar.gz`, standalone `carplayd`, each with a `.sha256`, plus `BUILD_INFO.txt`).
+- On the laptop:
+  - `sha256sum -c carplay-visit.tar.gz.sha256 carplayd.sha256`
+  - inside `carplay-visit/`: `sha256sum -c SHA256SUMS`
+- No reboot.
+
+0. **Before anything:** `ssh root@169.254.1.0 'cat /etc/version; uptime; ls /var/local/data/ResetMgr/CoreDump/; pidof DDPServer vmostAuxInBT vmostAuxInUSB; md5sum /etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules; ls -la /sys/kernel/debug/48890000.usb/mode; cat /sys/kernel/debug/48890000.usb/mode'`. The rule md5 must be alpha.10's `3565a6e7ad37b20f52d662e38ad7eb74`.
+1. **Hot-swap carplayd:**
+   ```sh
+   scp carplayd root@169.254.1.0:/tmp/carplayd.alpha11
+   ssh root@169.254.1.0 'mkdir -p /tmp/carplay-stage' && scp -r carplay-visit/probe root@169.254.1.0:/tmp/carplay-stage/
+   ssh root@169.254.1.0 '
+     sha256sum /tmp/carplayd.alpha11
+     mount -o remount,rw /
+     cp -p /opt/carplay/carplayd /var/local/data/CarPlay/carplayd.alpha10
+     cp /tmp/carplayd.alpha11 /opt/carplay/carplayd && chmod 0755 /opt/carplay/carplayd
+     sync; mount -o remount,ro /; grep " / " /proc/mounts
+     LD_LIBRARY_PATH=/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib /opt/carplay/carplayd --compat --wired | grep -E "config|usb_own|mfi"'
+   ```
+   `config` must show `usb_own_isolate=1 … wired_current_ma=2400 fast_reattach=1`.
+2. **`carplay.conf`:** the Visit 12 Test 1 file (`ddp_handoff=0`, `detach_usbfs_driver=0`, `usb_own_isolate=1`, `audio_output=bluetooth`, `mfi_i2c=/dev/i2c-0:0x10`) plus `wired_fast_reattach=1`.
+3. **Captures for every test (separate SSH sessions):**
+   - `dmesg -w > /tmp/v13_dmesg.txt`
+   - `sh /tmp/carplay-stage/probe/usb_revert_probe.sh --duration 300 --out-dir /tmp/v13_revert` (restart it for each test)
+   - the 30 s watch loop from §21 step 3
+4. **Test A — physical A/B (the main question):** run each variant for ≥ 10 min of CarPlay with music on BT, and note the cable/port/phone-charge state in the notes.
+   - **A1:** the Visit 12 cable and port, unchanged (baseline).
+   - **A2:** a short, known-good original Apple Lightning cable, same port.
+   - **A3:** the other USB port of the car, if fitted (front armrest / centre console), with the best cable.
+   - **Metrics per variant:**
+     - `grep -c "error -71" /tmp/v13_dmesg.txt`
+     - `grep -c "USB disconnect" /tmp/v13_dmesg.txt`
+     - `grep -E "link drop-off|fast re-attach|-> active_session" /tmp/entry-carplay-service.log`
+5. **Test B — charging-current A/B (only if A1–A3 still show `-71`):**
+   - Use the best cable/port from Test A with `wired_available_current_ma=1000`, then `500`, ≥ 10 min each. Restart CarPlay from iDrive after each change; `--compat` must show the value.
+   - Compare the same metrics. If `-71` disappears at lower current, the port sags under 2.4 A charging load.
+6. **Test C — fast re-attach:**
+   - During a session, unplug the cable, wait 3 s, plug it back. Expected: `fast re-attach: new Apple USB device …` within ~1 s of the dmesg `New USB device found`, then CarPlay back without waiting out a timer.
+   - Repeat 3×. `wired USB bridge gave up` must not appear for drop-offs.
+7. **Test D — stability:** the best combination for ≥ 20 min. Expected:
+   - DDPServer pid unchanged, 0 new CoreDump slots, BT audio throughout
+   - STOP gives the phone back: `usbown: removed hold flag`, `USBDEVFS_RESET issued`
+   - then switch to Android Auto and back to CarPlay **without a reboot**
+8. **Pull everything:**
+   - `/tmp/entry-carplay-service.log`
+   - `/var/local/data/CarPlay/app.log`
+   - `last_run.txt`
+   - `/tmp/v13_*`
+   - `/tmp/v13_revert.tar.gz` (incl. `drops.txt`)
+   - `/tmp/Mediaplayer/*_DDPS_*` / `*_USBC_*` tails
+   - the CoreDump listing
+   - the per-test notes (cable, port, current)
+9. **Rollback:**
+   - `cp /var/local/data/CarPlay/carplayd.alpha10 /opt/carplay/carplayd` (rw remount)
+   - or keep alpha.11 with `wired_fast_reattach=0` / `wired_available_current_ma=2400`

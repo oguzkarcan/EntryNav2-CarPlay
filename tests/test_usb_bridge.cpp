@@ -2584,6 +2584,7 @@ public:
           revert_after_sleeps(-1),
           revert_to(2U),
           vanish_on_revert(false),
+          lose_one_interface_on_revert(false),
           write_calls(0),
           last_written(0U),
           slept_ms(0U),
@@ -2658,6 +2659,13 @@ public:
         slept_ms += ms;
         ++sleep_calls;
         if (armed_ && revert_after_sleeps >= 0 && ++sleeps_since_apply_ >= revert_after_sleeps) {
+            if (lose_one_interface_on_revert && !iface_dirs_.empty()) {
+                // alpha.11 (Visit 12, 351.8 s): bConfigurationValue still 6, interface 6.0 gone.
+                rmdir(iface_dirs_[0].c_str());
+                iface_dirs_.erase(iface_dirs_.begin());
+                armed_ = false;
+                return;
+            }
             if (vanish_on_revert) {
                 // alpha.10: the iPhone leaves the bus (sysfs node gone), Visit 10 A2 / Visit 11.
                 cleanupTree();
@@ -2679,6 +2687,7 @@ public:
     int revert_after_sleeps;
     uint8_t revert_to;
     bool vanish_on_revert;
+    bool lose_one_interface_on_revert;
     int write_calls;
     uint8_t last_written;
     std::string written_path;
@@ -2695,7 +2704,8 @@ private:
 struct LeftBusLogs {
     bool found_left;
     bool found_revert_text;
-    LeftBusLogs() : found_left(false), found_revert_text(false) {}
+    bool found_lost_ifaces;
+    LeftBusLogs() : found_left(false), found_revert_text(false), found_lost_ifaces(false) {}
     static void sink(void* ctx, LogLevel, const char*, const char* msg) {
         LeftBusLogs* self = static_cast<LeftBusLogs*>(ctx);
         const std::string m(msg);
@@ -2705,6 +2715,11 @@ struct LeftBusLogs {
         }
         if (m.find("was reverted to") != std::string::npos) {
             self->found_revert_text = true;
+        }
+        if (m.find("configuration 6 lost interfaces") != std::string::npos &&
+            m.find("sysfs bConfigurationValue still 6") != std::string::npos &&
+            m.find("not a configuration revert") != std::string::npos) {
+            self->found_lost_ifaces = true;
         }
     }
 };
@@ -2898,6 +2913,7 @@ TEST_CASE(usbHostSwitchVerifiesKernelSysfsViewAndFallback) {
         CHECK_EQ(1, fake.set_config_calls);
         CHECK_EQ(1, fake.write_calls);
         CHECK_EQ(2, fake.holder_scans);
+        CHECK(!host.lastSwitchLeftBus());  // a real revert to 2 is not a bus drop-off
         uint8_t v = 0U;
         CHECK(fake.readKernelConfiguration(fx.dev_dir, v));
         CHECK_EQ(2U, v);
@@ -2932,6 +2948,37 @@ TEST_CASE(usbHostSwitchVerifiesKernelSysfsViewAndFallback) {
         CHECK_EQ(1, fake.holder_scans);
         CHECK(logs.found_left);
         CHECK(!logs.found_revert_text);
+        CHECK(host.lastSwitchLeftBus());
+        host.stop();
+        fake.cleanupTree();
+    }
+
+    // 3c. alpha.11: sysfs still shows configuration 6 but an interface vanished (the phone is
+    //     dropping off mid-teardown): no "reverted to 6" text, lastSwitchLeftBus() is set.
+    {
+        KernelViewFixture fx("05ac");
+        REQUIRE(fx.ok);
+        KernelViewUsbDevfs fake;
+        REQUIRE(fake.initWakeFd());
+        fx.setup(fake);
+        fake.kernel_follows_ioctl = true;
+        fake.revert_after_sleeps = 2;
+        fake.lose_one_interface_on_revert = true;
+        UsbHost host(fx.hostConfig(false), &fake);
+        RecordingHostListener hl;
+        REQUIRE(host.start(reactor, &hl));
+        host.pollHotplug();
+        REQUIRE(host.isDeviceOpen());
+        LeftBusLogs logs;
+        setLogSink(&LeftBusLogs::sink, &logs);
+        UsbClaimStatus st = kUsbClaimOk;
+        std::string drv;
+        CHECK(!host.switchConfiguration(6U, 2U, true, false, st, drv));
+        setLogSink(NULL, NULL);
+        CHECK_EQ(kUsbClaimConfigNotApplied, st);
+        CHECK(logs.found_lost_ifaces);
+        CHECK(!logs.found_revert_text);
+        CHECK(host.lastSwitchLeftBus());
         host.stop();
         fake.cleanupTree();
     }

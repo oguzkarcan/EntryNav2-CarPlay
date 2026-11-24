@@ -1084,6 +1084,7 @@ UsbHost::UsbHost(const UsbHostConfig& config, UsbDevfsInterface* backend)
       poll_timer_id_(Reactor::kNoTimer),
       started_(false),
       device_open_(false),
+      left_bus_(false),
       fd_(kInvalidSocket),
       fd_registered_(false),
       last_claim_status_(kUsbClaimOk),
@@ -1363,6 +1364,7 @@ bool UsbHost::switchConfiguration(uint8_t target_config_value,
                                   std::string& driver_out) {
     status_out = kUsbClaimError;
     driver_out.clear();
+    left_bus_ = false;
     last_claim_status_ = kUsbClaimError;
     last_claim_driver_.clear();
 
@@ -1590,7 +1592,20 @@ bool UsbHost::switchConfiguration(uint8_t target_config_value,
                                      "MediaPlayer), none = the phone dropped off by itself",
                                      static_cast<unsigned>(k_ms),
                                      static_cast<unsigned>(target_config_value));
+                    left_bus_ = true;
                     logDeviceNodeHolders("after the iPhone left the bus");
+                } else if (kr == kKernelConfigReverted && k_obs == target_config_value) {
+                    // alpha.11 (Visit 12, 351.8 s): sysfs still says 6 but some of its
+                    // interfaces vanished -> the device is dropping off the bus mid-teardown.
+                    CARPLAY_LOG_WARN("usb",
+                                     "configuration %u lost interfaces %u ms after SET_CONFIGURATION "
+                                     "(sysfs bConfigurationValue still %u, interfaces now [%s]): the "
+                                     "iPhone is dropping off the bus, not a configuration revert",
+                                     static_cast<unsigned>(target_config_value),
+                                     static_cast<unsigned>(k_ms),
+                                     static_cast<unsigned>(k_obs), k_ifaces.c_str());
+                    left_bus_ = true;
+                    logDeviceNodeHolders("after the configuration lost interfaces");
                 } else if (kr == kKernelConfigReverted) {
                     CARPLAY_LOG_WARN("usb",
                                      "kernel configuration %u was reverted to %u by another agent "

@@ -372,6 +372,13 @@ void UsbCarPlayBridge::onUsbDeviceArrived(
                     << "' and kernel detach is disabled; leaving device alone";
                 reportError(oss.str());
                 usb_->ignoreCurrentDevice();
+            } else if (cfg_status == kUsbClaimConfigNotApplied && usb_->lastSwitchLeftBus()) {
+                // alpha.11: a bus-level drop-off (cable / port / phone), retried quickly and not
+                // counted toward the wired give-up (CarPlayConnectivity::isWiredBusDropReason).
+                oss << "USB SET_CONFIGURATION("
+                    << static_cast<unsigned>(selection_.configuration_value)
+                    << ") lost: the iPhone left the bus (see usb log)";
+                reportError(oss.str());
             } else if (cfg_status == kUsbClaimConfigNotApplied) {
                 oss << "USB SET_CONFIGURATION("
                     << static_cast<unsigned>(selection_.configuration_value)

@@ -197,6 +197,11 @@ CarPlayConnectivityConfig::CarPlayConnectivityConfig()
       wired_failure_retry_ms(1000),
       wired_failure_retry_max_ms(30000),
       wired_failure_max_attempts(8U),
+      wired_bus_drop_retry_ms(1000),
+      wired_bus_drop_retry_max_ms(5000),
+      wired_fast_reattach(true),
+      wired_fast_reattach_poll_ms(250),
+      wired_fast_reattach_min_interval_ms(1000),
       start_mdns_on_wireless(true),
       wired_device_identifier_from_mac(true),
       wired_short_session_ms(10000),
@@ -292,6 +297,13 @@ CarPlayConnectivity::CarPlayConnectivity(Reactor& reactor, pairing::RandomSource
       wired_gave_up_(false),
       wired_trust_prompt_active_(false),
       wired_backoff_(),
+      wired_bus_backoff_(),
+      wired_reattach_timer_(Reactor::kNoTimer),
+      wired_teardown_sig_(),
+      wired_last_start_ms_(-1),
+      wired_fast_reattaches_(0ULL),
+      presence_override_(NULL),
+      owned_presence_(),
       wired_tap_ifindex_(0U),
       wired_start_sent_ms_(-1),
       wired_link_opened_ms_(-1),
@@ -479,6 +491,11 @@ bool CarPlayConnectivity::start(SessionServer& server,
         bcfg.max_ms = config_.wired_failure_retry_max_ms;
         bcfg.max_attempts = config_.wired_failure_max_attempts;
         wired_backoff_.configure(bcfg);
+        WiredRetryBackoffConfig bus;
+        bus.initial_ms = config_.wired_bus_drop_retry_ms;
+        bus.max_ms = config_.wired_bus_drop_retry_max_ms;
+        bus.max_attempts = 0U;  // bus-level drop-offs never exhaust the wired retries
+        wired_bus_backoff_.configure(bus);
     }
     active_mode_ = kActiveNone;
     active_wifi_creds_ = WifiCredentials();
@@ -725,8 +742,18 @@ bool CarPlayConnectivity::startWiredSubsystem() {
     }
 
     wired_transport_ready_ = true;
+    wired_last_start_ms_ = reactor_.now() / 1000000LL;
     CARPLAY_LOG_INFO(kTag, "wired USB CarPlay bridge started (detach_usbfs=%s)",
                      config_.usb_bridge_config.detach_usbfs_driver ? "true" : "false");
+    CARPLAY_LOG_INFO(kTag,
+                     "wired iAP2 PowerSourceUpdate: %u mA available to the iPhone "
+                     "(wired_available_current_ma); fast re-attach %s; bus drop-off retry %lld..%lld "
+                     "ms, not counted toward the %u-attempt give-up",
+                     static_cast<unsigned>(config_.wired_available_current_ma),
+                     config_.wired_fast_reattach ? "on" : "off",
+                     static_cast<long long>(config_.wired_bus_drop_retry_ms),
+                     static_cast<long long>(config_.wired_bus_drop_retry_max_ms),
+                     config_.wired_failure_max_attempts);
     return true;
 }
 
@@ -738,11 +765,85 @@ void CarPlayConnectivity::ensureWiredRestartIfEnabled() {
         reactor_.cancelTimer(wired_retry_timer_);
         wired_retry_timer_ = Reactor::kNoTimer;
     }
+    stopReattachWatch();
     if (usb_bridge_->state() == kBridgeStopped) {
         if (usb_bridge_->start(reactor_, &usb_adapter_)) {
             wired_transport_ready_ = true;
+            wired_last_start_ms_ = reactor_.now() / 1000000LL;
         }
     }
+}
+
+UsbPresenceProbe* CarPlayConnectivity::presenceProbe() {
+    if (presence_override_ != NULL) {
+        return presence_override_;
+    }
+    if (usb_host_override_ != NULL) {
+        return NULL;  // host tests with a fake USB host: never scan the build machine's sysfs
+    }
+    if (!owned_presence_) {
+        owned_presence_.reset(new SysfsUsbPresenceProbe(config_.usb_host_config.sysfs_devices_root));
+    }
+    return owned_presence_.get();
+}
+
+void CarPlayConnectivity::startReattachWatch() {
+    stopReattachWatch();
+    UsbPresenceProbe* probe = presenceProbe();
+    if (!config_.wired_fast_reattach || probe == NULL || config_.wired_fast_reattach_poll_ms <= 0) {
+        return;
+    }
+    wired_teardown_sig_ = probe->appleDeviceSignature();
+    wired_reattach_timer_ = reactor_.startTimer(config_.wired_fast_reattach_poll_ms,
+                                                config_.wired_fast_reattach_poll_ms,
+                                                &timer_handler_);
+}
+
+void CarPlayConnectivity::stopReattachWatch() {
+    if (wired_reattach_timer_ != Reactor::kNoTimer) {
+        reactor_.cancelTimer(wired_reattach_timer_);
+        wired_reattach_timer_ = Reactor::kNoTimer;
+    }
+}
+
+void CarPlayConnectivity::onReattachPoll() {
+    if (wired_retry_timer_ == Reactor::kNoTimer || active_mode_ != kActiveNone || wired_gave_up_) {
+        stopReattachWatch();
+        return;
+    }
+    UsbPresenceProbe* probe = presenceProbe();
+    if (probe == NULL) {
+        stopReattachWatch();
+        return;
+    }
+    const std::string sig = probe->appleDeviceSignature();
+    if (sig.empty()) {
+        wired_teardown_sig_.clear();  // gone: whatever appears next is a new instance
+        return;
+    }
+    if (sig == wired_teardown_sig_) {
+        return;
+    }
+    const int64_t now_ms = reactor_.now() / 1000000LL;
+    if (wired_last_start_ms_ >= 0 &&
+        now_ms - wired_last_start_ms_ < config_.wired_fast_reattach_min_interval_ms) {
+        return;  // rate limit: retried on a later poll (or by the backoff timer)
+    }
+    ++wired_fast_reattaches_;
+    CARPLAY_LOG_INFO(kTag,
+                     "wired fast re-attach: new Apple USB device %s (was %s); retrying now "
+                     "instead of waiting for the backoff timer",
+                     sig.c_str(), wired_teardown_sig_.empty() ? "none" : wired_teardown_sig_.c_str());
+    wired_teardown_sig_ = sig;
+    reactor_.cancelTimer(wired_retry_timer_);
+    wired_retry_timer_ = Reactor::kNoTimer;
+    ensureWiredRestartIfEnabled();
+}
+
+bool CarPlayConnectivity::isWiredBusDropReason(const std::string& reason) {
+    return reason.find("consecutive USB URB errors") != std::string::npos ||
+           reason.find("left the bus") != std::string::npos ||
+           reason.find("disconnected before session ready") != std::string::npos;
 }
 
 void CarPlayConnectivity::stop() {
@@ -760,6 +861,7 @@ void CarPlayConnectivity::stop() {
         reactor_.cancelTimer(wired_retry_timer_);
         wired_retry_timer_ = Reactor::kNoTimer;
     }
+    stopReattachWatch();
 
     if (server_ != NULL && server_->hasActiveSession()) {
         server_->closeActiveSession();
@@ -857,6 +959,7 @@ void CarPlayConnectivity::stop() {
     wired_session_started_ms_ = -1;
     wired_trust_prompt_active_ = false;
     wired_backoff_.reset();
+    wired_bus_backoff_.reset();
     server_ = NULL;
     identity_ = NULL;
     started_ = false;
@@ -871,6 +974,7 @@ void CarPlayConnectivity::onAirPlaySessionStarted() {
     }
     if (active_mode_ == kActiveWired) {
         wired_backoff_.reset();
+        wired_bus_backoff_.reset();
         wired_gave_up_ = false;
     }
     const bool entering_active = (state_ != kConnActiveSession);
@@ -1689,14 +1793,32 @@ void CarPlayConnectivity::teardownWiredSession(const std::string& reason,
                 config_.enable_wired && config_.wired_failure_retry_ms > 0 &&
                 wired_retry_timer_ == Reactor::kNoTimer) {
                 int64_t delay_ms = 0;
-                if (wired_backoff_.onFailure(delay_ms)) {
+                const bool bus_drop = isWiredBusDropReason(reason);
+                if (bus_drop && wired_bus_backoff_.onFailure(delay_ms)) {
+                    // alpha.11: cable / port / phone drop-off. Not a protocol failure, so it
+                    // does not use up the wired give-up budget; short capped wait plus the
+                    // fast re-attach watch.
+                    wired_session_started_ms_ = -1;
+                    CARPLAY_LOG_WARN(kTag,
+                                     "wired USB link drop-off #%u (bus-level, not counted toward "
+                                     "the %u-attempt give-up; %u/%u used): retry in %lld ms or as "
+                                     "soon as the iPhone re-enumerates",
+                                     wired_bus_backoff_.attempts(),
+                                     wired_backoff_.config().max_attempts,
+                                     wired_backoff_.attempts(),
+                                     wired_backoff_.config().max_attempts,
+                                     static_cast<long long>(delay_ms));
+                    wired_retry_timer_ = reactor_.startTimer(delay_ms, 0, &timer_handler_);
+                    startReattachWatch();
+                } else if (!bus_drop && wired_backoff_.onFailure(delay_ms)) {
                     CARPLAY_LOG_WARN(kTag,
                                      "wired USB retry %u/%u scheduled in %lld ms",
                                      wired_backoff_.attempts(),
                                      wired_backoff_.config().max_attempts,
                                      static_cast<long long>(delay_ms));
                     wired_retry_timer_ = reactor_.startTimer(delay_ms, 0, &timer_handler_);
-                } else if (wired_backoff_.exhausted()) {
+                    startReattachWatch();
+                } else if (!bus_drop && wired_backoff_.exhausted()) {
                     wired_gave_up_ = true;
                     char msg_buf[160];
                     snprintf(msg_buf, sizeof(msg_buf),
@@ -1754,9 +1876,14 @@ void CarPlayConnectivity::handleTimer(uint32_t timer_id) {
     }
     if (timer_id == wired_retry_timer_) {
         wired_retry_timer_ = Reactor::kNoTimer;
+        stopReattachWatch();
         if (active_mode_ == kActiveNone) {
             ensureWiredRestartIfEnabled();
         }
+        return;
+    }
+    if (timer_id == wired_reattach_timer_) {
+        onReattachPoll();
         return;
     }
     if (timer_id != iap2_tick_timer_) {

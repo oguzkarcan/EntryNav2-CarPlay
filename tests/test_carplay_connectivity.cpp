@@ -1589,6 +1589,169 @@ TEST_CASE(wiredUsbOwnFlagSurvivesRetriesAndIsReleasedOnGiveUpAndStop) {
 #endif
 }
 
+
+// alpha.11: a USB host whose configuration switch loses the iPhone (bus-level drop-off).
+class LeftBusUsbHost : public AlwaysFailControlUsbHost {
+public:
+    virtual bool switchConfiguration(uint8_t, uint8_t, bool, bool,
+                                     plat::UsbClaimStatus& status_out,
+                                     std::string& driver_out) {
+        status_out = plat::kUsbClaimConfigNotApplied;
+        driver_out.clear();
+        return false;
+    }
+    virtual bool lastSwitchLeftBus() const { return true; }
+};
+
+class FakePresenceProbe : public plat::UsbPresenceProbe {
+public:
+    FakePresenceProbe() : calls(0) {}
+    virtual std::string appleDeviceSignature() {
+        ++calls;
+        return sig;
+    }
+    std::string sig;
+    int calls;
+};
+
+TEST_CASE(wiredBusDropsDoNotGiveUpAndFastReattachRetriesOnNewDevice) {
+    CHECK(plat::CarPlayConnectivity::isWiredBusDropReason(
+        "USB bridge error: consecutive USB URB errors exceeded threshold"));
+    CHECK(plat::CarPlayConnectivity::isWiredBusDropReason(
+        "USB bridge error: USB SET_CONFIGURATION(6) lost: the iPhone left the bus (see usb log)"));
+    CHECK(plat::CarPlayConnectivity::isWiredBusDropReason(
+        "USB bridge disconnected before session ready"));
+    CHECK(!plat::CarPlayConnectivity::isWiredBusDropReason(
+        "USB bridge error: failed to submit initial USBMUX Bulk IN URBs"));
+    CHECK(!plat::CarPlayConnectivity::isWiredBusDropReason(
+        "USB bridge error: USB SET_CONFIGURATION(6) not applied by the kernel"));
+
+    g_fake_now_ns = 300000000000LL;
+    plat::Reactor reactor(&fakeClockNs);
+    REQUIRE(reactor.init());
+    plat::OsRandomSource rng;
+    pairing::Identity id;
+    REQUIRE(pairing::generateIdentity(rng, id));
+    pairing::InMemoryPairingStore store;
+    info::AirPlayConfig ap_cfg = info::bmwEntryNav2_800x480(false);
+    NoopSessionListener sl;
+    NoopMediaHandler mh;
+    plat::SessionServerConfig scfg;
+    scfg.control_port = 0U;
+    plat::SessionServer server(reactor, ap_cfg, id, store, rng, sl, mh, NULL, scfg);
+    REQUIRE(server.start(plat::Address::ipv4Loopback(0U)));
+
+    plat::CarPlayConnectivity conn(reactor, rng);
+    RecordingConnListener cl;
+    LeftBusUsbHost usb;
+    FakeGateTapPort fake_tap;
+    FakePresenceProbe probe;
+    probe.sig = "3-1@3/80";
+    conn.setListener(&cl);
+    conn.setUsbHostForTest(&usb);
+    conn.setTapPortForTest(&fake_tap);
+    conn.setUsbPresenceProbeForTest(&probe);
+
+    plat::CarPlayConnectivityConfig ccfg;
+    ccfg.enable_wired = true;
+    ccfg.iap2_tick_interval_ms = 0;
+    ccfg.wired_failure_retry_ms = 1000;
+    ccfg.wired_failure_retry_max_ms = 30000;
+    ccfg.wired_failure_max_attempts = 2U;  // a protocol failure would give up on the 2nd attempt
+    CHECK_EQ(1000, static_cast<int>(ccfg.wired_bus_drop_retry_ms));
+    CHECK_EQ(5000, static_cast<int>(ccfg.wired_bus_drop_retry_max_ms));
+    CHECK(ccfg.wired_fast_reattach);
+    ccfg.wired_available_current_ma = 1000U;  // carplay.conf wired_available_current_ma
+    REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+    CHECK_EQ(1, usb.start_calls);
+    REQUIRE(conn.wiredIap2Session() != NULL);
+    CHECK_EQ(1000U, static_cast<unsigned>(conn.wiredIap2Session()->config().wired_available_current_ma));
+
+    // 1. Eight drop-offs in a row: never gives up, never uses the protocol budget, and the wait
+    //    is capped at 5 s (1, 2, 4, 5, 5, ... s). The presence probe keeps reporting the same
+    //    device, so only the backoff timer restarts the bridge.
+    const int64_t expected[8] = {1000, 2000, 4000, 5000, 5000, 5000, 5000, 5000};
+    for (int i = 0; i < 8; ++i) {
+        usb.triggerFakeNcmArrival();
+        CHECK(!conn.wiredGaveUp());
+        CHECK_EQ(0U, conn.wiredRetryAttempts());
+        CHECK_EQ(static_cast<unsigned>(i + 1), conn.wiredBusDropRetries());
+        const int starts = usb.start_calls;
+        g_fake_now_ns += (expected[i] - 1) * 1000000LL;
+        reactor.runOnce(0);
+        CHECK_EQ(starts, usb.start_calls);  // not yet (polls ran: same signature)
+        g_fake_now_ns += 1000000LL;
+        reactor.runOnce(0);
+        CHECK_EQ(starts + 1, usb.start_calls);
+    }
+    CHECK_EQ(0ULL, conn.wiredFastReattaches());
+    CHECK(probe.calls > 8);
+
+    // 2. Fast re-attach: after a drop-off the iPhone re-enumerates (new devnum) -> the bridge
+    //    restarts on the next 250 ms poll instead of after the 5 s timer. (The session ran for
+    //    a while first, so the 1 s rate limit is not involved.)
+    g_fake_now_ns += 2000LL * 1000000LL;
+    reactor.runOnce(0);
+    usb.triggerFakeNcmArrival();
+    int starts = usb.start_calls;
+    probe.sig = "3-1@3/83";
+    g_fake_now_ns += 250LL * 1000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(starts + 1, usb.start_calls);
+    CHECK_EQ(1ULL, conn.wiredFastReattaches());
+
+    // 3. Rate limit: a drop-off right after that restart, and another new device 250 ms later,
+    //    waits until 1 s has passed since the last bridge start.
+    usb.triggerFakeNcmArrival();
+    starts = usb.start_calls;
+    probe.sig = "3-1@3/85";
+    g_fake_now_ns += 250LL * 1000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(starts, usb.start_calls);
+    g_fake_now_ns += 500LL * 1000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(starts, usb.start_calls);
+    g_fake_now_ns += 250LL * 1000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(starts + 1, usb.start_calls);
+    CHECK_EQ(2ULL, conn.wiredFastReattaches());
+
+    // 4. Device gone, then back with the SAME signature text it had at the drop: the empty
+    //    reading in between marks it as a new instance.
+    g_fake_now_ns += 2000LL * 1000000LL;
+    reactor.runOnce(0);
+    usb.triggerFakeNcmArrival();
+    starts = usb.start_calls;
+    probe.sig.clear();
+    g_fake_now_ns += 250LL * 1000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(starts, usb.start_calls);  // nothing there: keep waiting
+    probe.sig = "3-1@3/85";
+    g_fake_now_ns += 250LL * 1000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(starts + 1, usb.start_calls);
+    CHECK_EQ(3ULL, conn.wiredFastReattaches());
+    conn.stop();
+
+    // 5. wired_fast_reattach=0: only the backoff timer restarts the bridge.
+    ccfg.wired_fast_reattach = false;
+    REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+    probe.sig = "3-1@3/90";
+    usb.triggerFakeNcmArrival();
+    starts = usb.start_calls;
+    const int calls_before = probe.calls;
+    probe.sig = "3-1@3/91";
+    g_fake_now_ns += 500LL * 1000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(starts, usb.start_calls);
+    CHECK_EQ(calls_before, probe.calls);
+    g_fake_now_ns += 500LL * 1000000LL;
+    reactor.runOnce(0);
+    CHECK_EQ(starts + 1, usb.start_calls);
+    conn.stop();
+    server.stop();
+}
+
 TEST_CASE(wiredUsbErrorsDoNotClobberActiveWirelessSession) {
     g_fake_now_ns = 100000000000LL;
     plat::Reactor reactor(&fakeClockNs);

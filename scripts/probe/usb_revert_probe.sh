@@ -22,10 +22,15 @@
 #   3. dmesg_after.txt, service_usb.txt (usb lines of /tmp/entry-carplay-service.log),
 #      mediaplayer_usbc.txt (listing of /tmp/Mediaplayer + tails of its USB/iAP/DDPS/CarPlay traces),
 #      clock.txt.
+#   alpha.11: samples also carry otg=<content of /sys/kernel/debug/48890000.usb/mode> (read with
+#   the shell builtin, no fork; "-" if unreadable), static.txt lists that file, and every time
+#   the Apple device disappears (cfg becomes "-") drops.txt gets the OTG mode plus the last 80
+#   lines of each /tmp/Mediaplayer DDPS/USBC trace (at most 10 captures).
 #
 # carplayd log lines start with "<CLOCK_MONOTONIC s> <UTC wall>", dmesg with kernel seconds and
-# samples.txt with /proc/uptime: on the head unit (no suspend) these three clocks agree to within
-# a few ms, so `sort -n` merges them into one timeline.
+# samples.txt with /proc/uptime. Visit 11/12: dmesg ran 0.75-0.85 s AHEAD of the carplayd log
+# clock (DDPServer's /tmp/Mediaplayer traces follow the dmesg clock), so shift carplayd times by
+# that offset before merging timelines with `sort -n`.
 #
 # Stop early with Ctrl-C or by creating the stop file (default /tmp/usb_revert_probe.stop).
 # PROBE_ROOT / --probe-root prefixes every absolute path (host CI testing with a fake root).
@@ -110,6 +115,7 @@ UDEVMON="$OUT_DIR/udev_monitor.txt"
 CLOCKF="$OUT_DIR/clock.txt"
 HOLD_FLAG="$R/run/entry-carplayd-usbcfg-hold"
 OWN_FLAG="$R/run/entry-carplayd-usbown"
+OTG_MODE_FILE="$R/sys/kernel/debug/48890000.usb/mode"
 
 UDEV_PID=""
 STOPPING=0
@@ -398,6 +404,18 @@ aux_pids() {
         ls -ln "$b" 2>/dev/null | sed "s#^#${b#"$R"}: #"
     done
 
+    hdr "OTG controller mode (/sys/kernel/debug/48890000.usb/mode, read-only)"
+    if [ -e "$OTG_MODE_FILE" ]; then
+        ls -la "$OTG_MODE_FILE" 2>/dev/null
+        if [ -r "$OTG_MODE_FILE" ]; then
+            echo "otg mode: $(head -c 64 "$OTG_MODE_FILE" 2>/dev/null | tr -d '\n')"
+        else
+            echo "otg mode: unreadable"
+        fi
+    else
+        echo "otg mode: absent (${OTG_MODE_FILE#"$R"}; debugfs not mounted or no permission)"
+    fi
+
     hdr "systemd units of vmostAuxIn* (paths + ExecStart / dependencies)"
     for u in "$R"/etc/systemd/system/vmostAux*.service "$R"/lib/systemd/system/vmostAux*.service; do
         [ -r "$u" ] || continue
@@ -459,6 +477,22 @@ HOLDER_EVERY=$((HOLDERS_SECS * 1000 / INTERVAL_MS))
 SYNC_EVERY=$((10000 / INTERVAL_MS))
 [ "$SYNC_EVERY" -lt 1 ] && SYNC_EVERY=1
 
+drop_capture() {
+    printf '=== drop #%s at uptime %s (was: %s) otg=%s\n' "$1" "$UP" "$prev_state" "$otg"
+    MPD="$R/tmp/Mediaplayer"
+    for f in "$MPD"/*; do
+        [ -f "$f" ] || continue
+        b=${f##*/}
+        case "$b" in
+            *_[Dd][Dd][Pp][Ss]_*|*_[Uu][Ss][Bb][Cc]_*) ;;
+            *) continue ;;
+        esac
+        echo "--- ${f#"$R"} (last 80 lines)"
+        tail -n 80 "$f" 2>/dev/null
+    done
+}
+
+drop_caps=0
 cur_port=$PORT
 node_key=""
 node_perm=-
@@ -508,8 +542,23 @@ while [ "$i" -lt "$MAX_SAMPLES" ]; do
                 ;;
         esac
     fi
-    state="cfg=$cfg dev=$bus/$dev port=${cur_port:--} if=[$ifs] hold=$hold own=$own node=$node_perm"
+    otg=-
+    if [ -r "$OTG_MODE_FILE" ]; then
+        read -r otg 2>/dev/null < "$OTG_MODE_FILE" || otg=-
+        [ -n "$otg" ] || otg=-
+    fi
+    state="cfg=$cfg dev=$bus/$dev port=${cur_port:--} if=[$ifs] hold=$hold own=$own node=$node_perm otg=$otg"
     if [ "$state" != "$prev_state" ]; then
+        # alpha.11: the Apple device vanished -> snapshot DDPServer / vmostAuxInUSB traces.
+        case "$prev_state" in
+            ""|cfg=-\ *) ;;
+            *)
+                if [ "$cfg" = "-" ] && [ "$drop_caps" -lt 10 ]; then
+                    drop_caps=$((drop_caps + 1))
+                    drop_capture "$drop_caps" >> "$OUT_DIR/drops.txt"
+                fi
+                ;;
+        esac
         if [ -n "$prev_state" ]; then
             changes=$((changes + 1))
             printf '%s CHANGE %s (was %s)\n' "$UP" "$state" "$prev_state" >> "$SAMPLES"

@@ -700,7 +700,8 @@ TEST_CASE(compatUsbOwnIsolationRuleStates) {
                  static_cast<int>(findLine(r, "usb_own_flag")->level));
         const plat::CompatLine* c = findLine(r, "config");
         REQUIRE(c != NULL);
-        CHECK(c->detail.find("usb_own_isolate=1 usb_own_return=reset") != std::string::npos);
+        CHECK(c->detail.find("usb_own_isolate=1 usb_own_return=reset wired_current_ma=2400 "
+                             "fast_reattach=1") != std::string::npos);
     }
     {
         // Pre-alpha.10 rule (hold only) -> @warn naming the missing ownership rule.
@@ -730,7 +731,8 @@ TEST_CASE(compatUsbOwnIsolationRuleStates) {
     }
     {
         // usb_own_isolate=0 with ddp_handoff=0 and wired -> @warn; with ddp_handoff=1 -> @info.
-        const std::string off = "wireless=0\nwired=1\nusb_own_isolate=0\nusb_own_return=chmod\n";
+        const std::string off = "wireless=0\nwired=1\nusb_own_isolate=0\nusb_own_return=chmod\n"
+                                "wired_available_current_ma=1000\nwired_fast_reattach=0\n";
         REQUIRE(plat::writeFileAtomic(conf_path, reinterpret_cast<const uint8_t*>(off.data()),
                                       off.size()));
         FakeCompatSystemOps ops;
@@ -738,7 +740,8 @@ TEST_CASE(compatUsbOwnIsolationRuleStates) {
         CHECK_EQ(static_cast<int>(plat::kCompatLineWarn),
                  static_cast<int>(findLine(r, "usb_own")->level));
         CHECK(findLine(r, "usb_own")->detail.find("Test A/A2") != std::string::npos);
-        CHECK(findLine(r, "config")->detail.find("usb_own_isolate=0 usb_own_return=chmod") !=
+        CHECK(findLine(r, "config")->detail.find("usb_own_isolate=0 usb_own_return=chmod "
+                                                 "wired_current_ma=1000 fast_reattach=0") !=
               std::string::npos);
         const std::string off_ddp = "wireless=0\nwired=1\nusb_own_isolate=0\nddp_handoff=1\n";
         REQUIRE(plat::writeFileAtomic(conf_path, reinterpret_cast<const uint8_t*>(off_ddp.data()),

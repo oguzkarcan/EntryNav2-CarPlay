@@ -195,6 +195,18 @@ bool loadDaemonConfigFile(const std::string& path,
                 return false;
             }
             out.usb_own_return = r;
+        } else if (key == "wired_available_current_ma") {
+            if (!parseUintRange(val, 500UL, 2400UL, u)) {
+                error_out = path + ": invalid wired_available_current_ma (500..2400)";
+                return false;
+            }
+            out.wired_available_current_ma = static_cast<uint32_t>(u);
+        } else if (key == "wired_fast_reattach") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for wired_fast_reattach";
+                return false;
+            }
+            out.wired_fast_reattach = b;
         } else if (key == "usb_config_stable_ms") {
             if (!parseUintRange(val, 0UL, 5000UL, u)) {
                 error_out = path + ": invalid usb_config_stable_ms (0..5000)";
@@ -411,6 +423,9 @@ void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig
     daemon_cfg.connectivity_config.usb_own_flag_path =
         file_cfg.usb_own_isolate ? std::string(usb_own::kFlagFile) : std::string();
     daemon_cfg.connectivity_config.usb_own_return = file_cfg.usb_own_return;
+    daemon_cfg.connectivity_config.wired_available_current_ma =
+        static_cast<uint16_t>(file_cfg.wired_available_current_ma);
+    daemon_cfg.connectivity_config.wired_fast_reattach = file_cfg.wired_fast_reattach;
     daemon_cfg.connectivity_config.wired_firewall_config.enabled = file_cfg.wired_firewall;
     daemon_cfg.connectivity_config.wired_firewall_config.ipv4 = file_cfg.wired_firewall_ipv4;
     daemon_cfg.connectivity_config.wired_firewall_config.ip6tables_path =

@@ -73,6 +73,8 @@ Both transports default to **disabled** (`false`) in `CarPlayDaemonConfig` and `
 | `usb_cfg_hold` (`carplay.conf`) | `1` | Creates `/run/entry-carplayd-usbcfg-hold` right before switching an Apple USB device to configuration 6 (removed on wired teardown/exit) so `/etc/udev/rules.d/99-ipod_entrycarplay-usbcfg.rules` suppresses BMW's `99-ipod.rules` revert (`docs/UDEV_USBCFG_HOLD.md`). |
 | `usb_own_isolate` (`carplay.conf`) | `1` | alpha.10 Path A: creates `/run/entry-carplayd-usbown` right before the Apple `0xC0/0x52` mode switch (and before `SET_CONFIGURATION` if the phone arrived in CarPlay mode). While it exists, the ownership line of `99-ipod_entrycarplay-usbcfg.rules` gives every new Apple USB node `0600 root:root`, so DDPServer (`auxmms`, no capabilities) cannot open or claim the CarPlay-mode iPhone and can stay running (`ddp_handoff=0`, BMW Bluetooth audio kept, no ResetMgr reset). Kept across re-enumeration, drop-outs and wired retries; removed on CarPlay stop, SIGTERM/SIGINT, daemon exit, wired give-up and by the startup stale cleanup. `0` = BMW permissions (rollback; wired then needs `ddp_handoff=1`). |
 | `usb_own_return` (`carplay.conf`) | `reset` | How the iPhone goes back to BMW when the ownership flag is released: `reset` restores the node permissions recorded from the pre-switch BMW node and issues one `USBDEVFS_RESET` (re-enumeration under BMW's rules if the phone drops CarPlay mode); `chmod` restores the permissions only (BMW USB/iPod source returns at the next replug); `none` leaves the node as it is. |
+| `wired_available_current_ma` (`carplay.conf`) | `2400` | alpha.11: current (mA, 500..2400) offered to the iPhone in the wired iAP2 PowerSourceUpdate. Lower it (e.g. `1000` / `500`) to A/B test whether the head unit's USB port sags under the phone's charging load (Visit 12 `error -71` drop-offs). Logged at start and in `--compat` (`wired_current_ma=`). |
+| `wired_fast_reattach` (`carplay.conf`) | `1` | alpha.11: while a wired retry is pending, read `/sys/bus/usb/devices/<port>/{idVendor,busnum,devnum}` every 250 ms and retry at once (≤ 1/s) when a new Apple device instance appears, instead of waiting out the backoff timer. `0` = timer only. |
 | `wired_ncm_class_requests` (`carplay.conf`) | `1` | Sends the CDC-NCM parameter requests (`GET_NTB_PARAMETERS`, `SET_NTB_FORMAT` if NTB-32 is offered, `SET_NTB_INPUT_SIZE` if needed) while the data interface is in alternate setting 0, before `SET_INTERFACE(data, 1)` (NCM 1.0 / Linux `cdc_ncm` order). `0` = DiPlay behaviour: claim + `SET_INTERFACE(data, 1)` only, NTB-16 defaults assumed (Visit 9). |
 | `wired_ncm_device_mac` (`carplay.conf`) | `1` | Uses the NCM `iMACAddress` as the TAP (host) MAC and as the wired `0x4301` `deviceIdentifier` (DiPlay `ncm.hostMac`). `0` = derived TAP MAC + AirPlay `deviceID` (Visit 8 behaviour). |
 | `log_level` (`carplay.conf`) | `info` | `debug`, `info` or `warn`; applied with `setLogLevel()` at carplayd start (Visit 9b). |
@@ -176,3 +178,18 @@ Recommended Visit 12 wired configuration: `wired=1`, `mfi_i2c=/dev/i2c-0:0x10`, 
 | DDPServer's reaction to an Apple node it cannot open (`EACCES`) | Unknown (no binary offline). Visit 12 watches the DDPServer pid, `/tmp/Mediaplayer/*_DDPS_*` / `*_USBC_*` traces and the CoreDump slots for ≥ 20 min. |
 | BMW USB/iPod source after CarPlay | `usb_own_return=reset` restores the BMW node permissions and resets the phone once. Otherwise replug. |
 | carplayd crash while the flag exists | `/run` is tmpfs. The next carplayd start removes the stale flag; the systemd unit's `ExecStopPost` removes it. The HMI plugin (byte-identical since alpha.6) does not know this flag. |
+
+## Wired USB link drop-off recovery (alpha.11, 2026-11-24)
+
+Visit 12 showed physical-layer drop-offs of the iPhone: `NCM Bulk IN URB status=-71`, then `USB disconnect`, then `device not accepting address … error -71`. They also appeared before carplayd ran, with no port reset and no OTG role switch.
+
+The 1 s → 30 s / 8-attempt backoff treated them like protocol failures. After the 570 s drop it kept CarPlay down for about 113 s while the phone re-enumerated many times.
+
+| Failure class | Examples | Retry | Give-up |
+| --- | --- | --- | --- |
+| Bus-level drop-off (`CarPlayConnectivity::isWiredBusDropReason`) | `consecutive USB URB errors exceeded threshold`, `USB SET_CONFIGURATION(6) lost: the iPhone left the bus`, `USB bridge disconnected before session ready` | 1 s, 2 s, 4 s, then 5 s (`wired_bus_drop_retry_ms` / `_max_ms`), plus fast re-attach | never (does not use the 8 attempts) |
+| `USB device removed` during a session | unplug, drop-off of an active session | the bridge keeps waiting for the next arrival (immediate) | never |
+| Protocol / configuration failure | `failed to submit initial USBMUX Bulk IN URBs`, `not applied by the kernel`, `no CarPlay iAP2 or CDC-NCM interfaces`, iAP2 failures | 1 s → 30 s backoff, plus fast re-attach | after `wired_failure_max_attempts` (8) |
+| Short AirPlay sessions that end on their own | 5 sessions < 10 s in a row | — | `wired_max_short_sessions` |
+
+The fast re-attach only reads sysfs attributes. It never opens `/dev/bus/usb` nodes, so it does not compete with DDPServer or the USB ownership isolation. It runs only while a retry timer is pending, at most one restart per `wired_fast_reattach_min_interval_ms` (1 s), and it is off in host tests that inject a fake USB host.

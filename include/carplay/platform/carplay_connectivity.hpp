@@ -40,6 +40,7 @@
 #include "carplay/platform/transport_adapters.hpp"
 #include "carplay/platform/usb_carplay_bridge.hpp"
 #include "carplay/platform/usb_host.hpp"
+#include "carplay/platform/usb_presence.hpp"
 #include "carplay/platform/wifi_ap.hpp"
 #include "carplay/platform/wifi_link.hpp"
 #include "carplay/platform/wired_firewall.hpp"
@@ -146,6 +147,19 @@ struct CarPlayConnectivityConfig {
     int64_t wired_failure_retry_max_ms;
     /// Maximum consecutive wired failure attempts before giving up (0 = unlimited).
     unsigned wired_failure_max_attempts;
+    /// alpha.11 (Visit 12): bus-level drop-offs of the iPhone (`consecutive USB URB errors`,
+    /// `iPhone left the bus`, `disconnected before session ready`; see isWiredBusDropReason())
+    /// use their own backoff (initial .. max, default 1 s .. 5 s) and never count toward
+    /// wired_failure_max_attempts. The short-session AirPlay cap still applies to sessions that
+    /// end on their own.
+    int64_t wired_bus_drop_retry_ms;
+    int64_t wired_bus_drop_retry_max_ms;
+    /// alpha.11: while a wired retry timer is pending, poll sysfs every `poll_ms` and retry at
+    /// once when a NEW Apple USB device instance appears (re-enumeration = new devnum), at most
+    /// once per `min_interval_ms`. `carplay.conf` `wired_fast_reattach` (default 1).
+    bool wired_fast_reattach;
+    int64_t wired_fast_reattach_poll_ms;
+    int64_t wired_fast_reattach_min_interval_ms;
     bool start_mdns_on_wireless;
 
     /// Optional 6-byte local Bluetooth MAC for iAP2 identification (empty = omit).
@@ -207,6 +221,10 @@ public:
     void setTapPortForTest(TapPortInterface* tap);
     void setFirewallExecOpsForTest(FirewallExecOps* ops);
     void setUsbNodeOpsForTest(UsbNodeOps* ops) { usb_node_ops_override_ = ops; }
+    void setUsbPresenceProbeForTest(UsbPresenceProbe* probe) { presence_override_ = probe; }
+
+    /// alpha.11: true for wired teardown reasons that are bus-level drop-offs of the iPhone.
+    static bool isWiredBusDropReason(const std::string& reason);
     const UsbOwnIsolation& usbOwnIsolation() const { return usb_own_; }
 
     WifiAp& wifiAp() { return wifi_ap_; }
@@ -257,6 +275,8 @@ public:
     bool wiredGaveUp() const { return wired_gave_up_; }
     bool wiredTrustPromptActive() const { return wired_trust_prompt_active_; }
     unsigned wiredRetryAttempts() const { return wired_backoff_.attempts(); }
+    unsigned wiredBusDropRetries() const { return wired_bus_backoff_.attempts(); }
+    uint64_t wiredFastReattaches() const { return wired_fast_reattaches_; }
     const std::string& lastError() const { return last_error_; }
 
 private:
@@ -556,6 +576,17 @@ private:
     bool wired_gave_up_;
     bool wired_trust_prompt_active_;
     WiredRetryBackoff wired_backoff_;
+    WiredRetryBackoff wired_bus_backoff_;
+    uint32_t wired_reattach_timer_;
+    std::string wired_teardown_sig_;
+    int64_t wired_last_start_ms_;
+    uint64_t wired_fast_reattaches_;
+    UsbPresenceProbe* presence_override_;
+    std::unique_ptr<UsbPresenceProbe> owned_presence_;
+    UsbPresenceProbe* presenceProbe();
+    void startReattachWatch();
+    void stopReattachWatch();
+    void onReattachPoll();
     std::string wired_tap_ifname_;
     uint32_t wired_tap_ifindex_;
     uint8_t wired_tap_mac_[6];

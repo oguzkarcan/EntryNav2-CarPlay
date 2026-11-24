@@ -338,6 +338,9 @@ public:
                                      bool detach_usbfs_driver,
                                      UsbClaimStatus& status_out,
                                      std::string& driver_out) = 0;
+    /// alpha.11: true if the last failed switchConfiguration() lost the device (sysfs node gone
+    /// or the target configuration's interfaces vanished): a bus-level drop-off, not a revert.
+    virtual bool lastSwitchLeftBus() const { return false; }
     virtual bool claimInterface(uint8_t interface_number, bool detach_kernel_driver) = 0;
     virtual bool claimInterfaceWithStatus(uint8_t interface_number,
                                           bool detach_kernel_driver,
@@ -445,6 +448,7 @@ public:
                                      bool detach_usbfs_driver,
                                      UsbClaimStatus& status_out,
                                      std::string& driver_out);
+    virtual bool lastSwitchLeftBus() const { return left_bus_; }
     virtual bool claimInterface(uint8_t interface_number, bool detach_kernel_driver);
     virtual bool claimInterfaceWithStatus(uint8_t interface_number,
                                           bool detach_kernel_driver,
@@ -539,6 +543,7 @@ private:
     bool started_;
 
     bool device_open_;
+    bool left_bus_;
     SocketHandle fd_;
     bool fd_registered_;
     UsbDeviceInfo current_info_;
