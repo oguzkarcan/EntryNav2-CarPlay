@@ -25,6 +25,56 @@
 namespace carplay {
 namespace platform {
 
+enum VideoFrameFate {
+    kFrameDecoding = 0,
+    kFrameLost = 1,
+    kFrameNoStream = 2,
+    kFrameStalled = 3
+};
+
+// Tracks whether libxsvideo has stopped returning dma-bufs via DMABUF_COMPLETE while our
+// surface is visible on screen (derived from EntryNav2-Android-Auto 0.13.0-rc.8).
+class DecoderStall {
+public:
+    static const uint32_t kLimitMs = 3000U;
+
+    DecoderStall() : since_ms_(0U), starving_(false), reported_(false) {}
+
+    void restart() {
+        starving_ = false;
+        reported_ = false;
+    }
+
+    void bufferBack() {
+        starving_ = false;
+    }
+
+    bool starved(uint32_t now_ms, bool shown) {
+        if (!shown) {
+            starving_ = false;
+            return false;
+        }
+        if (!starving_) {
+            starving_ = true;
+            since_ms_ = now_ms;
+        }
+        if (reported_ || !stuck(now_ms)) {
+            return false;
+        }
+        reported_ = true;
+        return true;
+    }
+
+    bool stuck(uint32_t now_ms) const {
+        return starving_ && static_cast<uint32_t>(now_ms - since_ms_) >= kLimitMs;
+    }
+
+private:
+    uint32_t since_ms_;
+    bool starving_;
+    bool reported_;
+};
+
 struct EvoVideoConfig {
     uint32_t surface_id;
     uint32_t layer_id;
@@ -104,6 +154,8 @@ public:
 
     /// Caches SPS/PPS Annex-B bytes and marks them to be prepended to the next IDR frame.
     void postCodecConfig(const uint8_t* data, size_t len);
+    /// Submits one Annex-B H.264 access unit via a free dma-buf and reports detailed fate.
+    VideoFrameFate postVideoFrameDetailed(const uint8_t* data, size_t len, uint64_t pts = 0);
     /// Submits one Annex-B H.264 access unit via a free dma-buf.
     bool postVideoFrame(const uint8_t* data, size_t len, uint64_t pts = 0);
 
@@ -131,6 +183,11 @@ public:
                       size_t len,
                       uint64_t sender_nanos,
                       int64_t arrival_mono_nanos);
+    VideoFrameFate onVideoFrameDetailed(int32_t type,
+                                        const uint8_t* annexb_data,
+                                        size_t len,
+                                        uint64_t sender_nanos,
+                                        int64_t arrival_mono_nanos);
 
 private:
     EvoVideo(const EvoVideo&) = delete;
@@ -174,6 +231,7 @@ private:
     uint64_t frames_dropped_;
     uint64_t idr_seen_;
     uint64_t frames_at_start_;
+    DecoderStall stall_;
 };
 
 /// MediaSink adapter forwarding CarPlay main screen callbacks (default type 110) to EvoVideo.

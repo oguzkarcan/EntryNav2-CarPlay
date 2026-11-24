@@ -73,8 +73,10 @@ bool HoldMachine::gearChanged(int gear, long now) {
     const bool was_reverse = (gear_ == kReverseGear);
     gear_ = gear;
     if (gear == kReverseGear) {
+        if (!was_reverse) {
+            reverse_held_ = holding_ || gear_pending_;
+        }
         gear_pending_ = false;
-        reverse_held_ = holding_;
         return true;
     }
     if (was_reverse && (reverse_held_ || holding_) && !cp_focused_ && !menu_focused_) {
@@ -115,6 +117,15 @@ void HoldMachine::flushGear(const char* why) {
     say("hold: reverse wait ended (%s): forwarded gear %d", why, gear_);
 }
 
+void HoldMachine::leaveParkAssist(const char* why) {
+    if (!parkAssistOwns()) {
+        return;
+    }
+    park_dismissed_ = true;
+    io_.send("pdc 0");
+    say("park assist: %s: CarPlay kept until park assist changes", why);
+}
+
 void HoldMachine::driveModeChanged(long now) {
     drive_mode_at_ = now;
 }
@@ -144,11 +155,7 @@ void HoldMachine::holdViaMenu(const char* why, long now) {
 
 void HoldMachine::showAndHold(const char* why, long now) {
     flushGear("driver chose CarPlay");
-    if (parkAssistOwns()) {
-        park_dismissed_ = true;
-        io_.send("pdc 0");
-        say("park assist: CarPlay chosen over it, kept until park assist changes");
-    }
+    leaveParkAssist("CarPlay chosen over it");
     waiting_ = false;
     unheld_ = false;
     if (popup_open_) {
@@ -212,6 +219,11 @@ void HoldMachine::carPlayFocus(bool focused) {
         left_seen_ = 0;
         menu_hold_ms_ = 0;
         flushGear("blank state regained focus");
+        // Out of reverse while park assist stays on: iDrive gave focus back to our blank
+        // state when its camera/PDC view closed (BACK or by itself), so CarPlay returns.
+        if (gear_ != kReverseGear) {
+            leaveParkAssist("its view closed, iDrive back on the CarPlay page");
+        }
     }
     say("hold: state %u focus -> %d", rhmi::kCarPlayState, static_cast<int>(focused));
 }
@@ -386,6 +398,10 @@ void HoldMachine::poll(const ServiceState& service, long now) {
     const bool fell = !overlay && prev_overlay_;
     prev_overlay_ = overlay;
     const bool blank = blankShown();
+    if (blank) {
+        // iDrive is back on our blank state: an earlier departure was transient, not a hard key.
+        left_seen_ = 0;
+    }
     updatePopupPeek(!rose && !fell && overlay && holding_ && blank &&
                         !cp_focused_ && !in_call_ && !cameraWins() && !under_popup_,
                     now);

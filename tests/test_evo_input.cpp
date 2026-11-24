@@ -3112,6 +3112,88 @@ TEST_CASE(evoKnobTiltLeftHeldRepeatAppKeyAndAudioButton) {
     knob.setAudioButtonCallback(NULL, NULL);
 }
 
+TEST_CASE(evoKnobMapStaysAndComReleaseDuringCallAndTouchReleaseOnHide) {
+    // 1. MAP keeps CarPlay on screen (AppKey keep=true), unlike MENU/OPTIONS.
+    struct Rec {
+        std::vector<plat::CcsKey> app_keys;
+        std::vector<bool> app_keeps;
+        std::vector<hid::Zbe3Event> zbe3;
+        static void onAppKey(plat::CcsKey key, bool keep, const char*, void* user) {
+            Rec* r = static_cast<Rec*>(user);
+            r->app_keys.push_back(key);
+            r->app_keeps.push_back(keep);
+        }
+        static void onZbe3(const hid::Zbe3Event& hw, void* user) {
+            static_cast<Rec*>(user)->zbe3.push_back(hw);
+        }
+    } rec;
+
+    plat::EvoKnob knob;
+    knob.attachForTest(plat::kInputForward, NULL, NULL);
+    knob.setOwned(true);
+    knob.setAppKeyCallback(&Rec::onAppKey, &rec);
+    knob.setZbe3Callback(&Rec::onZbe3, &rec);
+
+    // MAP press on E5.01 0xC20 -> keep_carplay == true.
+    const uint8_t map_press[7] = {0U, 0U, 1U, 1U, 0U, 0x00U, plat::kCcsBtnMap};
+    const uint8_t map_rel[7] = {0U, 0U, 2U, 0U, 0U, 0x00U, 0U};
+    knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, map_press, 7U));
+    knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, map_rel, 7U));
+    REQUIRE(rec.app_keys.size() == 1U);
+    CHECK_EQ(static_cast<int>(plat::kCcsKeyMap), static_cast<int>(rec.app_keys[0]));
+    CHECK(rec.app_keeps[0]);
+
+    // COM pressed before call -> call starts (phone_to_idrive=true) -> COM release still delivered.
+    rec.zbe3.clear();
+    const uint8_t com_press[7] = {0U, 0U, 3U, 1U, 0U, 0x00U, plat::kCcsBtnCom};
+    const uint8_t com_rel[7] = {0U, 0U, 4U, 0U, 0U, 0x00U, 0U};
+    knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, com_press, 7U));
+    REQUIRE(rec.zbe3.size() == 1U);
+    CHECK_EQ(plat::kCcsBtnCom, rec.zbe3[0].button_mask);
+    knob.setPhoneToIdrive(true);
+    knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, com_rel, 7U));
+    REQUIRE(rec.zbe3.size() == 2U);
+    CHECK_EQ(0U, static_cast<unsigned>(rec.zbe3[1].button_mask));
+
+    knob.setAppKeyCallback(NULL, NULL);
+    knob.setZbe3Callback(NULL, NULL);
+
+    // 2. Touch finger lifts right after picture hides (setOwned(false)): release still reaches callback.
+    TouchRecord tr;
+    plat::EvoTouch touch;
+    touch.setDisplaySize(800U, 480U);
+    touch.attachForTest(plat::kInputForward, &TouchRecord::cb, &tr);
+    touch.setOwned(true);
+
+    uint8_t frame_down[plat::touchpdu::kFrameBytes];
+    uint8_t frame_up[plat::touchpdu::kFrameBytes];
+    plat::RawTouchContact c;
+    c.id = 0;
+    c.x = 200;
+    c.y = 150;
+    c.size = 10;
+    c.state = 1;
+    plat::buildTouchFrame(frame_down, &c, 1, 1U, 10U);
+    c.state = 3;
+    plat::buildTouchFrame(frame_up, &c, 1, 2U, 20U);
+
+    CHECK_EQ(1, touch.feedUdpPayload(frame_down, sizeof(frame_down), 0x7F000001U, 40000U, 100U));
+    REQUIRE(tr.events.size() == 1U);
+    CHECK_EQ(static_cast<int>(plat::TouchEventOut::kPress), static_cast<int>(tr.events[0].action));
+
+    // Picture hides BEFORE finger lifts; finger-up PDU must still emit kRelease.
+    touch.setOwned(false);
+    CHECK_EQ(1, touch.feedUdpPayload(frame_up, sizeof(frame_up), 0x7F000001U, 40000U, 120U));
+    REQUIRE(tr.events.size() == 2U);
+    CHECK_EQ(static_cast<int>(plat::TouchEventOut::kRelease), static_cast<int>(tr.events[1].action));
+
+    // Any new finger down while hidden must NOT be forwarded.
+    c.state = 1;
+    plat::buildTouchFrame(frame_down, &c, 1, 3U, 30U);
+    touch.feedUdpPayload(frame_down, sizeof(frame_down), 0x7F000001U, 40000U, 140U);
+    CHECK_EQ(static_cast<size_t>(2U), tr.events.size());
+}
+
 int main() {
     return test_support::runAll("test_evo_input");
 }

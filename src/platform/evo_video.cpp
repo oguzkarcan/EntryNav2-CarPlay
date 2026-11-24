@@ -9,6 +9,7 @@
 #include <ctime>
 
 #include "carplay/platform/log.hpp"
+#include "carplay/platform/net_compat.hpp"
 
 #ifndef _WIN32
 #include <dlfcn.h>
@@ -63,7 +64,8 @@ EvoVideo::EvoVideo()
       frames_in_(0),
       frames_dropped_(0),
       idr_seen_(0),
-      frames_at_start_(0) {
+      frames_at_start_(0),
+      stall_() {
 #ifndef _WIN32
     pthread_mutex_init(&mu_, NULL);
     pthread_condattr_t attr;
@@ -253,6 +255,7 @@ bool EvoVideo::start() {
         opacity_ = 1.0f;
         visible_ = false;
         ready_ = false;
+        stall_.restart();
     }
 #else
     pthread_mutex_lock(&mu_);
@@ -264,6 +267,7 @@ bool EvoVideo::start() {
     opacity_ = 1.0f;
     visible_ = false;
     ready_ = false;
+    stall_.restart();
     pthread_mutex_unlock(&mu_);
 #endif
 
@@ -378,6 +382,11 @@ void EvoVideo::setVisible(bool visible) {
 
     if (visible == cur_visible) {
         return;
+    }
+    if (visible) {
+        // Ensure CarPlay sits above any other surface attached to layer_id meanwhile
+        // (e.g. a coexisting projection app or transient overlay).
+        ilm_.raiseSurface(cfg_.surface_id, cfg_.layer_id);
     }
     if (ilm_.setSurfaceVisibility(cfg_.surface_id, visible)) {
 #ifdef _WIN32
@@ -584,23 +593,24 @@ bool EvoVideo::isIdr(const uint8_t* data, size_t len) {
     return false;
 }
 
-bool EvoVideo::postVideoFrame(const uint8_t* data, size_t len, uint64_t pts) {
+VideoFrameFate EvoVideo::postVideoFrameDetailed(const uint8_t* data, size_t len, uint64_t pts) {
     (void)pts;
     if (data == NULL || len == 0U) {
-        return false;
+        return kFrameLost;
     }
 
 #ifdef _WIN32
     (void)data;
     (void)len;
-    return false;
+    return kFrameNoStream;
 #else
     pthread_mutex_lock(&mu_);
     if (!running_ || !started_) {
         pthread_mutex_unlock(&mu_);
-        return false;
+        return kFrameNoStream;
     }
 
+    const uint32_t now_ms = static_cast<uint32_t>(monotonicMillis());
     const bool idr = isIdr(data, len);
     if (idr) {
         ++idr_seen_;
@@ -609,7 +619,7 @@ bool EvoVideo::postVideoFrame(const uint8_t* data, size_t len, uint64_t pts) {
     const size_t need = len + (prepend_cfg ? codec_cfg_.size() : 0U);
 
     int bi = pool_.acquireFree();
-    if (bi < 0 && cfg_.acquire_timeout_ms > 0) {
+    if (bi < 0 && cfg_.acquire_timeout_ms > 0 && !stall_.stuck(now_ms)) {
         struct timespec deadline;
         clock_gettime(CLOCK_MONOTONIC, &deadline);
         const long add_ms = static_cast<long>(cfg_.acquire_timeout_ms);
@@ -628,16 +638,26 @@ bool EvoVideo::postVideoFrame(const uint8_t* data, size_t len, uint64_t pts) {
     }
     if (bi < 0) {
         ++frames_dropped_;
+        const uint32_t after_ms = static_cast<uint32_t>(monotonicMillis());
+        const bool stalled = stall_.starved(after_ms, visible_);
+        const unsigned pool_n = cfg_.pool_count;
         pthread_mutex_unlock(&mu_);
-        return false;
+        if (stalled) {
+            CARPLAY_LOG_ERROR("video",
+                              "no buffer back from decoder for %u ms (all %u out): decoder stalled",
+                              DecoderStall::kLimitMs, pool_n);
+            return kFrameStalled;
+        }
+        return kFrameLost;
     }
+    stall_.bufferBack();
 
     DmaBufPool::Buf& buf = pool_.at(bi);
     if (need > buf.size) {
         ++frames_dropped_;
         pthread_mutex_unlock(&mu_);
         CARPLAY_LOG_WARN("video", "frame %zu B > dma-buf %u B", need, buf.size);
-        return false;
+        return kFrameLost;
     }
 
     size_t off = 0;
@@ -661,10 +681,14 @@ bool EvoVideo::postVideoFrame(const uint8_t* data, size_t len, uint64_t pts) {
         }
         pthread_cond_signal(&cv_);
         pthread_mutex_unlock(&mu_);
-        return false;
+        return kFrameLost;
     }
-    return true;
+    return kFrameDecoding;
 #endif
+}
+
+bool EvoVideo::postVideoFrame(const uint8_t* data, size_t len, uint64_t pts) {
+    return postVideoFrameDetailed(data, len, pts) == kFrameDecoding;
 }
 
 void EvoVideo::eventStub(void* self) {
@@ -711,6 +735,7 @@ void EvoVideo::eventLoop() {
                 const int bi = pool_.find(evt[1]);
                 if (bi >= 0) {
                     pool_.at(bi).in_flight = false;
+                    stall_.bufferBack();
                     pthread_cond_signal(&cv_);
                 }
                 pthread_mutex_unlock(&mu_);
@@ -848,16 +873,24 @@ void EvoVideo::onVideoConfig(int32_t type,
     }
 }
 
+VideoFrameFate EvoVideo::onVideoFrameDetailed(int32_t type,
+                                              const uint8_t* annexb_data,
+                                              size_t len,
+                                              uint64_t sender_nanos,
+                                              int64_t arrival_mono_nanos) {
+    (void)arrival_mono_nanos;
+    if (type != kMainScreenStreamType) {
+        return kFrameNoStream;
+    }
+    return postVideoFrameDetailed(annexb_data, len, sender_nanos);
+}
+
 void EvoVideo::onVideoFrame(int32_t type,
                             const uint8_t* annexb_data,
                             size_t len,
                             uint64_t sender_nanos,
                             int64_t arrival_mono_nanos) {
-    (void)arrival_mono_nanos;
-    if (type != kMainScreenStreamType) {
-        return;
-    }
-    postVideoFrame(annexb_data, len, sender_nanos);
+    onVideoFrameDetailed(type, annexb_data, len, sender_nanos, arrival_mono_nanos);
 }
 
 EvoVideoSink::EvoVideoSink(EvoVideo& video, int32_t stream_type, bool auto_show)

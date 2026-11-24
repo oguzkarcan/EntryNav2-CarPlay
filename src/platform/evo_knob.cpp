@@ -43,11 +43,11 @@ uint8_t hardKeyBit(CcsKey key) {
 
 bool classifyAppKey(CcsKey key, bool phone_idrive, bool& keep_carplay) {
     if (key == kCcsKeyBack || key == kCcsKeyLeft || key == kCcsKeyMedia ||
-        key == kCcsKeyNav || (key == kCcsKeyCom && !phone_idrive)) {
+        key == kCcsKeyNav || key == kCcsKeyMap || (key == kCcsKeyCom && !phone_idrive)) {
         keep_carplay = true;
         return true;
     }
-    if (key == kCcsKeyMenu || key == kCcsKeyMap || key == kCcsKeyOption ||
+    if (key == kCcsKeyMenu || key == kCcsKeyOption ||
         (key == kCcsKeyCom && phone_idrive)) {
         keep_carplay = false;
         return true;

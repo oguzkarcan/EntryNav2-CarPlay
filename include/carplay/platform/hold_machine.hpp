@@ -201,6 +201,13 @@ private:
     bool decided_;
 };
 
+// iDrive's driving mode popup setting & forced-popup coding variant (0x519d).
+// Each is 1 (on), 0 (off), or -1 (unread). Only when the setting is confirmed off and
+// nothing forces the popup do we skip stepping CarPlay aside on driving mode changes.
+inline bool driveModePopupExpected(int setting, int forced) {
+    return !(setting == 0 && forced == 0);
+}
+
 // ---- HoldMachine: keeps iDrive on blank state 13 while CarPlay is on screen ----
 static const int kReverseGear = 2;
 static const int kGearUnknown = -1000;
@@ -268,6 +275,7 @@ private:
     bool appKeyRecent();
     bool keepForAppKey(const char* why, long now);
     void flushGear(const char* why);
+    void leaveParkAssist(const char* why);
     void updatePopupPeek(bool covered, long now);
     void beginWait(long now);
     void askWithoutHold(long now);

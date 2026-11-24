@@ -1028,7 +1028,7 @@ TEST_CASE(testHmiPluginAbiAndMockFramework) {
 
     // Invoke posted subscribeRun runnable and statusRun runnable
     invokeRunnableObj(mock_env.posted_runnables[0]);
-    CHECK_EQ(static_cast<size_t>(6U), mock_env.cds_count);
+    CHECK_EQ(static_cast<size_t>(8U), mock_env.cds_count);
     invokeRunnableObj(mock_env.posted_runnables[1]);
 
     // Invoke vtable slot 23 (onFinalize) and destroy
@@ -2725,6 +2725,112 @@ TEST_CASE(daemonAdvertisesOemIconsAndRequestUiReturnsToIdrive) {
     daemon.onHostUiRequested(*fake_sess);
     daemon.onCommand(*fake_sess, "requestUI", carplay::bplist::Value::makeDict());
     CHECK(!daemon.isFocusOwned());
+
+    daemon.stop();
+    removeTempDir(dir);
+}
+
+TEST_CASE(pdcMapKeyDriveModePopupAndAaCoexistence) {
+    // 1. Driving mode popup helper: only confirmed off (0) with no forced coding (0) skips peek.
+    CHECK(!plat::driveModePopupExpected(0, 0));
+    CHECK(plat::driveModePopupExpected(1, 0));
+    CHECK(plat::driveModePopupExpected(0, 1));
+    CHECK(plat::driveModePopupExpected(-1, -1));
+    CHECK(plat::driveModePopupExpected(0, -1));
+
+    // 2. HoldMachine empty-screen-after-reverse fix (AA rc.8): out of reverse with PDC still on,
+    //    when iDrive returns focus to blank state 13, PDC is dismissed so CarPlay returns.
+    {
+        MockHoldIo io;
+        plat::HoldMachine hold(io);
+        hold.gearChanged(plat::kReverseGear, 10L);
+        hold.pdcChanged(plat::kParkAssistOn);
+        CHECK(hold.parkAssistOwns());
+        io.sent.clear();
+        hold.gearChanged(0, 11L);
+        hold.carPlayFocus(true);
+        CHECK(!hold.parkAssistOwns());
+        bool saw_pdc0 = false;
+        for (size_t i = 0; i < io.sent.size(); ++i) {
+            if (io.sent[i] == "pdc 0") {
+                saw_pdc0 = true;
+            }
+        }
+        CHECK(saw_pdc0);
+
+        // Transient single-poll departure followed by blank state returning must reset left_seen_
+        // so another transient departure 2 s later does not trigger a spurious "hide".
+        plat::ServiceState ov;
+        ov.pid = 42;
+        strcpy(ov.state, "connected");
+        ov.overlay = 1;
+        hold.poll(ov, 20L);
+        hold.carPlayFocus(true);
+        io.sent.clear();
+        hold.carPlayVisible(false, 22L);
+        hold.poll(ov, 23L);  // first unseen poll -> sets left_seen_
+        hold.carPlayVisible(true, 23L);
+        hold.poll(ov, 24L);  // blank returned -> clears left_seen_
+        hold.carPlayVisible(false, 24L);
+        hold.poll(ov, 25L);  // fresh single poll -> must NOT send "hide"
+        bool saw_hide = false;
+        for (size_t i = 0; i < io.sent.size(); ++i) {
+            if (io.sent[i] == "hide") {
+                saw_hide = true;
+            }
+        }
+        CHECK(!saw_hide);
+    }
+
+    // 3. CarPlayDaemon PDC control, MAP stays in CarPlay, lazy video, and AA peer state yield.
+    const std::string dir = makeTempDir("cp_coexist");
+    const std::string peer_file = dir + "/entry-aad-state";
+    const std::string appkey_file = dir + "/appkey";
+    plat::CarPlayDaemonConfig cfg;
+    cfg.control_port = 0U;
+    cfg.bind_loopback_only = true;
+    cfg.data_dir = dir;
+    cfg.state_file = dir + "/state";
+    cfg.app_key_file = appkey_file;
+    cfg.peer_state_file = peer_file;
+    cfg.enable_video = false;
+    cfg.enable_audio = false;
+    cfg.enable_input = false;
+    cfg.enable_control = false;
+    cfg.query_display_from_ilm = false;
+    cfg.tick_interval_ms = 0;
+
+    plat::CarPlayDaemon daemon(cfg);
+    REQUIRE(daemon.start());
+    // Lazy video: must never be started while idle (no iPhone session).
+    CHECK(!daemon.video().isStarted());
+
+    // PDC control command toggles pdc_active_.
+    plat::ControlCommand cmd;
+    CHECK(plat::parseControlCommand("pdc 1", 5U, cmd));
+    daemon.handleControlCommand(cmd);
+    CHECK(daemon.isPdcActive());
+    CHECK(plat::parseControlCommand("pdc 0", 5U, cmd));
+    daemon.handleControlCommand(cmd);
+    CHECK(!daemon.isPdcActive());
+
+    // Peer AA state file with live PID and overlay=1 yields gracefully.
+#ifndef _WIN32
+    {
+        char buf[64];
+        const int n = snprintf(buf, sizeof(buf), "connected %d 1\n", static_cast<int>(getpid()));
+        REQUIRE(n > 0);
+        REQUIRE(plat::writeFileAtomic(peer_file, reinterpret_cast<const uint8_t*>(buf),
+                                      static_cast<size_t>(n)));
+        daemon.stepVisibility();
+        CHECK(!daemon.isPictureShown());
+        // Clear peer overlay -> daemon can show again once a session is active.
+        const int n0 = snprintf(buf, sizeof(buf), "connecting %d 0\n", static_cast<int>(getpid()));
+        REQUIRE(n0 > 0);
+        REQUIRE(plat::writeFileAtomic(peer_file, reinterpret_cast<const uint8_t*>(buf),
+                                      static_cast<size_t>(n0)));
+    }
+#endif
 
     daemon.stop();
     removeTempDir(dir);

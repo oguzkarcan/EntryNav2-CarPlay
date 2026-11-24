@@ -690,21 +690,44 @@ int EvoTouch::handle(const UdpView& u, uint32_t now_ms) {
     uint64_t gen = 0U;
     const detail::CallbackThreadId tid = detail::currentCallbackThreadId();
     bool call_cb = false;
+    bool require_owned = true;
     {
         detail::EvoStateLock lock(state_sync_);
         ++touch_pdus_;
         last_frame_ms_ = now_ms;
         tracker_.setPictureStarted(picture_started_);
         n = tracker_.feed(u.data, u.len, ev, 16);
-        if (n > 0 && mode_ == kInputForward && owned_) {
-            call_cb = cb_slot_.tryEnterLocked(tid, cb, user, gen);
-            if (call_cb) {
-                finger_sent_ = (tracker_.activeCount() > 0);
+        if (n > 0 && mode_ == kInputForward) {
+            if (owned_) {
+                call_cb = cb_slot_.tryEnterLocked(tid, cb, user, gen);
+                if (call_cb) {
+                    finger_sent_ = (tracker_.activeCount() > 0);
+                }
+            } else if (finger_sent_) {
+                // Picture disappeared just as a previously pressed finger lifted: forward
+                // only the release events (plus any remaining active fingers) so the phone
+                // never keeps a ghost finger pressed.
+                int rel_n = 0;
+                for (int i = 0; i < n; ++i) {
+                    if (ev[i].action == TouchEventOut::kRelease ||
+                        ev[i].action == TouchEventOut::kPointerUp) {
+                        ev[rel_n++] = ev[i];
+                    }
+                }
+                if (tracker_.activeCount() > 0 && rel_n < 16) {
+                    rel_n += tracker_.releaseAll(ev + rel_n, 16 - rel_n);
+                }
+                n = rel_n;
+                finger_sent_ = false;
+                if (n > 0) {
+                    require_owned = false;
+                    call_cb = cb_slot_.tryEnterLocked(tid, cb, user, gen);
+                }
             }
         }
     }
     if (n > 0) {
-        dispatchEvents(ev, n, cb, user, gen, call_cb, true, tid);
+        dispatchEvents(ev, n, cb, user, gen, call_cb, require_owned, tid);
     }
     return n;
 }

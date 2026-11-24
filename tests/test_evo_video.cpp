@@ -1898,6 +1898,34 @@ TEST_CASE(evoVideoReconfigureFailsFallbackAndAutoShowSink) {
 #endif
 }
 
+TEST_CASE(decoderStallStateMachine) {
+    carplay::platform::DecoderStall s;
+    CHECK(!s.stuck(1000U));
+    // Hidden surface never counts toward stall.
+    CHECK(!s.starved(1000U, false));
+    CHECK(!s.starved(5000U, false));
+    CHECK(!s.stuck(5000U));
+
+    // Visible starvation fires exactly once at kLimitMs (3000 ms).
+    CHECK(!s.starved(1000U, true));
+    CHECK(!s.starved(3999U, true));
+    CHECK(!s.stuck(3999U));
+    CHECK(s.starved(4000U, true));
+    CHECK(s.stuck(4000U));
+    // Reported only once per start() until restart().
+    CHECK(!s.starved(4500U, true));
+    CHECK(s.stuck(4500U));
+
+    // Buffer returning clears starving state.
+    s.bufferBack();
+    CHECK(!s.stuck(4600U));
+
+    // Restart allows a future stall to report again.
+    s.restart();
+    CHECK(!s.starved(10000U, true));
+    CHECK(s.starved(13000U, true));
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) {
         return runSubprocessHelper(argc, argv);

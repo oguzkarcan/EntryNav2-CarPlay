@@ -283,3 +283,16 @@ library libivi_application optional any handle=ivi_lib_
   soname libivi-application.so.0
   symbol required ivi_application_interface
   symbol required ivi_surface_interface
+
+# Optional iDrive driving-mode popup probe (RTLD_DEFAULT inside HmiMain3D).
+# The two CDevCarFES symbols live in the HmiMain3D executable itself (not a DSO
+# in the partial sysroot) and degrade gracefully to "unread" when absent.
+library hmi_coding optional all
+  source src/hmi/entry_carplay_app.cpp
+  soname libhmiplugin.so manifest_only
+  soname libhmifwsupport.so manifest_only
+  symbol required _ZN9hmiplugin28getInstanceCacheByIdentifierEPKc
+  symbol required _ZN9hmiplugin3getI17IHmiVariantServerEENS_25CPluginInstanceCacheUsageIT_EEv
+  symbol optional _ZNK9hmiplugin25CPluginInstanceCacheUsageI17IHmiVariantServerE3getEv
+  symbol optional _ZN9hmiplugin23CPluginInstanceCacheTLS7requestI10IDevCarFESEEvv
+  symbol optional _ZThn28_NK10CDevCarFES16isPopupAvailableEv

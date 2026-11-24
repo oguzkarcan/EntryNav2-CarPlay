@@ -506,6 +506,19 @@ int main(int argc, char** argv) {
     if (cli.has_data_dir) {
         cfg.data_dir = cli.data_dir;
     }
+    // iDrive menu "USB cable instead of wireless" checkbox writes <data_dir>/usb.
+    // Honor it when explicit CLI --wired/--wireless flags were not supplied.
+    if (!cli.has_wired && !cli.has_wireless) {
+        const std::string usb_flag = carplay::platform::joinPath(cfg.data_dir, "usb");
+        if (carplay::platform::pathExists(usb_flag)) {
+            cfg.enable_wired = true;
+            cfg.connectivity_config.enable_wired = true;
+            cfg.enable_wireless = false;
+            cfg.connectivity_config.enable_wireless = false;
+            CARPLAY_LOG_INFO("daemon", "USB flag %s present: forcing wired=1 wireless=0",
+                             usb_flag.c_str());
+        }
+    }
     if (cli.has_control_name) {
         cfg.control_name = cli.control_name;
     }

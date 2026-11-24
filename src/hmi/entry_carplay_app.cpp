@@ -105,6 +105,8 @@ unsigned g_shown_row = rhmi::kTextStart;
 int g_stop_shown = -1;
 bool g_call_line[2] = {false, false};
 int g_last_gear = kGearUnknown;
+int g_last_pdc = kPdcUnknown;
+int g_last_screen = -1000;
 int g_last_day_night = -1000;
 int g_last_drive_mode[2] = {-1000, -1000};
 long g_drive_mode_sub_at = -1;
@@ -216,6 +218,8 @@ void resetSessionRuntimeState() {
     g_call_line[0] = false;
     g_call_line[1] = false;
     g_last_gear = kGearUnknown;
+    g_last_pdc = kPdcUnknown;
+    g_last_screen = -1000;
     g_last_day_night = -1000;
     g_last_drive_mode[0] = -1000;
     g_last_drive_mode[1] = -1000;
@@ -991,8 +995,14 @@ bool onUsbCableToggle(void*, const BmwParcelStorage&) {
         } else {
             writeFileAtomic(path, NULL, 0U);
         }
+        const bool enabled = pathExists(path);
         if (g_run_app != NULL && g_fw.update_model_bool != NULL) {
-            g_fw.update_model_bool(g_run_app, rhmi::kUsbCableModel, pathExists(path));
+            g_fw.update_model_bool(g_run_app, rhmi::kUsbCableModel, enabled);
+        }
+        const ServiceState d = readCurrentServiceState();
+        if (d.pid != 0) {
+            g_restart_after_stop = true;
+            beginDaemonStop("usb cable mode toggle");
         }
         return true;
     } catch (...) {
@@ -1043,6 +1053,88 @@ bool onCarPlayVisible(void*, const BmwParcelStorage& p) {
     }
 }
 
+// ---- iDrive driving-mode popup setting probe (derived from EntryNav2-Android-Auto 0.13.0-rc.5) ----
+struct DriveModePopupSetting {
+    int setting;  // 1=on, 0=off, -1=unread
+    int forced;   // 1=variant 0x519d forces popup, 0=not forced, -1=unread
+};
+
+DriveModePopupSetting readDriveModePopup() {
+    DriveModePopupSetting out;
+    out.setting = -1;
+    out.forced = -1;
+#ifndef _WIN32
+    if (g_fw_injected) {
+        return out;
+    }
+    typedef uintptr_t (*GetUsageFn)();
+    typedef void* (*UsageGetFn)(const uintptr_t* usage);
+    typedef bool (*IsVariantSetFn)(void* server, unsigned id);
+    typedef void* (*CacheByNameFn)(const char* name);
+    typedef void* (*CacheEntryFn)(void* cache);
+    typedef void (*RequestFn)(void* entry);
+    typedef bool (*IsPopupAvailableFn)(const void* device);
+
+    // 1. Driving mode popup user setting: IDevCarFES::isPopupAvailable() (vtable slot 23).
+    // Only invoked if the live device's vtable slot holds this exact thunk symbol.
+    {
+        CacheByNameFn by_name = NULL;
+        RequestFn req_fes = NULL;
+        void* sym_by_name = dlsym(RTLD_DEFAULT, "_ZN9hmiplugin28getInstanceCacheByIdentifierEPKc");
+        void* sym_req = dlsym(RTLD_DEFAULT, "_ZN9hmiplugin23CPluginInstanceCacheTLS7requestI10IDevCarFESEEvv");
+        void* sym_avail = dlsym(RTLD_DEFAULT, "_ZThn28_NK10CDevCarFES16isPopupAvailableEv");
+        if (sym_by_name != NULL && sym_req != NULL && sym_avail != NULL) {
+            memcpy(&by_name, &sym_by_name, sizeof(by_name));
+            memcpy(&req_fes, &sym_req, sizeof(req_fes));
+            void* const cache = by_name("IDevCarFES");
+            void** const cache_vtbl = cache ? *static_cast<void***>(cache) : NULL;
+            if (cache_vtbl != NULL && cache_vtbl[2] != NULL) {
+                CacheEntryFn get_entry = NULL;
+                memcpy(&get_entry, &cache_vtbl[2], sizeof(get_entry));
+                void* const entry = get_entry(cache);
+                if (entry != NULL) {
+                    void** const inst =
+                        reinterpret_cast<void**>(static_cast<char*>(entry) + 8U);
+                    if (*inst == NULL) {
+                        req_fes(entry);
+                    }
+                    void* const dev = *inst;
+                    void** const vtbl = dev ? *static_cast<void***>(dev) : NULL;
+                    if (vtbl != NULL && vtbl[23] == sym_avail) {
+                        IsPopupAvailableFn avail_fn = NULL;
+                        memcpy(&avail_fn, &sym_avail, sizeof(avail_fn));
+                        out.setting = avail_fn(dev) ? 1 : 0;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Forced-popup coding variant 0x519d via IHmiVariantServer::isVariantSet (vtable slot 3).
+    {
+        void* sym_get = dlsym(
+            RTLD_DEFAULT, "_ZN9hmiplugin3getI17IHmiVariantServerEENS_25CPluginInstanceCacheUsageIT_EEv");
+        void* sym_use = dlsym(
+            RTLD_DEFAULT, "_ZNK9hmiplugin25CPluginInstanceCacheUsageI17IHmiVariantServerE3getEv");
+        if (sym_get != NULL && sym_use != NULL) {
+            GetUsageFn get_usage = NULL;
+            UsageGetFn usage_get = NULL;
+            memcpy(&get_usage, &sym_get, sizeof(get_usage));
+            memcpy(&usage_get, &sym_use, sizeof(usage_get));
+            const uintptr_t usage = get_usage();
+            void* const srv = usage_get(&usage);
+            void** const vtbl = srv ? *reinterpret_cast<void***>(srv) : NULL;
+            if (vtbl != NULL && vtbl[3] != NULL) {
+                IsVariantSetFn is_set = NULL;
+                memcpy(&is_set, &vtbl[3], sizeof(is_set));
+                out.forced = is_set(srv, 0x519dU) ? 1 : 0;
+            }
+        }
+    }
+#endif
+    return out;
+}
+
 // ---- CDS Property Handlers ----
 
 bool onGearChanged(void*, const BmwBasicStringU16& value) {
@@ -1052,14 +1144,48 @@ bool onGearChanged(void*, const BmwBasicStringU16& value) {
         const int gear = cdsGearValue(text, -1);
         if (gear != g_last_gear) {
             g_last_gear = gear;
-            g_hold.gearChanged(gear);
-            char msg[32];
-            snprintf(msg, sizeof(msg), "gear %d", gear);
-            sendControl(g_control_name, msg);
+            if (g_hold.gearChanged(gear, monoSeconds())) {
+                char msg[32];
+                snprintf(msg, sizeof(msg), "gear %d", gear);
+                sendControl(g_control_name, msg);
+            }
         }
         return true;
     } catch (...) {
         appLog("onGearChanged: caught unexpected exception");
+        return true;
+    }
+}
+
+bool onPdcChanged(void*, const BmwBasicStringU16& value) {
+    try {
+        char text[160];
+        narrowU16(value, text, sizeof(text));
+        const int pdc = cdsIntField(text, "PDCStatus", -1);
+        if (pdc != g_last_pdc) {
+            appLog("CDS sensors.PDCStatus = '%s' -> park assist %d", text, pdc);
+            g_last_pdc = pdc;
+            g_hold.pdcChanged(pdc);
+        }
+        return true;
+    } catch (...) {
+        appLog("onPdcChanged: caught unexpected exception");
+        return true;
+    }
+}
+
+bool onScreenChanged(void*, const BmwBasicStringU16& value) {
+    try {
+        char text[240];
+        narrowU16(value, text, sizeof(text));
+        const int screen = cdsIntField(text, "visibleContext", -1);
+        if (screen != g_last_screen) {
+            g_last_screen = screen;
+            appLog("CDS hmi.graphicalContext = '%s'", text);
+        }
+        return true;
+    } catch (...) {
+        appLog("onScreenChanged: caught unexpected exception");
         return true;
     }
 }
@@ -1135,6 +1261,11 @@ bool onDriveModeProp(int prop, const BmwBasicStringU16& value) {
     if (!change) {
         return true;
     }
+    const DriveModePopupSetting popup = readDriveModePopup();
+    if (!driveModePopupExpected(popup.setting, popup.forced)) {
+        appLog("drive mode change: iDrive driving mode popup is off; CarPlay stays on screen");
+        return true;
+    }
     char msg[32];
     snprintf(msg, sizeof(msg), "drivemode %d", v);
     sendControl(g_control_name, msg);
@@ -1166,6 +1297,8 @@ void subscribeRun(void*) {
             return;
         }
         addCdsProperty(g_run_app, "driving.gear", &onGearChanged);
+        addCdsProperty(g_run_app, "sensors.PDCStatus", &onPdcChanged);
+        addCdsProperty(g_run_app, "hmi.graphicalContext", &onScreenChanged);
         addCdsProperty(g_run_app, "communication.callStatus0", &onCallStatus0);
         addCdsProperty(g_run_app, "communication.callStatus1", &onCallStatus1);
         addCdsProperty(g_run_app, "vehicle.dayNightChangeOver", &onDayNightChanged);

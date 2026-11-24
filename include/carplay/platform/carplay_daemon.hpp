@@ -62,6 +62,9 @@ struct CarPlayDaemonConfig {
     std::string media_recall_file;
     std::string ddp_needs_reboot_file;
     std::string stop_file;
+    /// Read-only peer projection state file (default `/tmp/entry-aad-state` for EntryNav2-AA
+    /// coexistence). When a live peer holds overlay=1 on screen, CarPlay yields cleanly.
+    std::string peer_state_file;
     /// Optional flag set by a signal handler; polled on every tick (NULL = unused).
     const volatile sig_atomic_t* stop_flag;
 
@@ -126,6 +129,7 @@ struct CarPlayDaemonConfig {
           media_recall_file(contract::kMediaRecallFile),
           ddp_needs_reboot_file(contract::kDdpNeedsRebootFile),
           stop_file(contract::kServiceStop),
+          peer_state_file(contract::kPeerAaStateFile),
           stop_flag(NULL),
           enable_video(true),
           enable_audio(true),
@@ -195,6 +199,7 @@ public:
     bool isFocusOwned() const { return focus_; }
     bool isAskingToShow() const { return asking_; }
     bool isReverseGear() const { return reverse_gear_; }
+    bool isPdcActive() const { return pdc_active_; }
     bool isInCall() const { return in_call_; }
     bool isNightMode() const { return night_mode_; }
     bool isPictureShown() const { return picture_shown_; }
@@ -312,6 +317,8 @@ private:
     void drainControlQueue();
     void applyDayNight(int val);
     void activateSessionFocus();
+    bool ensureVideoStarted();
+    bool peerProjectionOnScreen(int64_t now_ms);
     bool startMfiAndConnectivity();
     void recordDdpNeedsReboot(const char* reason);
 
@@ -367,9 +374,14 @@ private:
     bool await_show_;
     bool asking_;
     bool reverse_gear_;
+    bool pdc_active_;
     bool in_call_;
     bool night_mode_;
     bool picture_shown_;
+    bool peer_on_screen_;
+    int64_t peer_check_ms_;
+    int64_t stream_started_ms_;
+    int64_t last_keyframe_req_ms_;
     bool ddp_down_;
     bool ddp_reacquiring_;
     bool ddp_restarted_;

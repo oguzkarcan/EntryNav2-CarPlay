@@ -92,9 +92,14 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       await_show_(false),
       asking_(false),
       reverse_gear_(false),
+      pdc_active_(false),
       in_call_(false),
       night_mode_(false),
       picture_shown_(false),
+      peer_on_screen_(false),
+      peer_check_ms_(-10000),
+      stream_started_ms_(0),
+      last_keyframe_req_ms_(0),
       ddp_down_(false),
       ddp_reacquiring_(false),
       ddp_restarted_(false),
@@ -257,15 +262,10 @@ bool CarPlayDaemon::start() {
         return false;
     }
 
+    // Defer libxsvideo + dma-buf + IVI surface 0x7ec00001 acquisition until an iPhone
+    // session actually starts (ensureVideoStarted()), so an idle carplayd holds zero
+    // video decoder/surface resources and coexists cleanly with EntryNav2-Android-Auto.
     video_running_ = false;
-    if (config_.enable_video) {
-        if (video_.init(config_.video_config) && video_.start()) {
-            video_running_ = true;
-        } else {
-            CARPLAY_LOG_WARN("daemon", "CarPlayDaemon: EvoVideo unavailable (continuing without hardware surface)");
-            video_.stop();
-        }
-    }
 
     if (config_.enable_audio) {
         // alpha.9: OEM CarPlay audio routes via vMOST ConnectionMaster (0x315 / 0x31A).
@@ -661,11 +661,13 @@ void CarPlayDaemon::stepVisibility() {
         return;
     }
 
-    const uint32_t now_ms = static_cast<uint32_t>(monotonicMillis());
+    const int64_t now_mono_ms = monotonicMillis();
+    const uint32_t now_ms = static_cast<uint32_t>(now_mono_ms);
     const bool active = hasActiveSession();
+    const bool peer_busy = peerProjectionOnScreen(now_mono_ms);
     const bool video_ok = !config_.enable_video || video_running_;
-    const bool on_screen = active && focus_ && !reverse_gear_ && video_ok;
-    const bool asks = active && asking_ && !focus_;
+    const bool on_screen = active && focus_ && !reverse_gear_ && !pdc_active_ && !peer_busy && video_ok;
+    const bool asks = active && asking_ && !focus_ && !peer_busy;
 
     PeekTiming::Picture pic = peek_.turn(now_ms, on_screen);
     picture_shown_ = pic.shown;
@@ -760,7 +762,8 @@ void CarPlayDaemon::handleControlCommand(const ControlCommand& cmd) {
     const uint32_t now_ms = static_cast<uint32_t>(monotonicMillis());
     if (cmd.verb == "show" || cmd.verb == "hide" || cmd.verb == "await" || cmd.verb == "quit" ||
         (cmd.verb == "call" && (cmd.arg != 0) != in_call_) ||
-        (cmd.verb == "gear" && (cmd.arg == 2) != reverse_gear_)) {
+        (cmd.verb == "gear" && (cmd.arg == 2) != reverse_gear_) ||
+        (cmd.verb == "pdc" && (cmd.arg != 0) != pdc_active_)) {
         media_press_.cancel();
         if (!config_.media_recall_file.empty()) {
             removeFile(config_.media_recall_file);
@@ -793,6 +796,12 @@ void CarPlayDaemon::handleControlCommand(const ControlCommand& cmd) {
         const bool rev = (cmd.arg == 2);
         if (rev != reverse_gear_) {
             reverse_gear_ = rev;
+            stepVisibility();
+        }
+    } else if (cmd.verb == "pdc") {
+        const bool pdc = (cmd.arg != 0);
+        if (pdc != pdc_active_) {
+            pdc_active_ = pdc;
             stepVisibility();
         }
     } else if (cmd.verb == "call") {
@@ -972,11 +981,53 @@ void CarPlayDaemon::writeBreadcrumb(const char* note) {
                     static_cast<size_t>(n));
 }
 
+bool CarPlayDaemon::ensureVideoStarted() {
+    if (!config_.enable_video) {
+        return false;
+    }
+    if (video_running_ && video_.isStarted()) {
+        return true;
+    }
+    if (!video_.init(config_.video_config)) {
+        CARPLAY_LOG_WARN("daemon", "CarPlayDaemon: EvoVideo init unavailable (continuing without hardware surface)");
+        video_running_ = false;
+        return false;
+    }
+    if (!video_.start()) {
+        CARPLAY_LOG_WARN("daemon", "CarPlayDaemon: EvoVideo start unavailable (continuing without hardware surface)");
+        video_.stop();
+        video_running_ = false;
+        return false;
+    }
+    video_running_ = true;
+    return true;
+}
+
+bool CarPlayDaemon::peerProjectionOnScreen(int64_t now_ms) {
+    if (config_.peer_state_file.empty()) {
+        return false;
+    }
+    if (now_ms - peer_check_ms_ < 250 && peer_check_ms_ >= 0) {
+        return peer_on_screen_;
+    }
+    peer_check_ms_ = now_ms;
+    const ServiceState peer = readServiceStateFile(config_.peer_state_file.c_str(), NULL);
+    const bool busy = (peer.pid > 1 && peer.onScreen());
+    if (busy != peer_on_screen_) {
+        peer_on_screen_ = busy;
+        CARPLAY_LOG_INFO("daemon", "CarPlayDaemon: peer projection (%s pid=%d) %s",
+                         config_.peer_state_file.c_str(), peer.pid,
+                         busy ? "active on screen; yielding" : "left screen");
+    }
+    return peer_on_screen_;
+}
+
 void CarPlayDaemon::activateSessionFocus() {
     if (session_focus_initialized_) {
         return;
     }
     session_focus_initialized_ = true;
+    ensureVideoStarted();
     media_press_.cancel();
     if (!config_.media_recall_file.empty()) {
         removeFile(config_.media_recall_file);
@@ -1038,10 +1089,16 @@ void CarPlayDaemon::onDebugLog(const std::string& message) {
 void CarPlayDaemon::onSessionEnded(session::Session& /*session*/) {
     connectivity_.onAirPlaySessionEnded();
     session_focus_initialized_ = false;
+    stream_started_ms_ = 0;
+    last_keyframe_req_ms_ = 0;
     mic_.stopCapture();
     audio_sink_.stopAll();
     if (input_bridge_ != NULL) {
         input_bridge_->onSessionEnded();
+    }
+    if (video_running_) {
+        video_.stop();
+        video_running_ = false;
     }
     focus_ = false;
     asking_ = false;
@@ -1060,8 +1117,19 @@ void CarPlayDaemon::onSessionEnded(session::Session& /*session*/) {
 void CarPlayDaemon::onScreenStreamActive(int32_t type, bool active) {
     if (active) {
         activateSessionFocus();
+        ensureVideoStarted();
+        if (type == 110) {
+            stream_started_ms_ = monotonicMillis();
+            last_keyframe_req_ms_ = 0;
+        }
+    } else if (type == 110) {
+        stream_started_ms_ = 0;
+        last_keyframe_req_ms_ = 0;
     }
     video_sink_.onScreenStreamActive(type, active);
+    if (type == 110 && !active) {
+        video_running_ = false;
+    }
     stepVisibility();
 }
 
@@ -1083,9 +1151,33 @@ void CarPlayDaemon::onVideoFrame(int32_t type,
                                  uint64_t sender_nanos,
                                  int64_t arrival_mono_nanos) {
     const bool was_ready = video_.isReady();
-    video_sink_.onVideoFrame(type, annexb_data, len, sender_nanos, arrival_mono_nanos);
+    const VideoFrameFate fate =
+        video_.onVideoFrameDetailed(type, annexb_data, len, sender_nanos, arrival_mono_nanos);
     if (!was_ready && video_.isReady()) {
         stepVisibility();
+    }
+    if (type != 110 || server_ == NULL || !server_->hasActiveSession()) {
+        return;
+    }
+    const int64_t now_ms = monotonicMillis();
+    if (fate == kFrameStalled) {
+        CARPLAY_LOG_ERROR("daemon", "CarPlayDaemon: hardware video decoder stalled; restarting decoder");
+        video_.stop();
+        video_running_ = false;
+        if (ensureVideoStarted()) {
+            stream_started_ms_ = now_ms;
+            last_keyframe_req_ms_ = now_ms;
+            stepVisibility();
+            server_->requestKeyFrame(110);
+        } else {
+            server_->closeActiveSession("video decoder stalled and failed to restart");
+        }
+    } else if (fate == kFrameLost && stream_started_ms_ > 0 &&
+               now_ms - stream_started_ms_ >= 5000 &&
+               (last_keyframe_req_ms_ == 0 || now_ms - last_keyframe_req_ms_ >= 10000)) {
+        last_keyframe_req_ms_ = now_ms;
+        CARPLAY_LOG_INFO("daemon", "CarPlayDaemon: video frame dropped; requesting fresh keyframe");
+        server_->requestKeyFrame(110);
     }
 }
 
@@ -1096,13 +1188,15 @@ void CarPlayDaemon::onIapMessage(const uint8_t* data, size_t len) {
 // ---- EvoInputListener ----
 
 void CarPlayDaemon::onUiKey(CcsKey key, bool pressed, const char* name) {
-    const uint32_t now_ms = static_cast<uint32_t>(monotonicMillis());
+    const int64_t now_mono_ms = monotonicMillis();
+    const uint32_t now_ms = static_cast<uint32_t>(now_mono_ms);
     const bool active = hasActiveSession();
     const bool video_ok = !config_.enable_video || video_running_;
-    const bool on_screen = active && focus_ && !reverse_gear_ && video_ok;
+    const bool peer_busy = peerProjectionOnScreen(now_mono_ms);
+    const bool on_screen = active && focus_ && !reverse_gear_ && !pdc_active_ && !peer_busy && video_ok;
 
     if (key == kCcsKeyMedia) {
-        const bool allowed = !asking_ && !stopping_ &&
+        const bool allowed = !asking_ && !stopping_ && !peer_busy &&
                              mediaRecallAllowed(active, on_screen, stopping_, in_call_, reverse_gear_);
         if (pressed) {
             media_press_.feed(0U, now_ms, allowed);
@@ -1118,10 +1212,11 @@ void CarPlayDaemon::onUiKey(CcsKey key, bool pressed, const char* name) {
         return;
     }
 
-    // Keys that leave CarPlay and return the screen to iDrive (MENU, MAP, OPTIONS, or COM during a native call).
+    // Keys that leave CarPlay and return the screen to iDrive (MENU, OPTIONS, or COM during a native call).
+    // MAP stays in CarPlay alongside NAV (matching OEM BMW CarPlay and EntryNav2-AA 0.13.0-rc.1 #1).
     const bool is_leave_key =
         config_.menu_exits_to_idrive &&
-        (key == kCcsKeyMenu || key == kCcsKeyMap || key == kCcsKeyOption ||
+        (key == kCcsKeyMenu || key == kCcsKeyOption ||
          (key == kCcsKeyCom && in_call_));
     if (is_leave_key) {
         if (peek_.hardKey()) {
@@ -1141,7 +1236,7 @@ void CarPlayDaemon::onUiKey(CcsKey key, bool pressed, const char* name) {
     // Keys that stay in CarPlay and notify the HMI plugin to keep iDrive on blank state 13 underneath.
     const bool is_app_key =
         key == kCcsKeyBack || key == kCcsKeyLeft || key == kCcsKeyMedia ||
-        key == kCcsKeyNav || (key == kCcsKeyCom && !in_call_);
+        key == kCcsKeyNav || key == kCcsKeyMap || (key == kCcsKeyCom && !in_call_);
     if (is_app_key && !config_.app_key_file.empty()) {
         writeAppKeyFile(config_.app_key_file.c_str(), name ? name : "KEY");
     }

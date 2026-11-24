@@ -62,6 +62,11 @@ static const char* const kUsbCfgHoldFile = "/run/entry-carplayd-usbcfg-hold";
 // ---- Abstract Unix domain datagram socket name (\0entry-carplayd-control) ----
 static const char* const kControlName = "entry-carplayd-control";
 
+// ---- Read-only peer projection state (coexistence with EntryNav2-Android-Auto) ----
+// Never written or removed by EntryNav2-CarPlay; checked read-only so CarPlay yields
+// the display/input cleanly while Android Auto is actively shown on screen.
+static const char* const kPeerAaStateFile = "/tmp/entry-aad-state";
+
 }  // namespace contract
 }  // namespace platform
 }  // namespace carplay
