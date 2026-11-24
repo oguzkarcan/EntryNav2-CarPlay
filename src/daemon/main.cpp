@@ -78,6 +78,8 @@ void printUsage(const char* argv0) {
         "  --no-input             Disable vMOST controller & UDP 30567 touchscreen\n"
         "  --no-control           Disable abstract Unix control channel\n"
         "  --no-touch             Advertise knob-only display profile\n"
+        "  --volume-pill          Enable Wayland/IVI volume pill overlay (default, conf volume_pill=1)\n"
+        "  --no-volume-pill       Disable Wayland/IVI volume pill overlay (fall back to dim/peek)\n"
         "  --wireless             Enable Wireless CarPlay (BT ALPS/RFCOMM + Wi-Fi AP + mDNS)\n"
         "  --no-wireless          Disable Wireless CarPlay (default)\n"
         "  --wired                Enable Wired USB CarPlay (usbfs + CDC-NCM/TAP)\n"
@@ -130,6 +132,8 @@ struct CliOverrides {
     bool no_input;
     bool no_control;
     bool no_touch;
+    bool has_volume_pill;
+    bool volume_pill;
     bool has_wireless;
     bool wireless;
     bool has_wired;
@@ -169,6 +173,8 @@ struct CliOverrides {
           no_input(false),
           no_control(false),
           no_touch(false),
+          has_volume_pill(false),
+          volume_pill(true),
           has_wireless(false),
           wireless(false),
           has_wired(false),
@@ -274,6 +280,12 @@ int main(int argc, char** argv) {
             cli.no_control = true;
         } else if (strcmp(arg, "--no-touch") == 0) {
             cli.no_touch = true;
+        } else if (strcmp(arg, "--volume-pill") == 0) {
+            cli.has_volume_pill = true;
+            cli.volume_pill = true;
+        } else if (strcmp(arg, "--no-volume-pill") == 0) {
+            cli.has_volume_pill = true;
+            cli.volume_pill = false;
         } else if (strcmp(arg, "--wireless") == 0) {
             cli.has_wireless = true;
             cli.wireless = true;
@@ -526,6 +538,9 @@ int main(int argc, char** argv) {
     }
     if (cli.no_touch) {
         cfg.touch_enabled = false;
+    }
+    if (cli.has_volume_pill) {
+        cfg.enable_volume_pill = cli.volume_pill;
     }
     if (cli.has_wireless) {
         cfg.enable_wireless = cli.wireless;

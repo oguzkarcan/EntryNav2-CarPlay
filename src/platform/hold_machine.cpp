@@ -184,8 +184,16 @@ bool HoldMachine::keepForAppKey(const char* why, long now) {
     if (!d.onScreen()) {
         return false;
     }
+    // Consume appkey so a subsequent unmonitored dashboard key (e.g. RADIO/CD) is not
+    // falsely kept. Clear left_seen_/route counters and let fireHold() set cp_seen_=false
+    // so poll() escalates through holdViaMenu if iDrive refuses direct event 52 from a
+    // BMW root screen; a follow-up TILT_LEFT/BACK writes a fresh appkey synchronously.
     io_.removeAppKey();
+    left_seen_ = 0;
     hold_tries_ = 0;
+    menu_route_tries_ = 0;
+    popup_tried_ = false;
+    hold_gave_up_ = false;
     fireHold(why, now);
     return true;
 }
@@ -201,6 +209,8 @@ void HoldMachine::carPlayFocus(bool focused) {
         popup_tried_ = false;
         hold_gave_up_ = false;
         under_popup_ = false;
+        left_seen_ = 0;
+        menu_hold_ms_ = 0;
         flushGear("blank state regained focus");
     }
     say("hold: state %u focus -> %d", rhmi::kCarPlayState, static_cast<int>(focused));

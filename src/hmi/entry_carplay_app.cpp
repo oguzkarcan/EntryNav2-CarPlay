@@ -831,6 +831,37 @@ bool callActive() {
     return g_call_line[0] || g_call_line[1];
 }
 
+bool readyToShow(const ServiceState& d) {
+    return d.is("connected") && !g_stop_pending && !callActive() && g_last_gear != kReverseGear;
+}
+
+bool guardedByOverlay() {
+    const ServiceState d = readCurrentServiceState();
+    if (d.onScreen()) {
+        appLog("menu: ignored click while CarPlay overlay is on screen");
+        return true;
+    }
+    return false;
+}
+
+bool entryDirectEnabled() {
+    if (g_data_dir == NULL || g_data_dir[0] == '\0') {
+        return false;
+    }
+    return pathExists(std::string(g_data_dir) + "/entry-direct");
+}
+
+void syncSettingsModels(void* app) {
+    if (app == NULL || g_fw.update_model_bool == NULL ||
+        g_data_dir == NULL || g_data_dir[0] == '\0') {
+        return;
+    }
+    g_fw.update_model_bool(app, rhmi::kAutostartModel,
+                           pathExists(std::string(g_data_dir) + "/autostart"));
+    g_fw.update_model_bool(app, rhmi::kUsbCableModel,
+                           pathExists(std::string(g_data_dir) + "/usb"));
+}
+
 // ---- RHMI Action & State Handlers ----
 
 void beginDaemonStop(const char* reason_tag) {
@@ -877,8 +908,11 @@ void beginDaemonStop(const char* reason_tag) {
 
 bool onStartRow(void*, const BmwParcelStorage&) {
     try {
+        if (guardedByOverlay()) {
+            return true;
+        }
         const ServiceState d = readCurrentServiceState();
-        if (d.is("connected")) {
+        if (readyToShow(d)) {
             g_hold.showAndHold("menu Open row", monoSeconds());
         } else if (d.pid == 0) {
             g_restart_after_stop = false;
@@ -897,6 +931,9 @@ bool onStartRow(void*, const BmwParcelStorage&) {
 
 bool onStopRow(void*, const BmwParcelStorage&) {
     try {
+        if (guardedByOverlay()) {
+            return true;
+        }
         g_restart_after_stop = false;
         beginDaemonStop("stop");
         return true;
@@ -909,7 +946,7 @@ bool onStopRow(void*, const BmwParcelStorage&) {
 bool onEntryButton(void*, const BmwParcelStorage&) {
     try {
         const ServiceState d = readCurrentServiceState();
-        if (d.is("connected") && !callActive() && g_last_gear != kReverseGear) {
+        if (entryDirectEnabled() && readyToShow(d)) {
             g_hold.showAndHold("entry button", monoSeconds());
         } else if (g_run_app != NULL) {
             triggerFocusEvent(g_run_app, rhmi::kEvOpenMenu);
@@ -923,6 +960,9 @@ bool onEntryButton(void*, const BmwParcelStorage&) {
 
 bool onAutostartToggle(void*, const BmwParcelStorage&) {
     try {
+        if (guardedByOverlay()) {
+            return true;
+        }
         const std::string path = std::string(g_data_dir) + "/autostart";
         if (pathExists(path)) {
             removeFile(path);
@@ -942,6 +982,9 @@ bool onAutostartToggle(void*, const BmwParcelStorage&) {
 
 bool onUsbCableToggle(void*, const BmwParcelStorage&) {
     try {
+        if (guardedByOverlay()) {
+            return true;
+        }
         const std::string path = std::string(g_data_dir) + "/usb";
         if (pathExists(path)) {
             removeFile(path);
@@ -1276,6 +1319,7 @@ bool appOnInit(void* self) {
         }
         const bool ok = (g_fw.on_init != NULL) ? g_fw.on_init(self) : true;
         g_run_app = self;
+        syncSettingsModels(self);
         makeRunnable(g_sub_runnable, &subscribeRun);
         if (g_fw.post_runnable != NULL) {
             g_fw.post_runnable(self, &g_sub_runnable, 1500U);

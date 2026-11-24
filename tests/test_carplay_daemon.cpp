@@ -2562,6 +2562,174 @@ TEST_CASE(pluginShowsDdpRebootPromptWhenMarkerPresent) {
 #endif
 }
 
+TEST_CASE(holdMachineRapidTiltLeftAndAppKeyRecovery) {
+    MockHoldIo io;
+    plat::HoldMachine hm(io);
+    io.service.pid = 4242;
+    snprintf(io.service.state, sizeof(io.service.state), "%s", "connected");
+    io.service.overlay = 1;
+
+    // Enter CarPlay hold state.
+    hm.showAndHold("test", 10);
+    hm.carPlayVisible(true, 10);
+    hm.carPlayFocus(true);
+    hm.poll(io.service, 10);
+    io.events.clear();
+    io.sent.clear();
+
+    // Two rapid TILT_LEFT pops to our menu (100 ms apart, < old 300 ms debounce) with
+    // state 13 regaining focus in between: BOTH must refire kEvHoldCarPlay immediately.
+    hm.menuFocus(plat::rhmi::kMenuState, true, 11, 11000);
+    REQUIRE(io.events.size() == 1U);
+    CHECK_EQ(plat::rhmi::kEvHoldCarPlay, io.events[0]);
+
+    hm.carPlayFocus(true);
+    hm.menuFocus(plat::rhmi::kMenuState, true, 11, 11100);
+    REQUIRE(io.events.size() == 2U);
+    CHECK_EQ(plat::rhmi::kEvHoldCarPlay, io.events[1]);
+
+    // Now simulate rapid TILT_LEFT popping straight past state 10 (no menuFocus) with
+    // fresh appkey: must keep CarPlay (fireHold -> holdViaMenu if refused) and NEVER send "hide".
+    hm.carPlayFocus(true);
+    io.events.clear();
+    io.sent.clear();
+    io.has_app_key = true;
+    io.app_key_age = 0;
+
+    hm.carPlayFocus(false);
+    hm.carPlayVisible(false, 12);
+    REQUIRE(io.events.size() == 1U);
+    CHECK_EQ(plat::rhmi::kEvHoldCarPlay, io.events[0]);
+    CHECK(!io.has_app_key);  // consumed; cp_seen_=false drives poll() escalation if event 52 refused
+
+    // Even if direct event 52 was refused over a BMW root screen, poll() escalates via
+    // holdViaMenu instead of sending "hide".
+    hm.poll(io.service, 13);
+    hm.poll(io.service, 14);
+    for (size_t i = 0U; i < io.sent.size(); ++i) {
+        CHECK(io.sent[i] != "hide");
+    }
+    bool saw_menu_route = false;
+    for (size_t i = 0U; i < io.events.size(); ++i) {
+        if (io.events[i] == plat::rhmi::kEvOpenMenu) {
+            saw_menu_route = true;
+        }
+    }
+    CHECK(saw_menu_route);
+}
+
+TEST_CASE(hmiEntryMenuDefaultAndEntryDirectOptIn) {
+#if !defined(_WIN32) && defined(__linux__)
+    const size_t slash = g_argv0_exe.rfind('/');
+    const std::string bin_dir = (slash == std::string::npos) ? std::string(".") : g_argv0_exe.substr(0, slash);
+    const std::string so_path = bin_dir + "/libEntryCarPlay.so";
+    void* handle = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(handle != NULL);
+    SetApiFn set_api = NULL;
+    void* sym = dlsym(handle, "entryCarPlaySetFrameworkApiForTest");
+    REQUIRE(sym != NULL);
+    memcpy(&set_api, &sym, sizeof(set_api));
+    const EntryPluginAppInfo* info =
+        reinterpret_cast<const EntryPluginAppInfo*>(dlsym(handle, "pluginAppInfo"));
+    REQUIRE(info != NULL);
+
+    const std::string dir = makeTempDir("hmi_entry_menu");
+    const std::string state_file = dir + "/state";
+    const std::string stop_file = dir + "/STOP";
+    const std::string autostart_file = dir + "/autostart";
+    const uint8_t one[2] = {'1', '\n'};
+    REQUIRE(plat::writeFileAtomic(autostart_file, one, sizeof(one)));
+
+    MockBmwEnv mock_env;
+    g_mock_bmw = &mock_env;
+    plat::BmwFrameworkApi api;
+    initMockFrameworkApi(api, mock_env);
+    plat::EntryCarPlayTestOptions opts;
+    opts.stop_file = stop_file.c_str();
+    set_api(&api, dir.c_str(), "test-entry-menu-ctrl", state_file.c_str(), &opts);
+
+    int dummy = 0;
+    void* app = info->create(&dummy, "EntryCarPlay", &dummy, &dummy);
+    REQUIRE(app != NULL);
+    void** vtbl = *reinterpret_cast<void***>(app);
+    bool (*on_init_hook)(void*) = NULL;
+    memcpy(&on_init_hook, &vtbl[22], sizeof(on_init_hook));
+    REQUIRE(on_init_hook(app));
+
+    // Connected, overlay=0, NO entry-direct -> entry click MUST open menu (kEvOpenMenu=51)
+    // so the user can reach "Stop Apple CarPlay" without unplugging USB.
+    char st_buf[64];
+    snprintf(st_buf, sizeof(st_buf), "connected %d 0\n", static_cast<int>(getpid()));
+    REQUIRE(plat::writeFileAtomic(state_file, reinterpret_cast<const uint8_t*>(st_buf), strlen(st_buf)));
+
+    mock_env.triggered_events.clear();
+    CHECK(mock_env.invokeAction(plat::rhmi::kActEntry));
+    REQUIRE(mock_env.triggered_events.size() == 1U);
+    CHECK_EQ(plat::rhmi::kEvOpenMenu, mock_env.triggered_events[0]);
+
+    // Clicking Row 1 ("Open Apple CarPlay") while connected + overlay=0 enters CarPlay (52).
+    mock_env.triggered_events.clear();
+    CHECK(mock_env.invokeAction(plat::rhmi::kActStart));
+    REQUIRE(mock_env.triggered_events.size() == 1U);
+    CHECK_EQ(plat::rhmi::kEvHoldCarPlay, mock_env.triggered_events[0]);
+
+    // With entry-direct file present, kActEntry jumps straight to kEvHoldCarPlay (52).
+    const std::string direct_file = dir + "/entry-direct";
+    REQUIRE(plat::writeFileAtomic(direct_file, one, sizeof(one)));
+    mock_env.triggered_events.clear();
+    CHECK(mock_env.invokeAction(plat::rhmi::kActEntry));
+    REQUIRE(mock_env.triggered_events.size() == 1U);
+    CHECK_EQ(plat::rhmi::kEvHoldCarPlay, mock_env.triggered_events[0]);
+
+    // While CarPlay overlay is on screen (overlay=1), stray clicks on Stop/Start are ignored.
+    snprintf(st_buf, sizeof(st_buf), "connected %d 1\n", static_cast<int>(getpid()));
+    REQUIRE(plat::writeFileAtomic(state_file, reinterpret_cast<const uint8_t*>(st_buf), strlen(st_buf)));
+    plat::removeFile(stop_file);
+    CHECK(mock_env.invokeAction(plat::rhmi::kActStop));
+    CHECK(!plat::pathExists(stop_file));
+
+    void (*on_fin_hook)(void*) = NULL;
+    memcpy(&on_fin_hook, &vtbl[23], sizeof(on_fin_hook));
+    if (on_fin_hook != NULL) on_fin_hook(app);
+    info->destroy(app);
+    set_api(NULL, NULL, NULL, NULL, NULL);
+    g_mock_bmw = NULL;
+    dlclose(handle);
+    removeTempDir(dir);
+#endif
+}
+
+TEST_CASE(daemonAdvertisesOemIconsAndRequestUiReturnsToIdrive) {
+    const std::string dir = makeTempDir("daemon_oem_req_ui");
+    plat::CarPlayDaemonConfig cfg;
+    cfg.data_dir = dir;
+    cfg.control_port = 0U;
+    cfg.bind_loopback_only = true;
+    cfg.enable_video = false;
+    cfg.enable_audio = false;
+    cfg.enable_input = false;
+    cfg.enable_control = false;
+    cfg.query_display_from_ilm = false;
+    cfg.tick_interval_ms = 0;
+
+    plat::CarPlayDaemon daemon(cfg);
+    REQUIRE(daemon.start());
+    CHECK_EQ(static_cast<size_t>(3U), daemon.airplayConfig().icons.size());
+    CHECK_EQ(std::string("BMW"), daemon.airplayConfig().oem_label);
+
+    // Calling onHostUiRequested followed by onCommand("requestUI", ...) (the exact sequence
+    // emitted by Session::handleCommand when iOS sends POST /command {type:"requestUI"})
+    // must leave focus_ == false so tapping the OEM icon returns cleanly to iDrive.
+    CHECK(daemon.isFocusOwned());
+    carplay::session::Session* fake_sess = reinterpret_cast<carplay::session::Session*>(0x1);
+    daemon.onHostUiRequested(*fake_sess);
+    daemon.onCommand(*fake_sess, "requestUI", carplay::bplist::Value::makeDict());
+    CHECK(!daemon.isFocusOwned());
+
+    daemon.stop();
+    removeTempDir(dir);
+}
+
 }  // namespace
 
 TEST_CASE(schedPolicyNeverRealtime) {

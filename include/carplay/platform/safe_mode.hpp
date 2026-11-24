@@ -63,6 +63,10 @@ struct DaemonFileConfig {
     bool enable_input;
     bool enable_control;
     bool touch_enabled;
+    bool volume_pill;                 // `volume_pill` (default 1, alpha.12): Wayland/IVI pill
+    bool oem_icon_visible;            // `oem_icon_visible` (default 1, alpha.12)
+    std::string oem_icon;             // `oem_icon` custom square PNG path override (alpha.12)
+    std::string oem_label;            // `oem_label` custom OEM icon label override (alpha.12)
 
     std::string usb_port;
     MfiI2cConfig mfi_i2c_config;
@@ -110,6 +114,10 @@ struct DaemonFileConfig {
           enable_input(true),
           enable_control(true),
           touch_enabled(true),
+          volume_pill(true),
+          oem_icon_visible(true),
+          oem_icon(),
+          oem_label(),
           usb_port(),
           mfi_i2c_config(),
           ddp_handoff(false),

@@ -352,6 +352,38 @@ bool loadDaemonConfigFile(const std::string& path,
                 return false;
             }
             out.touch_enabled = b;
+        } else if (key == "volume_pill") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for volume_pill";
+                return false;
+            }
+            out.volume_pill = b;
+        } else if (key == "oem_icon_visible") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for oem_icon_visible";
+                return false;
+            }
+            out.oem_icon_visible = b;
+        } else if (key == "oem_icon") {
+            if (!val.empty() && (val[0] != '/' || val.find("..") != std::string::npos ||
+                                 val.find_first_of("\t\r\n") != std::string::npos)) {
+                error_out = path + ": invalid oem_icon (absolute path expected)";
+                return false;
+            }
+            out.oem_icon = val;
+        } else if (key == "oem_label") {
+            if (val.size() > 32U) {
+                error_out = path + ": invalid oem_label (max 32 characters)";
+                return false;
+            }
+            for (size_t i = 0; i < val.size(); ++i) {
+                const unsigned char ch = static_cast<unsigned char>(val[i]);
+                if (ch < 0x20U || ch > 0x7EU) {
+                    error_out = path + ": invalid oem_label (printable ASCII expected)";
+                    return false;
+                }
+            }
+            out.oem_label = val;
         } else if (key == "usb_port") {
             if (!val.empty() && !isValidUsbPortName(val)) {
                 error_out = path + ": invalid usb_port (" + val + ")";
@@ -453,6 +485,10 @@ void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig
     daemon_cfg.enable_input = file_cfg.enable_input;
     daemon_cfg.enable_control = file_cfg.enable_control;
     daemon_cfg.touch_enabled = file_cfg.touch_enabled;
+    daemon_cfg.enable_volume_pill = file_cfg.volume_pill;
+    daemon_cfg.oem_icon_visible = file_cfg.oem_icon_visible;
+    daemon_cfg.oem_icon_path = file_cfg.oem_icon;
+    daemon_cfg.oem_label = file_cfg.oem_label;
     if (!file_cfg.usb_port.empty()) {
         daemon_cfg.connectivity_config.usb_host_config.usb_port_filter = file_cfg.usb_port;
     }

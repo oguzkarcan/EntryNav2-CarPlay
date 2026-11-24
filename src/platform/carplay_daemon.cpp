@@ -74,6 +74,8 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       input_bridge_(NULL),
       control_(),
       peek_(),
+      volume_state_(),
+      pill_(),
       media_press_(),
       cmd_mu_(),
       cmd_queue_(),
@@ -166,6 +168,29 @@ bool CarPlayDaemon::start() {
         w = 800U;
         h = 480U;
         info::bmwEntryNav2ForDisplay(800, 480, config_.touch_enabled, airplay_config_);
+    }
+    if (!config_.oem_label.empty()) {
+        airplay_config_.oem_label = config_.oem_label;
+    }
+    {
+        std::string icon_warn;
+        const std::string icon_src = resolveOemIcons(config_.data_dir,
+                                                     config_.oem_icon_path,
+                                                     config_.oem_icon_visible,
+                                                     airplay_config_.icons,
+                                                     icon_warn);
+        if (!icon_warn.empty()) {
+            CARPLAY_LOG_WARN("daemon", "CarPlayDaemon: %s", icon_warn.c_str());
+        }
+        size_t icon_bytes = 0U;
+        for (size_t i = 0; i < airplay_config_.icons.size(); ++i) {
+            icon_bytes += airplay_config_.icons[i].data.size();
+        }
+        CARPLAY_LOG_INFO("daemon", "CarPlayDaemon: OEM icon source=%s label=\"%s\" count=%u bytes=%zu",
+                         icon_src.c_str(),
+                         airplay_config_.oem_label.c_str(),
+                         static_cast<unsigned>(airplay_config_.icons.size()),
+                         icon_bytes);
     }
     // Visit 10: route CarPlay audio like Android Auto on this unit. With audio_over_bluetooth the
     // receiver offers no CarPlay audio (DiPlay disableAudioOutput: audio feature bits cleared, no
@@ -294,12 +319,26 @@ bool CarPlayDaemon::start() {
         if (!knob_.start(config_.knob_config, NULL, NULL)) {
             CARPLAY_LOG_WARN("daemon", "CarPlayDaemon: EvoKnob unavailable");
         }
+        knob_.setAppKeyCallback(&CarPlayDaemon::appKeyThunk, this);
         const bool touch_ok =
             config_.use_test_touch_udp
                 ? touch_.startUdpForTest(config_.test_touch_udp_port, kInputForward, NULL, NULL)
                 : touch_.start(kInputForward, NULL, NULL);
         if (!touch_ok) {
             CARPLAY_LOG_WARN("daemon", "CarPlayDaemon: EvoTouch unavailable");
+        }
+    }
+
+    if (config_.enable_video && config_.enable_input && config_.enable_volume_pill) {
+        EvoPillConfig pill_cfg;
+        pill_cfg.surface_id = kDefaultOverlaySurfaceId;
+        pill_cfg.layer_id = config_.video_config.layer_id;
+        pill_cfg.screen_w = display_width_;
+        pill_cfg.screen_h = display_height_;
+        pill_cfg.ilm_ctl_path = config_.video_config.ilm_ctl_path;
+        pill_cfg.compositor_conf_path = config_.video_config.compositor_conf_path;
+        if (!pill_.start(pill_cfg)) {
+            CARPLAY_LOG_WARN("daemon", "CarPlayDaemon: EvoPill worker unavailable (using dim/peek)");
         }
     }
 
@@ -523,6 +562,7 @@ void CarPlayDaemon::stop() {
 
     touch_.setOwned(false);
     knob_.setOwned(false);
+    knob_.setAppKeyCallback(NULL, NULL);
     touch_.stop();
     knob_.stop();
 
@@ -532,6 +572,8 @@ void CarPlayDaemon::stop() {
         delete input_bridge_;
         input_bridge_ = NULL;
     }
+
+    pill_.stop();
 
     connectivity_.setListener(NULL);
     connectivity_.stop();
@@ -650,6 +692,10 @@ void CarPlayDaemon::stepVisibility() {
         }
     }
 
+    if (!pic.shown) {
+        pill_.hide();
+    }
+
     if (input_bridge_ != NULL) {
         const bool owned = pic.shown && picture_up;
         input_bridge_->setPictureStarted(picture_started);
@@ -751,6 +797,7 @@ void CarPlayDaemon::handleControlCommand(const ControlCommand& cmd) {
         }
     } else if (cmd.verb == "call") {
         in_call_ = (cmd.arg != 0);
+        volume_state_.call(in_call_);
         if (input_bridge_ != NULL) {
             input_bridge_->setPhoneToIdrive(in_call_);
         } else {
@@ -957,19 +1004,24 @@ void CarPlayDaemon::onDeviceInfo(session::Session& /*session*/, const session::D
 }
 
 void CarPlayDaemon::onHostUiRequested(session::Session& /*session*/) {
+    CARPLAY_LOG_INFO("daemon", "CarPlay OEM icon tapped: returning to iDrive");
     focus_ = false;
     asking_ = false;
+    peek_.hardKey();
+    media_press_.cancel();
+    if (!config_.media_recall_file.empty()) {
+        removeFile(config_.media_recall_file);
+    }
+    if (!config_.app_key_file.empty()) {
+        removeFile(config_.app_key_file);
+    }
     stepVisibility();
 }
 
 void CarPlayDaemon::onCommand(session::Session& /*session*/,
-                              const std::string& type,
+                              const std::string& /*type*/,
                               const bplist::Value& /*params*/) {
-    if (type == "requestUI") {
-        focus_ = true;
-        asking_ = false;
-        stepVisibility();
-    }
+    // Note: "requestUI" is handled exclusively by onHostUiRequested() above.
 }
 
 // Visit 9b: Session close reasons and every RTSP request/response were dropped (empty default).
@@ -1095,15 +1147,47 @@ void CarPlayDaemon::onUiKey(CcsKey key, bool pressed, const char* name) {
     }
 }
 
+void CarPlayDaemon::appKeyThunk(CcsKey /*key*/, bool keep_carplay, const char* name, void* user) {
+    CarPlayDaemon* self = static_cast<CarPlayDaemon*>(user);
+    if (self == NULL || self->config_.app_key_file.empty()) {
+        return;
+    }
+    if (keep_carplay) {
+        writeAppKeyFile(self->config_.app_key_file.c_str(), name != NULL ? name : "KEY");
+    } else if (self->config_.menu_exits_to_idrive) {
+        removeFile(self->config_.app_key_file);
+    }
+}
+
 void CarPlayDaemon::onVolumeStep(unsigned /*steps*/, uint8_t /*direction*/) {
     const uint32_t now_ms = static_cast<uint32_t>(monotonicMillis());
-    if (peek_.volumeKey(now_ms, false)) {
+    volume_state_.volumeKey(now_ms);
+    if (peek_.volumeKey(now_ms, pill_.ready())) {
         stepVisibility();
     }
 }
 
-void CarPlayDaemon::onVolumeLevel(const VolumeLevel& /*level*/) {
-    peek_.volumeLevel(false);
+void CarPlayDaemon::onVolumeLevel(const VolumeLevel& level) {
+    const uint32_t now_ms = static_cast<uint32_t>(monotonicMillis());
+    const bool ready = pill_.ready();
+    const VolumeState::Shown s = volume_state_.level(level, now_ms);
+    if (s.show && peek_.volumeLevel(ready) && picture_shown_) {
+        pill_.show(s.level.value, s.level.min, s.level.max);
+        if (picture_opacity_ < 1.0f) {
+            stepVisibility();
+        }
+    }
+}
+
+void CarPlayDaemon::onAudioButton() {
+    const uint32_t now_ms = static_cast<uint32_t>(monotonicMillis());
+    const VolumeState::Shown s = volume_state_.audioButton(now_ms);
+    if (s.show && peek_.volumeLevel(pill_.ready()) && picture_shown_) {
+        pill_.show(s.level.value, s.level.min, s.level.max);
+        if (picture_opacity_ < 1.0f) {
+            stepVisibility();
+        }
+    }
 }
 
 void CarPlayDaemon::onConnectivityStateChanged(ConnectivityState /*old_state*/,

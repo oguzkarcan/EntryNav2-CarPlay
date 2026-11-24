@@ -255,3 +255,31 @@ library libssl required any handle=ssl_handle_
   symbol required SSL_write
   symbol required SSL_get_error
   symbol required SSL_shutdown
+
+library libwayland_client optional any handle=wl_lib_
+  source src/platform/evo_pill.cpp
+  source src/platform/compat_check.cpp
+  soname libwayland-client.so.0
+  symbol required wl_display_connect
+  symbol required wl_display_disconnect
+  symbol required wl_display_roundtrip
+  symbol required wl_display_dispatch
+  symbol required wl_display_flush
+  symbol required wl_display_get_fd
+  symbol required wl_proxy_marshal
+  symbol required wl_proxy_marshal_constructor
+  symbol required wl_proxy_add_listener
+  symbol required wl_proxy_destroy
+  symbol required wl_registry_interface
+  symbol required wl_compositor_interface
+  symbol required wl_surface_interface
+  symbol required wl_shm_interface
+  symbol required wl_shm_pool_interface
+  symbol required wl_buffer_interface
+
+library libivi_application optional any handle=ivi_lib_
+  source src/platform/evo_pill.cpp
+  source src/platform/compat_check.cpp
+  soname libivi-application.so.0
+  symbol required ivi_application_interface
+  symbol required ivi_surface_interface

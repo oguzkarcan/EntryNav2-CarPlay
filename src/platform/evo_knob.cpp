@@ -41,6 +41,20 @@ uint8_t hardKeyBit(CcsKey key) {
     }
 }
 
+bool classifyAppKey(CcsKey key, bool phone_idrive, bool& keep_carplay) {
+    if (key == kCcsKeyBack || key == kCcsKeyLeft || key == kCcsKeyMedia ||
+        key == kCcsKeyNav || (key == kCcsKeyCom && !phone_idrive)) {
+        keep_carplay = true;
+        return true;
+    }
+    if (key == kCcsKeyMenu || key == kCcsKeyMap || key == kCcsKeyOption ||
+        (key == kCcsKeyCom && phone_idrive)) {
+        keep_carplay = false;
+        return true;
+    }
+    return false;
+}
+
 int decodeMflButton(const VmostMsgView& m, uint16_t fkt) {
     if (m.fblock != kVolumeFblock || m.inst != kVolumeMflInstance || m.fkt != fkt ||
         m.op != kMostOpStatus || m.data == NULL || m.len < 1U) {
@@ -101,6 +115,15 @@ int decodeVolumeButton(const VmostMsgView& m, unsigned* steps, uint8_t* raw_dir)
         *raw_dir = static_cast<uint8_t>(raw);
     }
     return 1;
+}
+
+int decodeAudioButton(const VmostMsgView& m) {
+    if (m.fblock != kVolumeFblock || m.inst != kVolumeCsInstance ||
+        m.fkt != kAudioButtonFkt || m.op != kMostOpStatus ||
+        m.data == NULL || m.len < 1U) {
+        return 0;
+    }
+    return m.data[0] == 1U ? 1 : 0;
 }
 
 bool decodeVolumeLevel(const VmostMsgView& m, VolumeLevel& out) {
@@ -182,6 +205,11 @@ void EvoKnob::setHardKeyCallback(HardKeyCallback cb, void* user) {
     hard_key_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
 }
 
+void EvoKnob::setAppKeyCallback(AppKeyCallback cb, void* user) {
+    detail::EvoStateLock lock(state_sync_);
+    app_key_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
+}
+
 void EvoKnob::setVolumeCallback(VolumeCallback cb, void* user) {
     detail::EvoStateLock lock(state_sync_);
     vol_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
@@ -190,6 +218,11 @@ void EvoKnob::setVolumeCallback(VolumeCallback cb, void* user) {
 void EvoKnob::setVolumeLevelCallback(VolumeLevelCallback cb, void* user) {
     detail::EvoStateLock lock(state_sync_);
     level_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
+}
+
+void EvoKnob::setAudioButtonCallback(AudioButtonCallback cb, void* user) {
+    detail::EvoStateLock lock(state_sync_);
+    audio_btn_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
 }
 
 void EvoKnob::setQueryOlderImmediately(bool immediate) {
@@ -451,6 +484,24 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
             return;
         }
 
+        if (decodeAudioButton(m) == 1) {
+            AudioButtonCallback cb = NULL;
+            void* user = NULL;
+            uint64_t gen = 0U;
+            const detail::CallbackThreadId tid = detail::currentCallbackThreadId();
+            bool entered = false;
+            {
+                detail::EvoStateLock lock(state_sync_);
+                entered = audio_btn_slot_.tryEnterLocked(tid, cb, user, gen);
+            }
+            if (entered) {
+                cb(user);
+                detail::EvoStateLock lock(state_sync_);
+                audio_btn_slot_.exitLocked(tid, gen, state_sync_);
+            }
+            return;
+        }
+
         const int tel = decodeTelephoneButton(m);
         if (tel == 1 && !tel_down_) {
             tel_down_ = true;
@@ -582,6 +633,40 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
                                 ev,
                                 8);
     if (n <= 0) {
+        // Older CCS (E5.01, 0xC20) repeats status=2 while TILT_LEFT or BACK is held. Refresh
+        // the synchronous app-key marker so a long tilt/hold never ages past kAppKeyS and
+        // drops iDrive out of blank state 13, without emitting duplicate HID events.
+        if (m.inst == CcsDecoder::kCcsInstance && m.fkt == 0xC20U &&
+            m.op == kMostOpStatus && m.data != NULL && m.len >= 7U &&
+            m.data[2] != 0xFFU && m.data[3] == 2U) {
+            CcsKey held_key = kCcsKeyNone;
+            const char* held_name = NULL;
+            if (m.data[5] == 0x1DU && m.data[4] == 8U) {
+                held_key = kCcsKeyLeft;
+                held_name = "TILT_LEFT";
+            } else if (m.data[5] == 0x00U && (m.data[6] & kCcsBtnBack) != 0U) {
+                held_key = kCcsKeyBack;
+                held_name = "BACK";
+            }
+            if (held_key != kCcsKeyNone) {
+                const detail::CallbackThreadId tid = detail::currentCallbackThreadId();
+                AppKeyCallback acb = NULL;
+                void* auser = NULL;
+                uint64_t agen = 0U;
+                bool a_entered = false;
+                {
+                    detail::EvoStateLock lock(state_sync_);
+                    if (mode_ == kInputForward && owned_) {
+                        a_entered = app_key_slot_.tryEnterLocked(tid, acb, auser, agen);
+                    }
+                }
+                if (a_entered) {
+                    acb(held_key, true, held_name, auser);
+                    detail::EvoStateLock lock(state_sync_);
+                    app_key_slot_.exitLocked(tid, agen, state_sync_);
+                }
+            }
+        }
         return;
     }
 
@@ -635,6 +720,26 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
 
         if (ev[i].kind != CcsEvent::kKey) {
             continue;
+        }
+
+        if (ev[i].down) {
+            AppKeyCallback acb = NULL;
+            void* auser = NULL;
+            uint64_t agen = 0U;
+            bool a_entered = false;
+            bool keep_carplay = false;
+            {
+                detail::EvoStateLock lock(state_sync_);
+                if (mode_ == kInputForward && owned_ &&
+                    classifyAppKey(ev[i].key, phone_to_idrive_, keep_carplay)) {
+                    a_entered = app_key_slot_.tryEnterLocked(tid, acb, auser, agen);
+                }
+            }
+            if (a_entered) {
+                acb(ev[i].key, keep_carplay, ev[i].name, auser);
+                detail::EvoStateLock lock(state_sync_);
+                app_key_slot_.exitLocked(tid, agen, state_sync_);
+            }
         }
 
         const uint8_t hbit = hardKeyBit(ev[i].key);
@@ -832,6 +937,13 @@ void EvoKnob::run() {
                 buildVmostGet(vm, kVolumeFblock, vol_inst[i], vol_fkt[i], dummy);
                 if (vmost_.send(&vm) == 0) {
                     ++gets_;
+                }
+                if (vol_inst[i] == kVolumeCsInstance) {
+                    VmostMsgOut am;
+                    buildVmostGet(am, kVolumeFblock, kVolumeCsInstance, kAudioButtonFkt, dummy);
+                    if (vmost_.send(&am) == 0) {
+                        ++gets_;
+                    }
                 }
                 if (vol_inst[i] == kVolumeMflInstance) {
                     VmostMsgOut tm;

@@ -212,6 +212,7 @@ static const uint8_t kVolumeFblock = 0x15U;
 static const uint8_t kVolumeCsInstance = 0x0CU;
 static const uint8_t kVolumeMflInstance = 0x02U;
 static const uint16_t kVolumeCsFkt = 0xC01U;
+static const uint16_t kAudioButtonFkt = 0xC04U;
 static const uint16_t kVolumeMflFkt = 0x401U;
 static const uint16_t kMflTelephoneFkt = 0x400U;
 static const uint16_t kMflPttFkt = 0x512U;
@@ -234,6 +235,10 @@ int decodePttButton(const VmostMsgView& m);
 /// Decodes volume steps from CECenterStack (15.0C.C01) or MFL (15.02.401).
 /// Returns 1 when a valid step is present (AudioVolume 1 or 2), 0 otherwise.
 int decodeVolumeButton(const VmostMsgView& m, unsigned* steps, uint8_t* raw_dir = NULL);
+
+/// Decodes center-console audio knob press / mute toggle (CECenterStack 15.0C.C04).
+/// Returns 1 when pressed (data[0] == 1), 0 otherwise.
+int decodeAudioButton(const VmostMsgView& m);
 
 struct VolumeLevel {
     unsigned value;
@@ -264,8 +269,15 @@ public:
     typedef void (*Zbe3Callback)(const hid::Zbe3Event& hw, void* user);
     typedef void (*MflButtonCallback)(bool pressed, void* user);
     typedef void (*HardKeyCallback)(CcsKey key, bool pressed, const char* name, void* user);
+    /// Synchronous callback invoked on the vMOST receive thread as soon as an app-keeping
+    /// key (`keep_carplay == true`: BACK, TILT_LEFT, MEDIA, NAV, COM outside call, or held
+    /// BACK/TILT_LEFT repeat) or a leave key (`keep_carplay == false`: MENU, MAP, OPTION,
+    /// COM during call) arrives while owned. Allows writing/removing `kAppKeyFile` before
+    /// HmiMain3D finishes processing the same vMOST message.
+    typedef void (*AppKeyCallback)(CcsKey key, bool keep_carplay, const char* name, void* user);
     typedef void (*VolumeCallback)(unsigned steps, uint8_t direction, void* user);
     typedef void (*VolumeLevelCallback)(const VolumeLevel& level, void* user);
+    typedef void (*AudioButtonCallback)(void* user);
 
     EvoKnob();
     ~EvoKnob();
@@ -275,8 +287,10 @@ public:
     void setMflTelephoneCallback(MflButtonCallback cb, void* user);
     void setMflPttCallback(MflButtonCallback cb, void* user);
     void setHardKeyCallback(HardKeyCallback cb, void* user);
+    void setAppKeyCallback(AppKeyCallback cb, void* user);
     void setVolumeCallback(VolumeCallback cb, void* user);
     void setVolumeLevelCallback(VolumeLevelCallback cb, void* user);
+    void setAudioButtonCallback(AudioButtonCallback cb, void* user);
 
     void setQueryOlderImmediately(bool immediate);
     void setApiOverride(const VmostApi* api);
@@ -325,8 +339,10 @@ private:
     detail::EvoCallbackSlot<MflButtonCallback> mfl_tel_slot_;
     detail::EvoCallbackSlot<MflButtonCallback> mfl_ptt_slot_;
     detail::EvoCallbackSlot<HardKeyCallback> hard_key_slot_;
+    detail::EvoCallbackSlot<AppKeyCallback> app_key_slot_;
     detail::EvoCallbackSlot<VolumeCallback> vol_slot_;
     detail::EvoCallbackSlot<VolumeLevelCallback> level_slot_;
+    detail::EvoCallbackSlot<AudioButtonCallback> audio_btn_slot_;
 
     mutable detail::EvoStateSync state_sync_;
     bool running_;

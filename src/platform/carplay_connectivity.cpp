@@ -295,6 +295,7 @@ CarPlayConnectivity::CarPlayConnectivity(Reactor& reactor, pairing::RandomSource
       pending_wired_start_session_(false),
       wired_bridge_busy_(false),
       wired_gave_up_(false),
+      wired_permanent_giveup_(false),
       wired_trust_prompt_active_(false),
       wired_backoff_(),
       wired_bus_backoff_(),
@@ -482,6 +483,7 @@ bool CarPlayConnectivity::start(SessionServer& server,
     wired_bridge_busy_ = false;
     handleUsbTrustPromptChanged(false);
     wired_gave_up_ = false;
+    wired_permanent_giveup_ = false;
     wired_short_sessions_ = 0U;
     wired_session_started_ms_ = -1;
     wired_trust_prompt_active_ = false;
@@ -794,9 +796,11 @@ void CarPlayConnectivity::startReattachWatch() {
         return;
     }
     wired_teardown_sig_ = probe->appleDeviceSignature();
-    wired_reattach_timer_ = reactor_.startTimer(config_.wired_fast_reattach_poll_ms,
-                                                config_.wired_fast_reattach_poll_ms,
-                                                &timer_handler_);
+    const int64_t poll_ms =
+        wired_gave_up_
+            ? (config_.wired_fast_reattach_poll_ms < 1000 ? 1000 : config_.wired_fast_reattach_poll_ms)
+            : config_.wired_fast_reattach_poll_ms;
+    wired_reattach_timer_ = reactor_.startTimer(poll_ms, poll_ms, &timer_handler_);
 }
 
 void CarPlayConnectivity::stopReattachWatch() {
@@ -807,7 +811,9 @@ void CarPlayConnectivity::stopReattachWatch() {
 }
 
 void CarPlayConnectivity::onReattachPoll() {
-    if (wired_retry_timer_ == Reactor::kNoTimer || active_mode_ != kActiveNone || wired_gave_up_) {
+    const bool watching_after_giveup = wired_gave_up_ && !wired_permanent_giveup_;
+    if (active_mode_ != kActiveNone ||
+        (!watching_after_giveup && wired_retry_timer_ == Reactor::kNoTimer)) {
         stopReattachWatch();
         return;
     }
@@ -830,13 +836,26 @@ void CarPlayConnectivity::onReattachPoll() {
         return;  // rate limit: retried on a later poll (or by the backoff timer)
     }
     ++wired_fast_reattaches_;
-    CARPLAY_LOG_INFO(kTag,
-                     "wired fast re-attach: new Apple USB device %s (was %s); retrying now "
-                     "instead of waiting for the backoff timer",
-                     sig.c_str(), wired_teardown_sig_.empty() ? "none" : wired_teardown_sig_.c_str());
+    if (watching_after_giveup) {
+        CARPLAY_LOG_INFO(kTag,
+                         "wired recovery: new Apple USB device %s after give-up (was %s); "
+                         "resetting retry budget and reconnecting",
+                         sig.c_str(), wired_teardown_sig_.empty() ? "none" : wired_teardown_sig_.c_str());
+        wired_gave_up_ = false;
+        wired_backoff_.reset();
+        wired_bus_backoff_.reset();
+        wired_short_sessions_ = 0U;
+    } else {
+        CARPLAY_LOG_INFO(kTag,
+                         "wired fast re-attach: new Apple USB device %s (was %s); retrying now "
+                         "instead of waiting for the backoff timer",
+                         sig.c_str(), wired_teardown_sig_.empty() ? "none" : wired_teardown_sig_.c_str());
+    }
     wired_teardown_sig_ = sig;
-    reactor_.cancelTimer(wired_retry_timer_);
-    wired_retry_timer_ = Reactor::kNoTimer;
+    if (wired_retry_timer_ != Reactor::kNoTimer) {
+        reactor_.cancelTimer(wired_retry_timer_);
+        wired_retry_timer_ = Reactor::kNoTimer;
+    }
     ensureWiredRestartIfEnabled();
 }
 
@@ -955,6 +974,7 @@ void CarPlayConnectivity::stop() {
     wired_bridge_busy_ = false;
     handleUsbTrustPromptChanged(false);
     wired_gave_up_ = false;
+    wired_permanent_giveup_ = false;
     wired_short_sessions_ = 0U;
     wired_session_started_ms_ = -1;
     wired_trust_prompt_active_ = false;
@@ -1599,6 +1619,7 @@ void CarPlayConnectivity::handleUsbBridgeError(const std::string& reason) {
     }
     if (reason.find("Lockdown crypto unavailable") != std::string::npos) {
         wired_gave_up_ = true;
+        wired_permanent_giveup_ = true;
         teardownWiredSession("USB bridge error: " + reason, true, false);
         return;
     }
@@ -1833,8 +1854,13 @@ void CarPlayConnectivity::teardownWiredSession(const std::string& reason,
         wired_firewall_->requestClose("wired USB gave up", 0);
     }
     if (wired_gave_up_) {
-        // Path A: the wired side will not retry, so BMW MediaPlayer gets the iPhone back.
+        // Path A: the wired side will not retry on the current USB instance, so BMW MediaPlayer
+        // gets the iPhone back. Keep a low-rate sysfs presence watch (unless permanently
+        // disabled by missing host crypto) so unplug/replug or unlocking recovers automatically.
         usb_own_.release("wired USB gave up", true);
+        if (started_ && !stopping_ && config_.enable_wired && !wired_permanent_giveup_) {
+            startReattachWatch();
+        }
     }
 
     wired_ncm_ready_ = false;

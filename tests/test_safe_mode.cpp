@@ -564,6 +564,60 @@ TEST_CASE(parsesWiredCurrentAndFastReattachKeys) {
     removeTempDir(dir);
 }
 
+TEST_CASE(parsesVolumePillAndOemIconKeys) {
+    const std::string dir = makeTempDir("safe_mode_alpha12");
+    const std::string conf = plat::joinPath(dir, "carplay.conf");
+    {
+        plat::DaemonFileConfig f;
+        CHECK(f.volume_pill);
+        CHECK(f.oem_icon_visible);
+        CHECK(f.oem_icon.empty());
+        CHECK(f.oem_label.empty());
+        plat::CarPlayDaemonConfig d;
+        plat::applyDaemonFileConfig(f, d);
+        CHECK(d.enable_volume_pill);
+        CHECK(d.oem_icon_visible);
+        CHECK(d.oem_icon_path.empty());
+        CHECK(d.oem_label.empty());
+    }
+    {
+        const std::string txt =
+            "volume_pill=0\n"
+            "oem_icon_visible=0\n"
+            "oem_icon=/var/local/data/CarPlay/oem_icon.png\n"
+            "oem_label=MINI\n";
+        REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(txt.data()), txt.size()));
+        plat::DaemonFileConfig f;
+        std::string e;
+        REQUIRE(plat::loadDaemonConfigFile(conf, f, e));
+        CHECK(!f.volume_pill);
+        CHECK(!f.oem_icon_visible);
+        CHECK_EQ(std::string("/var/local/data/CarPlay/oem_icon.png"), f.oem_icon);
+        CHECK_EQ(std::string("MINI"), f.oem_label);
+        plat::CarPlayDaemonConfig d;
+        plat::applyDaemonFileConfig(f, d);
+        CHECK(!d.enable_volume_pill);
+        CHECK(!d.oem_icon_visible);
+        CHECK_EQ(std::string("/var/local/data/CarPlay/oem_icon.png"), d.oem_icon_path);
+        CHECK_EQ(std::string("MINI"), d.oem_label);
+    }
+    const char* bad[] = {
+        "volume_pill=2\n",
+        "oem_icon_visible=maybe\n",
+        "oem_icon=relative/icon.png\n",
+        "oem_icon=/tmp/../etc/passwd\n",
+        "oem_label=012345678901234567890123456789012\n"
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        const std::string b = bad[i];
+        REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(b.data()), b.size()));
+        plat::DaemonFileConfig f;
+        std::string e;
+        CHECK(!plat::loadDaemonConfigFile(conf, f, e));
+    }
+    removeTempDir(dir);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

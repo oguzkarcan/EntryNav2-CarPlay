@@ -48,6 +48,7 @@ void EvoInputBridge::attach(EvoKnob* knob, EvoTouch* touch) {
         knob_->setHardKeyCallback(&EvoInputBridge::hardKeyThunk, this);
         knob_->setVolumeCallback(&EvoInputBridge::volStepThunk, this);
         knob_->setVolumeLevelCallback(&EvoInputBridge::volLevelThunk, this);
+        knob_->setAudioButtonCallback(&EvoInputBridge::audioBtnThunk, this);
     }
     if (touch_ != NULL) {
         if (config_.display_width > 0 && config_.display_height > 0) {
@@ -68,6 +69,7 @@ void EvoInputBridge::detach() {
         knob_->setHardKeyCallback(NULL, NULL);
         knob_->setVolumeCallback(NULL, NULL);
         knob_->setVolumeLevelCallback(NULL, NULL);
+        knob_->setAudioButtonCallback(NULL, NULL);
         knob_ = NULL;
     }
     if (touch_ != NULL) {
@@ -208,6 +210,11 @@ void EvoInputBridge::drainQueue() {
                     listener_->onVolumeLevel(it.vol_level);
                 }
                 break;
+            case QueuedItem::kAudioButton:
+                if (listener_ != NULL) {
+                    listener_->onAudioButton();
+                }
+                break;
         }
     }
 }
@@ -261,6 +268,12 @@ bool EvoInputBridge::submitVolumeLevel(const VolumeLevel& level) {
     QueuedItem it;
     it.type = QueuedItem::kVolumeLevel;
     it.vol_level = level;
+    return enqueue(it);
+}
+
+bool EvoInputBridge::submitAudioButton() {
+    QueuedItem it;
+    it.type = QueuedItem::kAudioButton;
     return enqueue(it);
 }
 
@@ -416,6 +429,10 @@ void EvoInputBridge::volStepThunk(unsigned steps, uint8_t dir, void* user) {
 
 void EvoInputBridge::volLevelThunk(const VolumeLevel& level, void* user) {
     static_cast<EvoInputBridge*>(user)->submitVolumeLevel(level);
+}
+
+void EvoInputBridge::audioBtnThunk(void* user) {
+    static_cast<EvoInputBridge*>(user)->submitAudioButton();
 }
 
 }  // namespace platform

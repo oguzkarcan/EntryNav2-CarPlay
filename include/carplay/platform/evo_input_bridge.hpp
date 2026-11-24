@@ -54,6 +54,7 @@ public:
     virtual void onUiKey(CcsKey /*key*/, bool /*pressed*/, const char* /*name*/) {}
     virtual void onVolumeStep(unsigned /*steps*/, uint8_t /*direction*/) {}
     virtual void onVolumeLevel(const VolumeLevel& /*level*/) {}
+    virtual void onAudioButton() {}
 };
 
 class EvoInputBridge {
@@ -81,6 +82,7 @@ public:
     bool submitHardKey(CcsKey key, bool pressed, const char* name);
     bool submitVolumeStep(unsigned steps, uint8_t direction);
     bool submitVolumeLevel(const VolumeLevel& level);
+    bool submitAudioButton();
 
     // Reactor-thread direct handlers.
     void handleTouch(const TouchEventOut& ev);
@@ -111,7 +113,8 @@ private:
             kMflPtt = 3,
             kHardKey = 4,
             kVolumeStep = 5,
-            kVolumeLevel = 6
+            kVolumeLevel = 6,
+            kAudioButton = 7
         };
         Type type;
         TouchEventOut touch;
@@ -140,6 +143,7 @@ private:
     static void hardKeyThunk(CcsKey key, bool pressed, const char* name, void* user);
     static void volStepThunk(unsigned steps, uint8_t dir, void* user);
     static void volLevelThunk(const VolumeLevel& level, void* user);
+    static void audioBtnThunk(void* user);
 
     bool enqueue(const QueuedItem& item);
     void drainQueue();

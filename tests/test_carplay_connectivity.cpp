@@ -2000,6 +2000,109 @@ TEST_CASE(wiredShortSessionLoopGivesUp) {
     server.stop();
 }
 
+TEST_CASE(wiredGiveUpRecoversOnPhysicalReplug) {
+    struct FakePresence : public plat::UsbPresenceProbe {
+        std::string sig;
+        virtual std::string appleDeviceSignature() { return sig; }
+    } probe;
+    probe.sig = "3:12";
+
+    g_fake_now_ns = 300000000000LL;
+    plat::Reactor reactor(&fakeClockNs);
+    REQUIRE(reactor.init());
+    plat::OsRandomSource rng;
+    pairing::Identity id;
+    REQUIRE(pairing::generateIdentity(rng, id));
+    pairing::InMemoryPairingStore store;
+    info::AirPlayConfig ap_cfg = info::bmwEntryNav2_800x480(false);
+    NoopSessionListener sl;
+    NoopMediaHandler mh;
+    plat::SessionServerConfig scfg;
+    scfg.control_port = 0U;
+    plat::SessionServer server(reactor, ap_cfg, id, store, rng, sl, mh, NULL, scfg);
+    REQUIRE(server.start(plat::Address::ipv4Loopback(0U)));
+
+    plat::CarPlayConnectivity conn(reactor, rng);
+    ReadyBulkUsbHost fake_usb;
+    FakeGateTapPort fake_tap;
+    conn.setUsbHostForTest(&fake_usb);
+    conn.setTapPortForTest(&fake_tap);
+    conn.setUsbPresenceProbeForTest(&probe);
+
+    plat::CarPlayConnectivityConfig ccfg;
+    ccfg.enable_wired = true;
+    ccfg.iap2_tick_interval_ms = 0;
+    ccfg.wired_failure_retry_ms = 500;
+    ccfg.wired_failure_retry_max_ms = 500;
+    ccfg.wired_max_short_sessions = 2U;
+    ccfg.wired_fast_reattach = true;
+    ccfg.wired_fast_reattach_poll_ms = 250;
+    ccfg.wired_fast_reattach_min_interval_ms = 500;
+    REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+
+    carplay::usb::ConfigurationDescriptor cfg;
+    cfg.configuration_value = 1U;
+    carplay::usb::InterfaceDescriptor iface;
+    iface.number = 2U;
+    iface.interface_class = carplay::usb::kAppleIap2Class;
+    iface.interface_subclass = carplay::usb::kAppleIap2SubClass;
+    iface.interface_protocol = carplay::usb::kAppleIap2Protocol;
+    carplay::usb::EndpointDescriptor ep_in;
+    ep_in.address = 0x81U;
+    ep_in.attributes = carplay::usb::kEpTypeBulk;
+    ep_in.max_packet_size = 512U;
+    carplay::usb::EndpointDescriptor ep_out;
+    ep_out.address = 0x01U;
+    ep_out.attributes = carplay::usb::kEpTypeBulk;
+    ep_out.max_packet_size = 512U;
+    iface.endpoints.push_back(ep_in);
+    iface.endpoints.push_back(ep_out);
+    cfg.interfaces.push_back(iface);
+    const std::vector<carplay::usb::ConfigurationDescriptor> cfgs(1U, cfg);
+
+    for (int round = 1; round <= 2; ++round) {
+        REQUIRE(conn.usbBridge() != NULL);
+        const_cast<plat::UsbCarPlayBridge*>(conn.usbBridge())->onUsbDeviceArrived(
+            plat::UsbDeviceInfo(), carplay::usb::DeviceDescriptor(), cfgs);
+        conn.onAirPlaySessionStarted();
+        g_fake_now_ns += 200LL * 1000000LL;
+        conn.onAirPlaySessionEnded();
+        if (round < 2) {
+            for (int i = 0; i < 60; ++i) {
+                g_fake_now_ns += 10LL * 1000000LL;
+                reactor.runOnce(0);
+            }
+        }
+    }
+    REQUIRE(conn.wiredGaveUp());
+
+    // Same USB device still attached: must stay in give-up.
+    for (int i = 0; i < 150; ++i) {
+        g_fake_now_ns += 10LL * 1000000LL;
+        reactor.runOnce(0);
+    }
+    CHECK(conn.wiredGaveUp());
+
+    // Unplug then replug (new devnum 3:19): must clear wiredGaveUp() and restart bridge!
+    probe.sig.clear();
+    for (int i = 0; i < 120; ++i) {
+        g_fake_now_ns += 10LL * 1000000LL;
+        reactor.runOnce(0);
+    }
+    CHECK(conn.wiredGaveUp());
+
+    probe.sig = "3:19";
+    for (int i = 0; i < 150; ++i) {
+        g_fake_now_ns += 10LL * 1000000LL;
+        reactor.runOnce(0);
+    }
+    CHECK(!conn.wiredGaveUp());
+    CHECK(conn.usbBridge() != NULL && conn.usbBridge()->state() != plat::kBridgeStopped);
+
+    conn.stop();
+    server.stop();
+}
+
 }  // namespace
 
 int main() {

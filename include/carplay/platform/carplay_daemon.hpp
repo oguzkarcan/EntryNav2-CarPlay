@@ -32,10 +32,12 @@
 #include "carplay/platform/evo_input_bridge.hpp"
 #include "carplay/platform/evo_knob.hpp"
 #include "carplay/platform/evo_mic.hpp"
+#include "carplay/platform/evo_pill.hpp"
 #include "carplay/platform/evo_touch.hpp"
 #include "carplay/platform/evo_video.hpp"
 #include "carplay/platform/media_engine.hpp"
 #include "carplay/platform/mfi_i2c.hpp"
+#include "carplay/platform/oem_icon.hpp"
 #include "carplay/platform/os_random.hpp"
 #include "carplay/platform/pairing_storage.hpp"
 #include "carplay/platform/peek_timing.hpp"
@@ -43,6 +45,7 @@
 #include "carplay/platform/service_contract.hpp"
 #include "carplay/platform/session_server.hpp"
 #include "carplay/platform/thread.hpp"
+#include "carplay/platform/volume_state.hpp"
 
 namespace carplay {
 namespace platform {
@@ -66,6 +69,13 @@ struct CarPlayDaemonConfig {
     bool enable_audio;
     bool enable_input;
     bool enable_control;
+    /// alpha.12 (conf `volume_pill`, default 1): Wayland/IVI volume pill overlay on
+    /// surface 0x7ec00002 above CarPlay video. Falls back to PeekTiming dim when unavailable.
+    bool enable_volume_pill;
+    /// alpha.12: OEM ("Return to Car") icon advertised in AirPlay `/info`.
+    bool oem_icon_visible;
+    std::string oem_icon_path;
+    std::string oem_label;
     /// Safe defaults: both wireless and wired transports are disabled by default so `carplayd`
     /// never borrows ALPS SPP slot 5, toggles car-native Wi-Fi AP, or touches Apple USB devices
     /// alongside BMW MediaPlayer/CARPLAY unless explicitly enabled (or passed --wireless / --wired).
@@ -121,6 +131,10 @@ struct CarPlayDaemonConfig {
           enable_audio(true),
           enable_input(true),
           enable_control(true),
+          enable_volume_pill(true),
+          oem_icon_visible(true),
+          oem_icon_path(),
+          oem_label(),
           enable_wireless(false),
           enable_wired(false),
           query_display_from_ilm(true),
@@ -210,6 +224,8 @@ public:
     EvoMic& mic() { return mic_; }
     EvoKnob& knob() { return knob_; }
     EvoTouch& touch() { return touch_; }
+    EvoPill& pill() { return pill_; }
+    const VolumeState& volumeState() const { return volume_state_; }
     EvoControl& control() { return control_; }
     EvoInputBridge* inputBridge() { return input_bridge_; }
     SessionServer* server() { return server_; }
@@ -276,6 +292,7 @@ public:
     virtual void onUiKey(CcsKey key, bool pressed, const char* name);
     virtual void onVolumeStep(unsigned steps, uint8_t direction);
     virtual void onVolumeLevel(const VolumeLevel& level);
+    virtual void onAudioButton();
 
     // ---- CarPlayConnectivityListener (Reactor thread) ----
     virtual void onConnectivityStateChanged(ConnectivityState old_state,
@@ -290,6 +307,7 @@ private:
 
     static void controlThunk(const ControlCommand& cmd, void* user);
     static void onPostedCommands(void* ctx);
+    static void appKeyThunk(CcsKey key, bool keep_carplay, const char* name, void* user);
 
     void drainControlQueue();
     void applyDayNight(int val);
@@ -329,6 +347,8 @@ private:
 
     EvoControl control_;
     PeekTiming peek_;
+    VolumeState volume_state_;
+    EvoPill pill_;
     MediaDoublePress media_press_;
 
     Mutex cmd_mu_;

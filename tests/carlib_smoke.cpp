@@ -743,6 +743,41 @@ TEST_CASE(smokeSysrootGraphicsAndIlm) {
     }
     dlclose(gles);
     dlclose(egl);
+
+    // Wayland + IVI application libraries used by EvoPill (volume pill overlay).
+    (void)dlerror();
+    void* wl = dlopen("libwayland-client.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (wl == NULL) {
+        std::fprintf(stderr, "  dlopen(libwayland-client.so.0) failed: %s\n", dlerror());
+    }
+    REQUIRE(wl != NULL);
+    CHECK(hasSym(wl, "wl_display_connect"));
+    CHECK(hasSym(wl, "wl_display_disconnect"));
+    CHECK(hasSym(wl, "wl_display_roundtrip"));
+    CHECK(hasSym(wl, "wl_display_dispatch"));
+    CHECK(hasSym(wl, "wl_display_flush"));
+    CHECK(hasSym(wl, "wl_display_get_fd"));
+    CHECK(hasSym(wl, "wl_proxy_marshal"));
+    CHECK(hasSym(wl, "wl_proxy_marshal_constructor"));
+    CHECK(hasSym(wl, "wl_proxy_add_listener"));
+    CHECK(hasSym(wl, "wl_proxy_destroy"));
+    CHECK(hasSym(wl, "wl_registry_interface"));
+    CHECK(hasSym(wl, "wl_compositor_interface"));
+    CHECK(hasSym(wl, "wl_surface_interface"));
+    CHECK(hasSym(wl, "wl_shm_interface"));
+    CHECK(hasSym(wl, "wl_shm_pool_interface"));
+    CHECK(hasSym(wl, "wl_buffer_interface"));
+
+    void* ivi = dlopen("libivi-application.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (ivi == NULL) {
+        std::fprintf(stderr, "  dlopen(libivi-application.so.0) failed: %s\n", dlerror());
+    }
+    REQUIRE(ivi != NULL);
+    CHECK(hasSym(ivi, "ivi_application_interface"));
+    CHECK(hasSym(ivi, "ivi_surface_interface"));
+    std::printf("    Wayland/IVI: libwayland-client.so.0 (16/16) + libivi-application.so.0 (2/2) OK\n");
+    dlclose(ivi);
+    dlclose(wl);
 #endif
 }
 

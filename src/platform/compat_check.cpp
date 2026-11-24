@@ -110,6 +110,32 @@ static const char* const kLibDnsSdOptSyms[] = {"DNSServiceUpdateRecord"};
 
 static const char* const kLibBluetoothSonames[] = {"libbluetooth.so.3", "libbluetooth.so"};
 
+static const char* const kLibWaylandClientSonames[] = {"libwayland-client.so.0"};
+static const char* const kLibWaylandClientSyms[] = {
+    "wl_display_connect",
+    "wl_display_disconnect",
+    "wl_display_roundtrip",
+    "wl_display_dispatch",
+    "wl_display_flush",
+    "wl_display_get_fd",
+    "wl_proxy_marshal",
+    "wl_proxy_marshal_constructor",
+    "wl_proxy_add_listener",
+    "wl_proxy_destroy",
+    "wl_registry_interface",
+    "wl_compositor_interface",
+    "wl_surface_interface",
+    "wl_shm_interface",
+    "wl_shm_pool_interface",
+    "wl_buffer_interface"
+};
+
+static const char* const kLibIviApplicationSonames[] = {"libivi-application.so.0"};
+static const char* const kLibIviApplicationSyms[] = {
+    "ivi_application_interface",
+    "ivi_surface_interface"
+};
+
 static const char* const kLibDbusSonames[] = {"libdbus-1.so.3", "libdbus-1.so"};
 static const char* const kLibDbusSyms[] = {
     "dbus_threads_init_default",
@@ -196,7 +222,11 @@ static const CompatLibGroupSpec kRuntimeLibGroups[] = {
     {"libdbus", true, kLibDbusSonames, ARRAY_LEN(kLibDbusSonames),
      kLibDbusSyms, ARRAY_LEN(kLibDbusSyms), NULL, 0U},
     {"libbluetooth", false, kLibBluetoothSonames, ARRAY_LEN(kLibBluetoothSonames),
-     NULL, 0U, NULL, 0U}
+     NULL, 0U, NULL, 0U},
+    {"libwayland_client", false, kLibWaylandClientSonames, ARRAY_LEN(kLibWaylandClientSonames),
+     kLibWaylandClientSyms, ARRAY_LEN(kLibWaylandClientSyms), NULL, 0U},
+    {"libivi_application", false, kLibIviApplicationSonames, ARRAY_LEN(kLibIviApplicationSonames),
+     kLibIviApplicationSyms, ARRAY_LEN(kLibIviApplicationSyms), NULL, 0U}
 };
 
 CompatLineLevel mapAlpsCompatLevel(CompatStatusLevel lvl) {

@@ -766,14 +766,15 @@ TEST_CASE(compatUsbOwnIsolationRuleStates) {
 TEST_CASE(compatRuntimeLibGroupTableCoversManifest) {
     size_t n = 0U;
     const plat::CompatLibGroupSpec* groups = plat::compatRuntimeLibGroups(n);
-    CHECK_EQ(8U, n);
+    CHECK_EQ(10U, n);
     size_t total_req_syms = 0U;
     for (size_t i = 0; i < n; ++i) {
         CHECK(groups[i].soname_count > 0U);
         total_req_syms += groups[i].required_symbol_count;
     }
-    // 10 (asound) + 14 (xsvideo) + 2 (drm) + 6 (drm_omap) + 7 (vmost) + 4 (dns_sd) + 40 (dbus) = 83
-    CHECK_EQ(83U, total_req_syms);
+    // 10 (asound) + 14 (xsvideo) + 2 (drm) + 6 (drm_omap) + 7 (vmost) + 4 (dns_sd) + 40 (dbus)
+    // + 16 (wayland-client) + 2 (ivi-application) = 101
+    CHECK_EQ(101U, total_req_syms);
 }
 
 TEST_CASE(compatDaemonBinaryCliSmoke) {

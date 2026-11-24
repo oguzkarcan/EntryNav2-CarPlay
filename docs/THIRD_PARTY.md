@@ -21,11 +21,11 @@ This document records the provenance and licensing of every file in `EntryNav2-C
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | DiPlay (derived only) | `GPL-3.0` | 19 | 18 | 6 | 0 | **43** |
 | DiPlay + EntryNav2-Android-Auto 0.12.0 (dual-derived) | `GPL-3.0` + `PolyForm-Noncommercial-1.0.0` | 2 | 2 | 0 | 0 | **4** |
-| EntryNav2-Android-Auto 0.12.0 / 0.13.0-rc.6 (derived only) | `PolyForm-Noncommercial-1.0.0` | 9 | 9 | 1 | 0 | **19** |
+| EntryNav2-Android-Auto 0.12.0 / 0.13.0-rc.6 (derived only) | `PolyForm-Noncommercial-1.0.0` | 12 | 10 | 2 | 0 | **24** |
 | Monocypher (vendored) | `BSD-2-Clause OR CC0-1.0` | 2 | 2 | 0 | 1 | **5** |
-| **Total** | | **32** | **31** | **7** | **1** | **71** |
+| **Total** | | **35** | **32** | **8** | **1** | **76** |
 
-*(Note: Total derived files = 66 across `include/`, `src/`, and `tests/`; total third-party/derived files including vendored Monocypher = 71.)*
+*(Note: Total derived files = 71 across `include/`, `src/`, and `tests/`; total third-party/derived files including vendored Monocypher = 76.)*
 
 ---
 
@@ -113,6 +113,11 @@ Required Notice: `Copyright (c) 2026 Jiraiya43 - EntryNav2 (EntryEvo) Android Au
 | `tests/test_evo_wlan.cpp` | `tests/test_wifi_link.cpp` (`0.12.0` / `0.13.0-rc.6`), `platform/evo_wlan` tests | `PolyForm-Noncommercial-1.0.0` |
 | `include/carplay/platform/spp_snapshot.hpp` | `platform/evo_spp_snapshot.hpp`, `platform/evo_spp_snapshot.cpp`, `platform/spp_baseline.hpp`, `platform/alps_spp_codec.cpp` | `PolyForm-Noncommercial-1.0.0` |
 | `src/platform/spp_snapshot.cpp` | `platform/evo_spp_snapshot.cpp`, `platform/spp_baseline.hpp`, `platform/alps_spp_codec.cpp` | `PolyForm-Noncommercial-1.0.0` |
+| `include/carplay/platform/evo_pill.hpp` | `platform/evo_pill.hpp` (`0.13.0-rc.6` Wayland/IVI volume pill worker) | `PolyForm-Noncommercial-1.0.0` |
+| `src/platform/evo_pill.cpp` | `platform/evo_pill.cpp` (`0.13.0-rc.6` Wayland/IVI volume pill worker) | `PolyForm-Noncommercial-1.0.0` |
+| `include/carplay/platform/volume_pill.hpp` | `platform/volume_pill.hpp` (`0.13.0-rc.6` software SDF ARGB8888 volume pill renderer) | `PolyForm-Noncommercial-1.0.0` |
+| `include/carplay/platform/volume_state.hpp` | `platform/volume_state.hpp` (`0.13.0-rc.6` AudioMaster/call/mute volume pill state machine) | `PolyForm-Noncommercial-1.0.0` |
+| `tests/test_volume_pill.cpp` | `tests/test_volume_state.cpp`, `tests/test_volume_pill.cpp` (`0.13.0-rc.6` volume pill & state tests) | `PolyForm-Noncommercial-1.0.0` |
 | `include/carplay/platform/wifi_link.hpp` | `platform/wifi_link.hpp` (`0.12.0` / `0.13.0-rc.6` `AppsSlot` probe) | `PolyForm-Noncommercial-1.0.0` |
 | `src/platform/wifi_link.cpp` | `platform/wifi_link.cpp` (`0.12.0` / `0.13.0-rc.6` WL18xx & `AppsSlot` fixes) | `PolyForm-Noncommercial-1.0.0` |
 

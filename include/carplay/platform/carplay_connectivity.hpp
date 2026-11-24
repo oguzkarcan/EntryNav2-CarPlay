@@ -574,6 +574,7 @@ private:
     bool pending_wired_start_session_;
     bool wired_bridge_busy_;
     bool wired_gave_up_;
+    bool wired_permanent_giveup_;
     bool wired_trust_prompt_active_;
     WiredRetryBackoff wired_backoff_;
     WiredRetryBackoff wired_bus_backoff_;

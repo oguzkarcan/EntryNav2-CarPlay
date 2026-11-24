@@ -229,7 +229,7 @@ public:
     static const int kAppKeyS = 2;
     static const int kCallEndS = 10;
     static const int kCameraWaitS = 15;
-    static const long kMenuRefireMs = 300;
+    static const long kMenuRefireMs = 80;
 
     explicit HoldMachine(HoldIo& io);
 

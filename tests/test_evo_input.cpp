@@ -1252,12 +1252,12 @@ TEST_CASE(testEvoKnobWorkerThreadWithFakeVmost) {
     cfg.api_override = makeFakeVmostApi();
     REQUIRE(knob.start(cfg, &KnobRecord::onCcs, &rec));
 
-    // Wait until filter-opening Gets complete (3 CCS35up + 2 E5.01 + 2 vol + 2 MFL + 1 AudioMaster = 10)
+    // Wait until filter-opening Gets complete (3 CCS35up + 2 E5.01 + 2 vol + 1 audio btn + 2 MFL + 1 AudioMaster = 11)
     const int64_t deadline = plat::monotonicMillis() + 2000;
     while (plat::monotonicMillis() < deadline) {
         {
             plat::LockGuard lock(fake.mutex);
-            if (fake.sent_gets.size() >= 10U) {
+            if (fake.sent_gets.size() >= 11U) {
                 break;
             }
         }
@@ -1265,15 +1265,20 @@ TEST_CASE(testEvoKnobWorkerThreadWithFakeVmost) {
     }
     {
         plat::LockGuard lock(fake.mutex);
-        CHECK_EQ(10U, fake.sent_gets.size());
+        CHECK_EQ(11U, fake.sent_gets.size());
         CHECK_EQ(6U, fake.registered.size());
         bool saw_ptt_get = false;
+        bool saw_audio_btn_get = false;
         bool saw_e501_rot = false;
         bool saw_e501_btn = false;
         for (size_t i = 0; i < fake.sent_gets.size(); ++i) {
             if (fake.sent_gets[i].fblock == 0x15U && fake.sent_gets[i].inst == 0x02U &&
                 fake.sent_gets[i].fkt == 0x512U) {
                 saw_ptt_get = true;
+            }
+            if (fake.sent_gets[i].fblock == 0x15U && fake.sent_gets[i].inst == 0x0CU &&
+                fake.sent_gets[i].fkt == 0xC04U) {
+                saw_audio_btn_get = true;
             }
             if (fake.sent_gets[i].fblock == 0xE5U && fake.sent_gets[i].inst == 0x01U &&
                 fake.sent_gets[i].fkt == 0xC10U) {
@@ -1285,6 +1290,7 @@ TEST_CASE(testEvoKnobWorkerThreadWithFakeVmost) {
             }
         }
         CHECK(saw_ptt_get);
+        CHECK(saw_audio_btn_get);
         CHECK(saw_e501_rot);
         CHECK(saw_e501_btn);
     }
@@ -3042,6 +3048,68 @@ TEST_CASE(touchDecodeMasksStateUpperBitsF45) {
         CHECK_EQ(expected_states[i], c_out[0].state);
         CHECK_EQ(2, c_out[0].id);
     }
+}
+
+TEST_CASE(evoKnobTiltLeftHeldRepeatAppKeyAndAudioButton) {
+    struct Rec {
+        std::vector<plat::CcsKey> app_keys;
+        std::vector<bool> app_keeps;
+        std::vector<uint8_t> zbe3_dirs;
+        unsigned audio_buttons;
+        Rec() : audio_buttons(0U) {}
+        static void onAppKey(plat::CcsKey key, bool keep, const char*, void* user) {
+            Rec* r = static_cast<Rec*>(user);
+            r->app_keys.push_back(key);
+            r->app_keeps.push_back(keep);
+        }
+        static void onZbe3(const hid::Zbe3Event& hw, void* user) {
+            static_cast<Rec*>(user)->zbe3_dirs.push_back(hw.dir_mask);
+        }
+        static void onAudioBtn(void* user) {
+            ++static_cast<Rec*>(user)->audio_buttons;
+        }
+    } rec;
+
+    plat::EvoKnob knob;
+    knob.attachForTest(plat::kInputForward, NULL, NULL);
+    knob.setOwned(true);
+    knob.setAppKeyCallback(&Rec::onAppKey, &rec);
+    knob.setZbe3Callback(&Rec::onZbe3, &rec);
+    knob.setAudioButtonCallback(&Rec::onAudioBtn, &rec);
+
+    // Older CCS (E5.01, 0xC20): TILT_LEFT press (status=1), held repeat (status=2), release (status=0).
+    const uint8_t tilt_press[7] = {0U, 0U, 1U, 1U, 8U, 0x1DU, 0U};
+    const uint8_t tilt_hold[7] = {0U, 0U, 2U, 2U, 8U, 0x1DU, 0U};
+    const uint8_t tilt_rel[7] = {0U, 0U, 3U, 0U, 8U, 0x1DU, 0U};
+    knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, tilt_press, 7U));
+    knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, tilt_hold, 7U));
+    knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, tilt_rel, 7U));
+
+    // Press + held repeat both fire AppKey(keep=true), while ZBE3 gets exactly ONE tilt-left event.
+    REQUIRE(rec.app_keys.size() == 2U);
+    CHECK_EQ(static_cast<int>(plat::kCcsKeyLeft), static_cast<int>(rec.app_keys[0]));
+    CHECK(rec.app_keeps[0]);
+    CHECK_EQ(static_cast<int>(plat::kCcsKeyLeft), static_cast<int>(rec.app_keys[1]));
+    CHECK(rec.app_keeps[1]);
+    REQUIRE(rec.zbe3_dirs.size() == 1U);
+    CHECK_EQ(hid::zbe3::kDirLeft, rec.zbe3_dirs[0]);
+
+    // MENU press fires AppKey(keep=false) to unlink stale appkey synchronously.
+    const uint8_t menu_press[7] = {0U, 0U, 4U, 1U, 0U, 0x00U, plat::kCcsBtnMenu};
+    knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, menu_press, 7U));
+    REQUIRE(rec.app_keys.size() == 3U);
+    CHECK_EQ(static_cast<int>(plat::kCcsKeyMenu), static_cast<int>(rec.app_keys[2]));
+    CHECK(!rec.app_keeps[2]);
+
+    // Audio knob press (0x15.0C fkt 0xC04 == 1) fires AudioButtonCallback.
+    const uint8_t audio_btn[1] = {1U};
+    knob.onMessage(msgView(plat::kVolumeFblock, plat::kVolumeCsInstance, plat::kAudioButtonFkt,
+                           plat::kMostOpStatus, audio_btn, 1U));
+    CHECK_EQ(1U, rec.audio_buttons);
+
+    knob.setAppKeyCallback(NULL, NULL);
+    knob.setZbe3Callback(NULL, NULL);
+    knob.setAudioButtonCallback(NULL, NULL);
 }
 
 int main() {
