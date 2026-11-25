@@ -164,13 +164,17 @@ struct EvoPill::Wayland {
     }
 
     bool load() {
-        wl_lib_ = dlopen("libwayland-client.so.0", RTLD_NOW | RTLD_LOCAL);
+        int flags = RTLD_NOW | RTLD_LOCAL;
+#ifdef RTLD_NODELETE
+        flags |= RTLD_NODELETE;
+#endif
+        wl_lib_ = dlopen("libwayland-client.so.0", flags);
         if (wl_lib_ == NULL) {
             CARPLAY_LOG_WARN("pill", "libwayland-client.so.0 missing (%s): volume pill disabled",
                              dlerror());
             return false;
         }
-        ivi_lib_ = dlopen("libivi-application.so.0", RTLD_NOW | RTLD_LOCAL);
+        ivi_lib_ = dlopen("libivi-application.so.0", flags);
         if (ivi_lib_ == NULL) {
             CARPLAY_LOG_WARN("pill", "libivi-application.so.0 missing (%s): volume pill disabled",
                              dlerror());
@@ -354,31 +358,60 @@ struct EvoPill::Wayland {
         return true;
     }
 
-    void shutdown() {
+    void shutdown(bool connected) {
         if (display != NULL) {
+            // Only send protocol destroy requests and flush while the compositor socket is
+            // still alive; after POLLHUP/POLLERR during unit reboot, marshaling into a dead
+            // libwayland 1.2 display can corrupt proxy cleanup in wl_display_disconnect().
             for (int i = 0; i < 2; ++i) {
                 if (buffers[i] != NULL) {
-                    marshal(buffers[i], kBufferDestroy);
+                    if (connected) {
+                        marshal(buffers[i], kBufferDestroy);
+                    }
                     destroy(buffers[i]);
                     buffers[i] = NULL;
                 }
             }
             if (pool != NULL) {
-                marshal(pool, kPoolDestroy);
+                if (connected) {
+                    marshal(pool, kPoolDestroy);
+                }
                 destroy(pool);
                 pool = NULL;
             }
             if (ivi_surface != NULL) {
-                marshal(ivi_surface, kIviSurfaceDestroy);
+                if (connected) {
+                    marshal(ivi_surface, kIviSurfaceDestroy);
+                }
                 destroy(ivi_surface);
                 ivi_surface = NULL;
             }
             if (surface != NULL) {
-                marshal(surface, kSurfaceDestroy);
+                if (connected) {
+                    marshal(surface, kSurfaceDestroy);
+                }
                 destroy(surface);
                 surface = NULL;
             }
-            flush(display);
+            if (ivi_app != NULL) {
+                destroy(ivi_app);
+                ivi_app = NULL;
+            }
+            if (shm != NULL) {
+                destroy(shm);
+                shm = NULL;
+            }
+            if (compositor != NULL) {
+                destroy(compositor);
+                compositor = NULL;
+            }
+            if (registry != NULL) {
+                destroy(registry);
+                registry = NULL;
+            }
+            if (connected) {
+                flush(display);
+            }
             disconnect(display);
             display = NULL;
         }
@@ -577,6 +610,7 @@ void EvoPill::run() {
     }
 
     bool visible = false;
+    bool wl_connected = (w.display != NULL);
     uint32_t hide_at = 0U;
     const int wl_fd = (w.display != NULL) ? w.getFd(w.display) : -1;
 
@@ -606,6 +640,7 @@ void EvoPill::run() {
         if (wl_fd >= 0 &&
             (((p[1].revents & (POLLERR | POLLHUP)) != 0) ||
              (((p[1].revents & POLLIN) != 0) && w.dispatch(w.display) < 0))) {
+            wl_connected = false;
             CARPLAY_LOG_WARN("pill", "Wayland compositor disconnected: falling back to dim/peek");
             break;
         }
@@ -650,11 +685,11 @@ void EvoPill::run() {
         LockGuard lock(mu_);
         ready_ = false;
     }
-    if (placed) {
+    if (placed && wl_connected) {
         ilm.setSurfaceVisibility(cfg_.surface_id, false);
         ilm.detachSurface(cfg_.surface_id, cfg_.layer_id);
     }
-    w.shutdown();
+    w.shutdown(wl_connected);
 #endif
 }
 
