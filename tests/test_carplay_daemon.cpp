@@ -1018,10 +1018,13 @@ TEST_CASE(testHmiPluginAbiAndMockFramework) {
     REQUIRE(on_init_hook != NULL);
     CHECK(on_init_hook(app));
     CHECK(mock_env.base_on_init_called);
-    CHECK_EQ(static_cast<size_t>(5U), mock_env.action_count);
+    CHECK_EQ(static_cast<size_t>(8U), mock_env.action_count);
     CHECK_EQ(static_cast<size_t>(4U), mock_env.state_count);
     CHECK(mock_env.findAction(plat::rhmi::kActStart) != NULL);
     CHECK(mock_env.findAction(plat::rhmi::kActStop) != NULL);
+    CHECK(mock_env.findAction(plat::rhmi::kActKeepLogs) != NULL);
+    CHECK(mock_env.findAction(plat::rhmi::kActCopyLogs) != NULL);
+    CHECK(mock_env.findAction(plat::rhmi::kActUpdate) != NULL);
     CHECK(mock_env.findState(plat::rhmi::kMenuState, plat::rhmi::kHandlerFocus) != NULL);
     CHECK(mock_env.findState(plat::rhmi::kCarPlayState, plat::rhmi::kHandlerVisible) != NULL);
     REQUIRE(mock_env.posted_runnables.size() == 2U);

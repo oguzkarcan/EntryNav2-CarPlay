@@ -13,6 +13,7 @@
 #include "carplay/platform/evo_process.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/hostapd_ctrl.hpp"
+#include "carplay/platform/log.hpp"
 #include "carplay/platform/vmost_client.hpp"
 #include "carplay/platform/wifi_ap.hpp"
 #include "carplay/platform/wifi_link.hpp"
@@ -23,6 +24,7 @@
 #include <netinet/in.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -376,8 +378,63 @@ bool EvoAccessPointReader::readAccessPoint(const NativeWlanPaths& paths,
         }
     }
 
+    const UapsdWithdrawResult uapsd = withdrawNativeApUapsd(paths, uapsd_reloaded_sock_);
+    CARPLAY_LOG_INFO("wlan", "native AP U-APSD check: %s", uapsdWithdrawResultName(uapsd));
+
     out = ap;
     return true;
+}
+
+namespace {
+
+struct HostapdCliInvoker {
+    const NativeWlanPaths* paths;
+    bool operator()(const std::vector<std::string>& cmd, std::string& reply) const {
+        if (paths == NULL || paths->hostapd_cli_bin.empty() ||
+            paths->hostapd_ctrl_dir.empty() || paths->interface_name.empty()) {
+            return false;
+        }
+        std::vector<std::string> args;
+        args.push_back("-p");
+        args.push_back(paths->hostapd_ctrl_dir);
+        args.push_back("-i");
+        args.push_back(paths->interface_name);
+        for (size_t i = 0U; i < cmd.size(); ++i) {
+            args.push_back(cmd[i]);
+        }
+        return runCommand(paths->hostapd_cli_bin, args, reply, paths->cli_timeout_ms);
+    }
+};
+
+HostapdSocketId statHostapdCtrlSocket(const NativeWlanPaths& paths) {
+    HostapdSocketId id;
+#ifndef _WIN32
+    const std::string sock = paths.ctrlSocketPath();
+    struct stat st;
+    if (!sock.empty() && stat(sock.c_str(), &st) == 0) {
+        id.dev = static_cast<unsigned long long>(st.st_dev);
+        id.ino = static_cast<unsigned long long>(st.st_ino);
+        id.valid = true;
+    }
+#else
+    (void)paths;
+#endif
+    return id;
+}
+
+}  // namespace
+
+UapsdWithdrawResult withdrawNativeApUapsd(const NativeWlanPaths& paths,
+                                          HostapdSocketId& reloaded_sock_in_out) {
+    const HostapdSocketId cur = statHostapdCtrlSocket(paths);
+    const bool already_done = cur.equals(reloaded_sock_in_out);
+    HostapdCliInvoker invoker;
+    invoker.paths = &paths;
+    const UapsdWithdrawResult res = withdrawHostapdUapsd(invoker, already_done);
+    if (res == kUapsdWithdrawnAndReloaded && cur.valid) {
+        reloaded_sock_in_out = cur;
+    }
+    return res;
 }
 
 bool EvoAccessPointReader::readFrequencyMhz(const std::string& interface_name,

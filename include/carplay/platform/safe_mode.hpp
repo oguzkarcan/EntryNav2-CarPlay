@@ -67,6 +67,11 @@ struct DaemonFileConfig {
     bool oem_icon_visible;            // `oem_icon_visible` (default 1, alpha.12)
     std::string oem_icon;             // `oem_icon` custom square PNG path override (alpha.12)
     std::string oem_label;            // `oem_label` custom OEM icon label override (alpha.12)
+    bool has_right_hand_drive;
+    bool right_hand_drive;            // `right_hand_drive` optional override (alpha.13)
+    std::string vehicle_model;        // `vehicle_model` optional override (alpha.13)
+    bool kombi_nav;                   // `kombi_nav` (default 1, alpha.13): F-series MOST arrows
+    uint32_t wireless_frame_pacing_ms;// `wireless_frame_pacing_ms` 0..50 (default 25, alpha.13)
 
     std::string usb_port;
     MfiI2cConfig mfi_i2c_config;
@@ -118,6 +123,11 @@ struct DaemonFileConfig {
           oem_icon_visible(true),
           oem_icon(),
           oem_label(),
+          has_right_hand_drive(false),
+          right_hand_drive(false),
+          vehicle_model(),
+          kombi_nav(true),
+          wireless_frame_pacing_ms(25U),
           usb_port(),
           mfi_i2c_config(),
           ddp_handoff(false),

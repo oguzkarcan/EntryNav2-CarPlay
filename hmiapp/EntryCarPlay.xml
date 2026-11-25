@@ -11,6 +11,9 @@
       <raAction id="22"/>
       <raAction id="24"/>
       <raAction id="26"/>
+      <raAction id="27"/>
+      <raAction id="28"/>
+      <raAction id="29"/>
       <hmiAction id="25" target="12"/>
     </actions>
     <models>
@@ -32,7 +35,17 @@
       </textIdModel>
       <raBoolModel id="34"/>
       <raBoolModel id="38"/>
+      <raBoolModel id="41"/>
       <textIdModel id="39" textId="17">
+        <synonyms/>
+      </textIdModel>
+      <textIdModel id="42" textId="31">
+        <synonyms/>
+      </textIdModel>
+      <textIdModel id="43" textId="40">
+        <synonyms/>
+      </textIdModel>
+      <textIdModel id="44" textId="46">
         <synonyms/>
       </textIdModel>
       <textIdModel id="35" textId="15">
@@ -78,11 +91,14 @@
           <separator id="66"/>
           <checkbox action="24" id="64" model="34" text="Start automatically" textModel="35"/>
           <checkbox action="26" id="68" model="38" text="USB cable instead of wireless" textModel="39"/>
+          <checkbox action="27" id="69" model="41" text="Keep logs" textModel="42"/>
+          <button action="28" id="72" model="43" text="Copy logs to USB stick"/>
+          <button action="29" id="73" model="44" text="Update from USB stick"/>
           <separator id="67"/>
           <button action="25" id="65" model="36" text="Help"/>
         </components>
       </hmiState>
-      <hmiState id="12" parentId="10" text="Help - v0.1.0-alpha.12" textModel="30">
+      <hmiState id="12" parentId="10" text="Help - 0.1.0-alpha.13" textModel="30">
         <components>
           <label id="90" model="80"/>
           <label id="91" model="81"/>

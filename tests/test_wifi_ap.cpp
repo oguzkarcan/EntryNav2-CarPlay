@@ -709,6 +709,7 @@ TEST_CASE(hostapdAndUdhcpdConfigGoldenStrings) {
         "channel=36\n"
         "ieee80211n=1\n"
         "wmm_enabled=1\n"
+        "uapsd_advertisement_enabled=0\n"
         "max_num_sta=4\n"
         "ssid=BMW-CarPlay-123456\n"
         "utf8_ssid=1\n"

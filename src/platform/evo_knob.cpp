@@ -167,7 +167,8 @@ EvoKnob::EvoKnob()
       hard_key_down_(0U),
       gets_(0U),
       messages_(0U),
-      e5_messages_(0U) {
+      e5_messages_(0U),
+      peer_(NULL) {
     memset(registered_, 0, sizeof(registered_));
     memset(vol_registered_, 0, sizeof(vol_registered_));
     memset(push_prev_, 0, sizeof(push_prev_));
@@ -232,6 +233,14 @@ void EvoKnob::setQueryOlderImmediately(bool immediate) {
 
 void EvoKnob::setApiOverride(const VmostApi* api) {
     vmost_.setApiOverride(api);
+}
+
+void EvoKnob::setControllerCoding(const ControllerCoding& coding) {
+    decoder_.setControllerCoding(coding);
+}
+
+void EvoKnob::setPeer(VmostPeer* peer) {
+    peer_ = peer;
 }
 
 void EvoKnob::setOwned(bool owned) {
@@ -300,6 +309,9 @@ bool EvoKnob::start(const EvoKnobConfig& cfg, EventCallback cb, void* user) {
     }
     query_older_immediately_ = cfg.query_older_immediately;
     protocol_.setQueryOlderImmediately(cfg.query_older_immediately);
+    if (cfg.controller_coding.known) {
+        decoder_.setControllerCoding(cfg.controller_coding);
+    }
     if (cfg.use_api_override) {
         vmost_.setApiOverride(&cfg.api_override);
     }
@@ -441,6 +453,14 @@ void EvoKnob::releaseHeldKeys(const char* why) {
 
 void EvoKnob::onMessage(const VmostMsgView& m) {
     ++messages_;
+
+    if (peer_ != NULL && peer_->wants(m)) {
+        peer_->onMessage(m);
+        if (m.fblock != kControllerFblock && m.fblock != kVolumeFblock &&
+            m.fblock != kAudioMasterFblock) {
+            return;
+        }
+    }
 
     if (m.fblock == kAudioMasterFblock) {
         VolumeLevel level;
@@ -973,6 +993,23 @@ void EvoKnob::run() {
         }
 
 #ifndef _WIN32
+        class KnobVmostPort : public VmostPort {
+        public:
+            explicit KnobVmostPort(VmostClient& client) : client_(client) {}
+            virtual bool shadowRegister(uint8_t fblock, uint8_t inst) {
+                return client_.shadowRegister(fblock, inst) == 0;
+            }
+            virtual void shadowDeregister(uint8_t fblock, uint8_t inst) {
+                client_.shadowDeregister(fblock, inst);
+            }
+            virtual bool send(VmostMsgOut& msg) {
+                return client_.send(&msg) == 0;
+            }
+        private:
+            VmostClient& client_;
+        };
+        KnobVmostPort peer_port(vmost_);
+
         for (;;) {
             {
                 detail::EvoStateLock lock(state_sync_);
@@ -980,11 +1017,18 @@ void EvoKnob::run() {
                     break;
                 }
             }
+            int wait_ms = 100;
+            if (peer_ != NULL) {
+                const int due = peer_->dueInMs(monoMs32());
+                if (due >= 0 && due < wait_ms) {
+                    wait_ms = due;
+                }
+            }
             struct pollfd p;
             p.fd = fd;
             p.events = POLLIN;
             p.revents = 0;
-            const int r = poll(&p, 1, 100);
+            const int r = poll(&p, 1, wait_ms);
             if (r < 0 && errno != EINTR) {
                 break;
             }
@@ -1000,9 +1044,16 @@ void EvoKnob::run() {
             if (!owned()) {
                 releaseHeldKeys("picture gone");
             }
-            if (protocol_.olderDue(monoMs32())) {
+            const uint32_t now_ms = monoMs32();
+            if (protocol_.olderDue(now_ms)) {
                 readOlderProtocol();
             }
+            if (peer_ != NULL) {
+                peer_->tick(now_ms, peer_port);
+            }
+        }
+        if (peer_ != NULL && connected_) {
+            peer_->finish(peer_port);
         }
 #endif
     }

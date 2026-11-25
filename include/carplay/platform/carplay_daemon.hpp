@@ -22,6 +22,7 @@
 
 #include "carplay/airplay_info.hpp"
 #include "carplay/airplay_session.hpp"
+#include "carplay/iap2_route_guidance.hpp"
 #include "carplay/pairing.hpp"
 #include "carplay/platform/audio_route.hpp"
 #include "carplay/platform/carplay_connectivity.hpp"
@@ -35,6 +36,7 @@
 #include "carplay/platform/evo_pill.hpp"
 #include "carplay/platform/evo_touch.hpp"
 #include "carplay/platform/evo_video.hpp"
+#include "carplay/platform/kombi_most.hpp"
 #include "carplay/platform/media_engine.hpp"
 #include "carplay/platform/mfi_i2c.hpp"
 #include "carplay/platform/oem_icon.hpp"
@@ -45,6 +47,7 @@
 #include "carplay/platform/service_contract.hpp"
 #include "carplay/platform/session_server.hpp"
 #include "carplay/platform/thread.hpp"
+#include "carplay/platform/vehicle_coding.hpp"
 #include "carplay/platform/volume_state.hpp"
 
 namespace carplay {
@@ -65,6 +68,19 @@ struct CarPlayDaemonConfig {
     /// Read-only peer projection state file (default `/tmp/entry-aad-state` for EntryNav2-AA
     /// coexistence). When a live peer holds overlay=1 on screen, CarPlay yields cleanly.
     std::string peer_state_file;
+    /// Optional iDrive vehicle coding files written by libEntryCarPlay.so on HmiMain3D startup.
+    std::string controller_coding_file;
+    std::string brand_coding_file;
+    std::string driver_side_coding_file;
+    std::string series_coding_file;
+    /// Optional explicit overrides from carplay.conf (take precedence over auto-detected coding).
+    bool has_right_hand_drive;
+    bool right_hand_drive;
+    std::string vehicle_model;
+    /// Wireless back-to-back video frame pacing (ms; 0 = disabled, default 25 ms).
+    uint32_t wireless_frame_pacing_ms;
+    /// F-series 6WA MOST HUD_Terminal navigation arrow config.
+    KombiMostConfig kombi_config;
     /// Optional flag set by a signal handler; polled on every tick (NULL = unused).
     const volatile sig_atomic_t* stop_flag;
 
@@ -130,6 +146,15 @@ struct CarPlayDaemonConfig {
           ddp_needs_reboot_file(contract::kDdpNeedsRebootFile),
           stop_file(contract::kServiceStop),
           peer_state_file(contract::kPeerAaStateFile),
+          controller_coding_file(contract::kControllerFile),
+          brand_coding_file(contract::kBrandFile),
+          driver_side_coding_file(contract::kDriverSideFile),
+          series_coding_file(contract::kSeriesFile),
+          has_right_hand_drive(false),
+          right_hand_drive(false),
+          vehicle_model(),
+          wireless_frame_pacing_ms(WirelessFramePacer::kDefaultIntervalMs),
+          kombi_config(),
           stop_flag(NULL),
           enable_video(true),
           enable_audio(true),
@@ -351,6 +376,10 @@ private:
     EvoKnob knob_;
     EvoTouch touch_;
     EvoInputBridge* input_bridge_;
+    iap2::RouteGuidanceTracker route_guidance_;
+    KombiMostHud kombi_hud_;
+    bool kombi_attached_;
+    int64_t last_log_trim_ms_;
 
     EvoControl control_;
     PeekTiming peek_;

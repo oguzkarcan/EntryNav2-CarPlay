@@ -65,7 +65,8 @@ EvoVideo::EvoVideo()
       frames_dropped_(0),
       idr_seen_(0),
       frames_at_start_(0),
-      stall_() {
+      stall_(),
+      pacer_() {
 #ifndef _WIN32
     pthread_mutex_init(&mu_, NULL);
     pthread_condattr_t attr;
@@ -256,6 +257,8 @@ bool EvoVideo::start() {
         visible_ = false;
         ready_ = false;
         stall_.restart();
+        pacer_.setIntervalMs(cfg_.frame_pacing_ms);
+        pacer_.reset();
     }
 #else
     pthread_mutex_lock(&mu_);
@@ -268,6 +271,8 @@ bool EvoVideo::start() {
     visible_ = false;
     ready_ = false;
     stall_.restart();
+    pacer_.setIntervalMs(cfg_.frame_pacing_ms);
+    pacer_.reset();
     pthread_mutex_unlock(&mu_);
 #endif
 
@@ -277,8 +282,11 @@ bool EvoVideo::start() {
         return false;
     }
 
-    if (!ilm_.attachSurface(cfg_.surface_id, cfg_.layer_id, cfg_.display_width, cfg_.display_height) ||
-        !ilm_.setSurfaceVisibility(cfg_.surface_id, false)) {
+    const bool attached =
+        (cfg_.dst_x > 0U || cfg_.width != cfg_.display_width || cfg_.height != cfg_.display_height)
+            ? ilm_.attachOverlay(cfg_.surface_id, cfg_.layer_id, cfg_.dst_x, 0U, cfg_.width, cfg_.height)
+            : ilm_.attachSurface(cfg_.surface_id, cfg_.layer_id, cfg_.display_width, cfg_.display_height);
+    if (!attached || !ilm_.setSurfaceVisibility(cfg_.surface_id, false)) {
         stop();
         return false;
     }
@@ -518,6 +526,31 @@ bool EvoVideo::firstFrameSeen() const {
 #endif
 }
 
+void EvoVideo::setFramePacingMs(uint32_t ms) {
+#ifdef _WIN32
+    LockGuard lock(mu_);
+    cfg_.frame_pacing_ms = ms;
+    pacer_.setIntervalMs(ms);
+#else
+    pthread_mutex_lock(&mu_);
+    cfg_.frame_pacing_ms = ms;
+    pacer_.setIntervalMs(ms);
+    pthread_mutex_unlock(&mu_);
+#endif
+}
+
+uint32_t EvoVideo::framePacingMs() const {
+#ifdef _WIN32
+    LockGuard lock(mu_);
+    return pacer_.intervalMs();
+#else
+    pthread_mutex_lock(&mu_);
+    const uint32_t ms = pacer_.intervalMs();
+    pthread_mutex_unlock(&mu_);
+    return ms;
+#endif
+}
+
 uint64_t EvoVideo::framesReceived() const {
 #ifdef _WIN32
     LockGuard lock(mu_);
@@ -612,6 +645,22 @@ VideoFrameFate EvoVideo::postVideoFrameDetailed(const uint8_t* data, size_t len,
 
     const uint32_t now_ms = static_cast<uint32_t>(monotonicMillis());
     const bool idr = isIdr(data, len);
+    const uint32_t pace_ms = pacer_.waitBeforeFrameMs(now_ms, idr);
+    if (pace_ms > 0U && running_) {
+        struct timespec pace_until;
+        clock_gettime(CLOCK_MONOTONIC, &pace_until);
+        pace_until.tv_sec += static_cast<time_t>(pace_ms / 1000U);
+        pace_until.tv_nsec += static_cast<long>(pace_ms % 1000U) * 1000000L;
+        if (pace_until.tv_nsec >= 1000000000L) {
+            pace_until.tv_sec += 1;
+            pace_until.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&cv_, &mu_, &pace_until);
+        if (!running_ || !started_) {
+            pthread_mutex_unlock(&mu_);
+            return kFrameNoStream;
+        }
+    }
     if (idr) {
         ++idr_seen_;
     }
@@ -670,6 +719,7 @@ VideoFrameFate EvoVideo::postVideoFrameDetailed(const uint8_t* data, size_t len,
     buf.in_flight = true;
     const int fd = buf.fd;
     ++frames_in_;
+    pacer_.noteSubmitted(static_cast<uint32_t>(monotonicMillis()));
     pthread_mutex_unlock(&mu_);
 
     const int rc = xsv_.xsv_decode_video_frame(h_, fd, static_cast<uint32_t>(need));

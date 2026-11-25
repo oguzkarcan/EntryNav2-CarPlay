@@ -19,8 +19,10 @@
 #include "carplay/platform/evo_wlan.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/log.hpp"
+#include "carplay/platform/log_copy.hpp"
 #include "carplay/platform/net_compat.hpp"
 #include "carplay/platform/usb_config_hold.hpp"
+#include "carplay/platform/usb_update.hpp"
 #include "carplay/platform/wired_firewall.hpp"
 #include "carplay/platform/safe_mode.hpp"
 #include "carplay/platform/sched_policy.hpp"
@@ -96,6 +98,9 @@ void printUsage(const char* argv0) {
         "  --no-vmost-audio-route Do not request vMOST audio routes\n"
         "  --audio-route build|remove HEX  Internal helper: one vMOST ConnectionMaster route request, then exit\n"
         "  --wlan-ap on|off WAIT_MS        Internal helper: one vMOST WLAN 0xA0.01 SelectWLANState3 request, then exit\n"
+        "  --copy-logs            Copy diagnostic logs to a mounted USB stick and exit\n"
+        "  --check-update         Verify a signed USB update archive without modifying / and exit\n"
+        "  --install-update       Verify and atomically install a signed USB update archive, then reboot\n"
         "  --firewall-cleanup     Remove the wired CarPlay ip6tables/iptables ACCEPT hole (ENTRYCARPLAY_IN/OUT) and exit\n"
         "  --service              Supervisor compatibility flag (default mode)\n"
         "  --version              Show version information and exit\n"
@@ -108,6 +113,9 @@ void printUsage(const char* argv0) {
 
 struct CliOverrides {
     bool firewall_cleanup;
+    bool copy_logs;
+    bool check_update;
+    bool install_update;
     bool compat_mode;
     bool compat_mfi_read;
     bool has_port;
@@ -149,6 +157,9 @@ struct CliOverrides {
 
     CliOverrides()
         : firewall_cleanup(false),
+          copy_logs(false),
+          check_update(false),
+          install_update(false),
           compat_mode(false),
           compat_mfi_read(false),
           has_port(false),
@@ -211,8 +222,14 @@ int main(int argc, char** argv) {
             printUsage(argv[0]);
             return 0;
         } else if (strcmp(arg, "--version") == 0 || strcmp(arg, "-V") == 0) {
-            printf("carplayd (EntryNav2-CarPlay) 1.0.0\n");
+            printf("carplayd (EntryNav2-CarPlay) %s\n", carplay::platform::contract::kVersion);
             return 0;
+        } else if (strcmp(arg, "--copy-logs") == 0) {
+            cli.copy_logs = true;
+        } else if (strcmp(arg, "--check-update") == 0) {
+            cli.check_update = true;
+        } else if (strcmp(arg, "--install-update") == 0) {
+            cli.install_update = true;
         } else if (strcmp(arg, "--compat") == 0 || strcmp(arg, "--self-check") == 0) {
             cli.compat_mode = true;
         } else if (strcmp(arg, "--firewall-cleanup") == 0) {
@@ -352,6 +369,16 @@ int main(int argc, char** argv) {
     const std::string resolved_config =
         cli.has_config_path ? cli.config_path
                             : carplay::platform::joinPath(cli.data_dir, "carplay.conf");
+
+    if (cli.copy_logs) {
+        return carplay::platform::copyLogsToUsbMain(cli.data_dir);
+    }
+    if (cli.check_update) {
+        return carplay::platform::checkUpdateFromUsbMain(cli.data_dir);
+    }
+    if (cli.install_update) {
+        return carplay::platform::installUpdateFromUsbMain(cli.data_dir);
+    }
 
     if (cli.firewall_cleanup) {
         // systemd ExecStopPost / HMI reaper after an abnormal exit / manual recovery. Removes only

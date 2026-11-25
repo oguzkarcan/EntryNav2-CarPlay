@@ -251,16 +251,38 @@ struct VolumeLevel {
 /// Decodes AudioMaster 20.00.C08 Status [PosX, PosY, value, min, max].
 bool decodeVolumeLevel(const VmostMsgView& m, VolumeLevel& out);
 
+/// Narrow interface exposing EvoKnob's single vMOST client connection to co-resident peers
+/// (such as F-series 6WA MOST HUD_Terminal navigation arrows).
+class VmostPort {
+public:
+    virtual ~VmostPort() {}
+    virtual bool shadowRegister(uint8_t fblock, uint8_t inst) = 0;
+    virtual void shadowDeregister(uint8_t fblock, uint8_t inst) = 0;
+    virtual bool send(VmostMsgOut& msg) = 0;
+};
+
+class VmostPeer {
+public:
+    virtual ~VmostPeer() {}
+    virtual bool wants(const VmostMsgView& m) const = 0;
+    virtual void onMessage(const VmostMsgView& m) = 0;
+    virtual int dueInMs(uint32_t now_ms) const = 0;
+    virtual void tick(uint32_t now_ms, VmostPort& port) = 0;
+    virtual void finish(VmostPort& port) = 0;
+};
+
 struct EvoKnobConfig {
     InputMode mode;
     bool query_older_immediately;
     bool use_api_override;
     VmostApi api_override;
+    ControllerCoding controller_coding;
 
     EvoKnobConfig()
         : mode(kInputForward),
           query_older_immediately(false),
-          use_api_override(false) {}
+          use_api_override(false),
+          controller_coding(defaultControllerCoding()) {}
 };
 
 class EvoKnob {
@@ -294,6 +316,10 @@ public:
 
     void setQueryOlderImmediately(bool immediate);
     void setApiOverride(const VmostApi* api);
+    void setControllerCoding(const ControllerCoding& coding);
+    /// Attaches an optional vMOST peer (e.g. KombiMostHud); must be called before start()
+    /// and cleared (NULL) only after stop().
+    void setPeer(VmostPeer* peer);
 
     bool start(InputMode mode, EventCallback cb, void* user);
     bool start(const EvoKnobConfig& cfg, EventCallback cb, void* user);
@@ -377,6 +403,7 @@ private:
     unsigned gets_;
     unsigned messages_;
     unsigned e5_messages_;
+    VmostPeer* peer_;
 };
 
 }  // namespace platform

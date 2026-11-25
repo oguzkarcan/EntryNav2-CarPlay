@@ -36,9 +36,13 @@
 #include "carplay/platform/evo_control.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/hold_machine.hpp"
+#include "carplay/platform/kept_log.hpp"
+#include "carplay/platform/log_copy.hpp"
 #include "carplay/platform/net_compat.hpp"
 #include "carplay/platform/peek_timing.hpp"
 #include "carplay/platform/service_contract.hpp"
+#include "carplay/platform/update_flow.hpp"
+#include "carplay/platform/vehicle_coding.hpp"
 
 namespace carplay {
 namespace platform {
@@ -51,6 +55,8 @@ static const int kSlotOnError = 21;
 static const int kSlotOnInit = 22;
 static const int kSlotOnFinalize = 23;
 static const unsigned kStatusPollMs = 1000U;
+static const unsigned kSpinMs = 120U;
+static const long kCopyMessageHoldSec = 15L;
 
 static const long kDefaultStopTermMs = 3000L;
 static const long kDefaultStopKillMs = 8000L;
@@ -102,7 +108,15 @@ bool g_autostart_done = false;
 bool g_ddp_reboot_logged = false;
 unsigned g_shown_text = rhmi::kTextDefault;
 unsigned g_shown_row = rhmi::kTextStart;
+unsigned g_shown_image = rhmi::kImgEntryIcon;
 int g_stop_shown = -1;
+bool g_spin_wanted = false;
+bool g_spin_running = false;
+unsigned g_spin_frame = 0U;
+unsigned g_copy_text = rhmi::kTextCopyLogs;
+long g_copy_until_sec = 0L;
+UpdateFlow g_update_flow;
+unsigned g_update_text = rhmi::kTextUpdate;
 bool g_call_line[2] = {false, false};
 int g_last_gear = kGearUnknown;
 int g_last_pdc = kPdcUnknown;
@@ -113,12 +127,15 @@ long g_drive_mode_sub_at = -1;
 
 AppRunnable g_status_runnable;
 AppRunnable g_sub_runnable;
+AppRunnable g_spin_runnable;
 
 #ifndef _WIN32
 pthread_mutex_t g_child_mu = PTHREAD_MUTEX_INITIALIZER;
 pid_t g_child_pid = 0;
 bool g_child_is_supervisor = false;
 uint64_t g_child_gen = 0ULL;
+pid_t g_copy_pid = 0;
+pid_t g_update_pid = 0;
 #endif
 
 int64_t g_last_launch_ms = -1;
@@ -214,7 +231,19 @@ void resetSessionRuntimeState() {
     g_ddp_reboot_logged = false;
     g_shown_text = rhmi::kTextDefault;
     g_shown_row = rhmi::kTextStart;
+    g_shown_image = rhmi::kImgEntryIcon;
     g_stop_shown = -1;
+    g_spin_wanted = false;
+    g_spin_running = false;
+    g_spin_frame = 0U;
+    g_copy_text = rhmi::kTextCopyLogs;
+    g_copy_until_sec = 0L;
+    g_update_flow = UpdateFlow();
+    g_update_text = rhmi::kTextUpdate;
+#ifndef _WIN32
+    g_copy_pid = 0;
+    g_update_pid = 0;
+#endif
     g_call_line[0] = false;
     g_call_line[1] = false;
     g_last_gear = kGearUnknown;
@@ -286,6 +315,64 @@ void updateTextModel(void* app, unsigned model_id, unsigned text_id) {
         memset(&t, 0, sizeof(t));
         g_fw.text_id_ctor(&t, text_id);
         g_fw.update_model_text(app, model_id, t);
+    }
+}
+
+void updateImageModel(void* app, unsigned model_id, unsigned image_id) {
+    if (app != NULL && g_fw.image_id_ctor != NULL && g_fw.update_model_image != NULL) {
+        BmwImageIdStorage img;
+        memset(&img, 0, sizeof(img));
+        g_fw.image_id_ctor(&img, image_id);
+        g_fw.update_model_image(app, model_id, img);
+    }
+}
+
+void spinRun(void*) {
+    try {
+        if (!g_spin_wanted || g_run_app == NULL) {
+            g_spin_running = false;
+            return;
+        }
+        const unsigned frame_id = rhmi::kImgSpinFirst + (g_spin_frame % rhmi::kSpinFrames);
+        ++g_spin_frame;
+        if (frame_id != g_shown_image) {
+            updateImageModel(g_run_app, rhmi::kEntryImageModel, frame_id);
+            g_shown_image = frame_id;
+        }
+        if (g_fw.post_runnable != NULL) {
+            g_fw.post_runnable(g_run_app, &g_spin_runnable, kSpinMs);
+        } else {
+            g_spin_running = false;
+        }
+    } catch (...) {
+        g_spin_running = false;
+        appLog("spinRun: caught unexpected exception");
+    }
+}
+
+void setConnectingSpinner(bool want) {
+    g_spin_wanted = want;
+    if (want) {
+        if (!g_spin_running && g_run_app != NULL) {
+            g_spin_running = true;
+            g_spin_frame = 0U;
+            const unsigned first = rhmi::kImgSpinFirst;
+            if (first != g_shown_image) {
+                updateImageModel(g_run_app, rhmi::kEntryImageModel, first);
+                g_shown_image = first;
+            }
+            g_spin_frame = 1U;
+            if (g_fw.post_runnable != NULL) {
+                g_fw.post_runnable(g_run_app, &g_spin_runnable, kSpinMs);
+            } else {
+                g_spin_running = false;
+            }
+        }
+        return;
+    }
+    if (g_run_app != NULL && g_shown_image != rhmi::kImgEntryIcon) {
+        updateImageModel(g_run_app, rhmi::kEntryImageModel, rhmi::kImgEntryIcon);
+        g_shown_image = rhmi::kImgEntryIcon;
     }
 }
 
@@ -606,6 +693,10 @@ ServiceState readCurrentServiceState() {
 
 void launchDaemonProcess() {
 #ifndef _WIN32
+    if (g_update_flow.blocksCarPlayStart()) {
+        appLog("launch: suppressed while USB update is in progress");
+        return;
+    }
     // The state file appears only once the daemon is up; a second Start press
     // inside the debounce window must not spawn a second instance.
     const int64_t launch_now_ms = monotonicMillis();
@@ -649,7 +740,18 @@ void launchDaemonProcess() {
         NULL
     };
     int in_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    int out_fd = open(g_service_log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    const std::string data_dir_str = (g_data_dir != NULL) ? std::string(g_data_dir) : std::string();
+    const std::string keep_marker = data_dir_str.empty() ? std::string() : (data_dir_str + "/keep_logs");
+    const std::string maint_marker = data_dir_str.empty() ? std::string() : (data_dir_str + "/maintenance");
+    const std::string kept_log = data_dir_str.empty() ? std::string() : (data_dir_str + "/carplayd.log");
+    const std::string kept_old = data_dir_str.empty() ? std::string() : (data_dir_str + "/carplayd.old.log");
+    const char* chosen_log = g_service_log;
+    int out_fd = openServiceLogFd(keep_marker.c_str(),
+                                  maint_marker.c_str(),
+                                  kept_log.c_str(),
+                                  kept_old.c_str(),
+                                  g_service_log,
+                                  &chosen_log);
     if (in_fd < 0 || out_fd < 0) {
         if (in_fd >= 0) close(in_fd);
         if (out_fd >= 0) close(out_fd);
@@ -864,6 +966,250 @@ void syncSettingsModels(void* app) {
                            pathExists(std::string(g_data_dir) + "/autostart"));
     g_fw.update_model_bool(app, rhmi::kUsbCableModel,
                            pathExists(std::string(g_data_dir) + "/usb"));
+    g_fw.update_model_bool(app, rhmi::kKeepLogsModel,
+                           pathExists(std::string(g_data_dir) + "/keep_logs"));
+}
+
+#ifndef _WIN32
+bool spawnHelperSubprocess(const char* flag, pid_t& pid_out) {
+    pid_out = 0;
+    const char* bin = g_service_bin;
+    struct stat st;
+    if (bin == NULL || bin[0] == '\0' || stat(bin, &st) != 0 || !S_ISREG(st.st_mode)) {
+        appLog("helper %s: binary %s missing", flag ? flag : "", bin ? bin : "(null)");
+        return false;
+    }
+    const char* data_dir = (g_data_dir != NULL && g_data_dir[0] != '\0') ? g_data_dir : contract::kDataDir;
+    char* argv[] = {
+        const_cast<char*>(bin),
+        const_cast<char*>(flag),
+        const_cast<char*>("--data-dir"),
+        const_cast<char*>(data_dir),
+        NULL
+    };
+    const int in_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    const int out_fd = open(g_service_log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (in_fd >= 0) {
+        posix_spawn_file_actions_adddup2(&fa, in_fd, 0);
+    }
+    if (out_fd >= 0) {
+        posix_spawn_file_actions_adddup2(&fa, out_fd, 1);
+        posix_spawn_file_actions_adddup2(&fa, out_fd, 2);
+    }
+    posix_spawnattr_t at;
+    int rc = -1;
+    pid_t pid = -1;
+    if (initServiceSpawnAttr(&at) == 0) {
+        rc = posix_spawn(&pid, bin, &fa, &at, argv, const_cast<char* const*>(kServiceEnv));
+        posix_spawnattr_destroy(&at);
+    }
+    posix_spawn_file_actions_destroy(&fa);
+    if (in_fd >= 0) close(in_fd);
+    if (out_fd >= 0) close(out_fd);
+    if (rc != 0 || pid <= 0) {
+        appLog("helper %s: posix_spawn failed: %s", flag ? flag : "", strerror(rc > 0 ? rc : EINVAL));
+        return false;
+    }
+    pid_out = pid;
+    appLog("helper %s: spawned pid %d", flag ? flag : "", static_cast<int>(pid));
+    return true;
+}
+#endif
+
+void setCopyLogsText(unsigned text_id) {
+    if (text_id != g_copy_text) {
+        g_copy_text = text_id;
+        if (g_run_app != NULL) {
+            updateTextModel(g_run_app, rhmi::kCopyLogsModel, text_id);
+        }
+    }
+}
+
+void syncUpdateModelText() {
+    const unsigned want = g_update_flow.textId();
+    if (want != g_update_text) {
+        g_update_text = want;
+        if (g_run_app != NULL) {
+            updateTextModel(g_run_app, rhmi::kUpdateModel, want);
+        }
+    }
+}
+
+void beginDaemonStop(const char* reason_tag);
+
+void executeUpdateAction(UpdateFlow::Action act, long up_sec) {
+    if (act == UpdateFlow::kActionNone) {
+        syncUpdateModelText();
+        return;
+    }
+    if (act == UpdateFlow::kActionStopCarPlay) {
+        g_restart_after_stop = false;
+        beginDaemonStop("usb update");
+        syncUpdateModelText();
+        return;
+    }
+#ifndef _WIN32
+    const char* flag = (act == UpdateFlow::kActionStartCheck) ? "--check-update" : "--install-update";
+    if (!spawnHelperSubprocess(flag, g_update_pid)) {
+        g_update_flow.spawnFailed(up_sec);
+    }
+#else
+    g_update_flow.spawnFailed(up_sec);
+#endif
+    syncUpdateModelText();
+}
+
+void pollCopyLogsHelper(long up_sec) {
+#ifndef _WIN32
+    if (g_copy_pid > 0) {
+        int status = 0;
+        const pid_t r = waitpid(g_copy_pid, &status, WNOHANG);
+        if (r == g_copy_pid) {
+            g_copy_pid = 0;
+            unsigned tid = rhmi::kTextCopyLogsFailed;
+            if (WIFEXITED(status)) {
+                const int ec = WEXITSTATUS(status);
+                if (ec == static_cast<int>(kLogCopyOk)) {
+                    tid = rhmi::kTextCopyLogsDone;
+                } else if (ec == static_cast<int>(kLogCopyNoStick)) {
+                    tid = rhmi::kTextCopyLogsNoStick;
+                } else if (ec == static_cast<int>(kLogCopyNoLogs)) {
+                    tid = rhmi::kTextCopyLogsNone;
+                }
+            }
+            g_copy_until_sec = up_sec + kCopyMessageHoldSec;
+            setCopyLogsText(tid);
+            return;
+        } else if (r < 0 && errno != EINTR) {
+            g_copy_pid = 0;
+            g_copy_until_sec = up_sec + kCopyMessageHoldSec;
+            setCopyLogsText(rhmi::kTextCopyLogsFailed);
+            return;
+        }
+        return;
+    }
+#endif
+    if (g_copy_until_sec > 0L && up_sec >= g_copy_until_sec) {
+        g_copy_until_sec = 0L;
+        setCopyLogsText(rhmi::kTextCopyLogs);
+    }
+}
+
+void pollUpdateHelper(long up_sec, const ServiceState& d) {
+#ifndef _WIN32
+    if (g_update_pid > 0) {
+        int status = 0;
+        const pid_t r = waitpid(g_update_pid, &status, WNOHANG);
+        if (r == g_update_pid) {
+            g_update_pid = 0;
+            const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            g_update_flow.helperExited(code, up_sec);
+        } else if (r < 0 && errno != EINTR) {
+            g_update_pid = 0;
+            g_update_flow.helperExited(-1, up_sec);
+        }
+    }
+#endif
+    const UpdateFlow::VehicleState car(d.pid != 0, !callActive() && g_last_gear != kReverseGear);
+    const UpdateFlow::Action act = g_update_flow.poll(up_sec, car);
+    executeUpdateAction(act, up_sec);
+    if (g_update_flow.takeRestartCarPlay() && d.pid == 0) {
+        launchDaemonProcess();
+    }
+}
+
+void writeVehicleCodingFiles() {
+#ifndef _WIN32
+    if (g_fw_injected) {
+        return;
+    }
+    typedef uintptr_t (*GetUsageFn)();
+    typedef void* (*UsageGetFn)(const uintptr_t* usage);
+    typedef bool (*IsVariantSetFn)(void* server, unsigned id);
+    typedef int (*GetRoleFn)(void* server);
+
+    void* sym_get = dlsym(
+        RTLD_DEFAULT, "_ZN9hmiplugin3getI17IHmiVariantServerEENS_25CPluginInstanceCacheUsageIT_EEv");
+    void* sym_use = dlsym(
+        RTLD_DEFAULT, "_ZNK9hmiplugin25CPluginInstanceCacheUsageI17IHmiVariantServerE3getEv");
+    if (sym_get == NULL || sym_use == NULL) {
+        return;
+    }
+    GetUsageFn get_usage = NULL;
+    UsageGetFn usage_get = NULL;
+    memcpy(&get_usage, &sym_get, sizeof(get_usage));
+    memcpy(&usage_get, &sym_use, sizeof(usage_get));
+    const uintptr_t usage = get_usage();
+    void* const srv = usage_get(&usage);
+    void** const vtbl = srv ? *reinterpret_cast<void***>(srv) : NULL;
+    if (vtbl == NULL || vtbl[3] == NULL) {
+        return;
+    }
+    IsVariantSetFn is_set = NULL;
+    memcpy(&is_set, &vtbl[3], sizeof(is_set));
+
+    // 1. Controller layout (F-series 5-key ZBE3 vs G-series CCS35up)
+    ControllerCoding cc;
+    cc.known = true;
+    cc.g_style = is_set(srv, kCodingVariantGStyle);
+    cc.v5141 = is_set(srv, kCodingVariant5141);
+    cc.v4e59 = is_set(srv, kCodingVariant4E59);
+    cc.v4f1e = is_set(srv, kCodingVariant4F1E);
+    cc.v5486 = is_set(srv, kCodingVariant5486);
+    if (vtbl[21] != NULL) {
+        GetRoleFn get_role = NULL;
+        memcpy(&get_role, &vtbl[21], sizeof(get_role));
+        cc.role = get_role(srv);
+    }
+    char cbuf[96];
+    formatControllerCoding(cc, cbuf, sizeof(cbuf));
+    std::string cline(cbuf);
+    cline += "\n";
+    writeFileAtomic(contract::kControllerFile,
+                    reinterpret_cast<const uint8_t*>(cline.data()), cline.size());
+
+    // 2. Brand (BMW vs MINI)
+    const VehicleBrand brand =
+        is_set(srv, kCodingVariantBrandMini) ? kVehicleBrandMini : kVehicleBrandBmw;
+    const std::string brand_line = std::string(vehicleBrandName(brand)) + "\n";
+    writeFileAtomic(contract::kBrandFile,
+                    reinterpret_cast<const uint8_t*>(brand_line.data()), brand_line.size());
+
+    // 3. Driver side (LHD vs RHD)
+    const bool lhd = is_set(srv, kCodingVariantLhd);
+    const bool rhd = is_set(srv, kCodingVariantRhd);
+    if (lhd != rhd) {
+        const std::string side_line = std::string(driverSideLabel(rhd)) + "\n";
+        writeFileAtomic(contract::kDriverSideFile,
+                        reinterpret_cast<const uint8_t*>(side_line.data()), side_line.size());
+    } else {
+        removeFile(contract::kDriverSideFile);
+    }
+
+    // 4. Vehicle series (BAUREIHE coding byte; never reads VIN)
+    const char* matched_series = NULL;
+    if (!is_set(srv, kCodingVariantSeriesUnknown)) {
+        for (size_t i = 0; i < kVehicleSeriesVariantCount; ++i) {
+            if (is_set(srv, kVehicleSeriesVariants[i].variant_id)) {
+                matched_series = kVehicleSeriesVariants[i].code;
+                break;
+            }
+        }
+    }
+    if (matched_series != NULL) {
+        const std::string series_line = std::string(matched_series) + "\n";
+        writeFileAtomic(contract::kSeriesFile,
+                        reinterpret_cast<const uint8_t*>(series_line.data()), series_line.size());
+    } else {
+        removeFile(contract::kSeriesFile);
+    }
+    appLog("coding: %s brand=%s side=%s series=%s",
+           cbuf, vehicleBrandName(brand),
+           (lhd != rhd) ? driverSideLabel(rhd) : "unknown",
+           matched_series ? matched_series : "unknown");
+#endif
 }
 
 // ---- RHMI Action & State Handlers ----
@@ -1007,6 +1353,77 @@ bool onUsbCableToggle(void*, const BmwParcelStorage&) {
         return true;
     } catch (...) {
         appLog("onUsbCableToggle: caught unexpected exception");
+        return true;
+    }
+}
+
+bool onKeepLogsToggle(void*, const BmwParcelStorage&) {
+    try {
+        if (guardedByOverlay()) {
+            return true;
+        }
+        const std::string path = std::string(g_data_dir) + "/keep_logs";
+        if (pathExists(path)) {
+            removeFile(path);
+        } else {
+            const uint8_t one[2] = {'1', '\n'};
+            writeFileAtomic(path, one, sizeof(one));
+        }
+        if (g_run_app != NULL && g_fw.update_model_bool != NULL) {
+            g_fw.update_model_bool(g_run_app, rhmi::kKeepLogsModel, pathExists(path));
+        }
+        return true;
+    } catch (...) {
+        appLog("onKeepLogsToggle: caught unexpected exception");
+        return true;
+    }
+}
+
+bool onCopyLogsRow(void*, const BmwParcelStorage&) {
+    try {
+        if (guardedByOverlay()) {
+            return true;
+        }
+#ifndef _WIN32
+        if (g_copy_pid > 0) {
+            return true;
+        }
+        g_copy_until_sec = 0L;
+        if (spawnHelperSubprocess("--copy-logs", g_copy_pid)) {
+            setCopyLogsText(rhmi::kTextCopyLogsBusy);
+        } else {
+            g_copy_until_sec = monoSeconds() + kCopyMessageHoldSec;
+            setCopyLogsText(rhmi::kTextCopyLogsFailed);
+        }
+#else
+        g_copy_until_sec = monoSeconds() + kCopyMessageHoldSec;
+        setCopyLogsText(rhmi::kTextCopyLogsFailed);
+#endif
+        return true;
+    } catch (...) {
+        appLog("onCopyLogsRow: caught unexpected exception");
+        return true;
+    }
+}
+
+bool onUpdateRow(void*, const BmwParcelStorage&) {
+    try {
+        if (guardedByOverlay()) {
+            return true;
+        }
+#ifndef _WIN32
+        if (g_update_pid > 0) {
+            return true;
+        }
+#endif
+        const ServiceState d = readCurrentServiceState();
+        const long up_sec = monoSeconds();
+        const UpdateFlow::VehicleState car(d.pid != 0, !callActive() && g_last_gear != kReverseGear);
+        const UpdateFlow::Action act = g_update_flow.press(up_sec, car);
+        executeUpdateAction(act, up_sec);
+        return true;
+    } catch (...) {
+        appLog("onUpdateRow: caught unexpected exception");
         return true;
     }
 }
@@ -1324,7 +1741,7 @@ void statusRun(void*) {
 
         driveDaemonStop();
 
-        if (g_restart_after_stop && !g_stop_pending) {
+        if (g_restart_after_stop && !g_stop_pending && !g_update_flow.blocksCarPlayStart()) {
             const ServiceState d_restart = readCurrentServiceState();
             const int64_t now_ms = monotonicMillis();
             if (d_restart.pid == 0 &&
@@ -1335,7 +1752,8 @@ void statusRun(void*) {
             }
         }
 
-        if (!g_autostart_done && g_init_time > 0 && up_sec - g_init_time >= 30) {
+        if (!g_autostart_done && g_init_time > 0 && up_sec - g_init_time >= 30 &&
+            !g_update_flow.blocksCarPlayStart()) {
             g_autostart_done = true;
             if (pathExists(std::string(g_data_dir) + "/autostart")) {
                 const ServiceState d0 = readCurrentServiceState();
@@ -1346,10 +1764,14 @@ void statusRun(void*) {
         }
 
         const ServiceState d = readCurrentServiceState();
+        pollCopyLogsHelper(up_sec);
+        pollUpdateHelper(up_sec, d);
+
         const bool connecting = d.is("connecting");
         const bool connected = d.is("connected");
         const bool trust_iphone = d.is("trust_iphone");
         const bool usb_error = d.is("usb_error");
+        setConnectingSpinner(connecting && !connected);
         bool ddp_needs_reboot = false;
 #ifndef _WIN32
         ddp_needs_reboot =
@@ -1433,6 +1855,12 @@ bool appOnInit(void* self) {
             g_fw.add_action_handler(self, rhmi::kActAutostart, d);
             d.stub = &onUsbCableToggle;
             g_fw.add_action_handler(self, rhmi::kActUsbCable, d);
+            d.stub = &onKeepLogsToggle;
+            g_fw.add_action_handler(self, rhmi::kActKeepLogs, d);
+            d.stub = &onCopyLogsRow;
+            g_fw.add_action_handler(self, rhmi::kActCopyLogs, d);
+            d.stub = &onUpdateRow;
+            g_fw.add_action_handler(self, rhmi::kActUpdate, d);
         }
         if (g_fw.add_state_handler != NULL) {
             BmwActionDelegate d;
@@ -1452,7 +1880,9 @@ bool appOnInit(void* self) {
         }
         const bool ok = (g_fw.on_init != NULL) ? g_fw.on_init(self) : true;
         g_run_app = self;
+        writeVehicleCodingFiles();
         syncSettingsModels(self);
+        makeRunnable(g_spin_runnable, &spinRun);
         makeRunnable(g_sub_runnable, &subscribeRun);
         if (g_fw.post_runnable != NULL) {
             g_fw.post_runnable(self, &g_sub_runnable, 1500U);

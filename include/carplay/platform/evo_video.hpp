@@ -75,6 +75,39 @@ private:
     bool reported_;
 };
 
+// Pure pacing helper for back-to-back wireless video frames: when frames arrive in a Wi-Fi
+// burst, spaces consecutive non-IDR frames by at least `min_interval_ms` (default 25 ms) so
+// the hardware decoder queue stays smooth without stalling.
+class WirelessFramePacer {
+public:
+    static const uint32_t kDefaultIntervalMs = 25U;
+
+    WirelessFramePacer() : min_interval_ms_(0U), has_last_(false), last_ms_(0U) {}
+
+    void setIntervalMs(uint32_t ms) { min_interval_ms_ = ms; }
+    uint32_t intervalMs() const { return min_interval_ms_; }
+    void reset() { has_last_ = false; }
+
+    /// Returns milliseconds to wait before submitting the next frame (0 for IDR or disabled).
+    uint32_t waitBeforeFrameMs(uint32_t now_ms, bool is_idr) const {
+        if (min_interval_ms_ == 0U || is_idr || !has_last_) {
+            return 0U;
+        }
+        const uint32_t elapsed = static_cast<uint32_t>(now_ms - last_ms_);
+        return (elapsed < min_interval_ms_) ? (min_interval_ms_ - elapsed) : 0U;
+    }
+
+    void noteSubmitted(uint32_t now_ms) {
+        has_last_ = true;
+        last_ms_ = now_ms;
+    }
+
+private:
+    uint32_t min_interval_ms_;
+    bool has_last_;
+    uint32_t last_ms_;
+};
+
 struct EvoVideoConfig {
     uint32_t surface_id;
     uint32_t layer_id;
@@ -82,6 +115,8 @@ struct EvoVideoConfig {
     uint32_t height;
     uint32_t display_width;
     uint32_t display_height;
+    uint32_t dst_x;
+    uint32_t frame_pacing_ms;
     float fps;
     unsigned pool_count;
     uint32_t pool_buf_size;
@@ -100,6 +135,8 @@ struct EvoVideoConfig {
           height(480U),
           display_width(800U),
           display_height(480U),
+          dst_x(0U),
+          frame_pacing_ms(0U),
           fps(0.0f),
           pool_count(4U),
           pool_buf_size(512U * 1024U),
@@ -114,11 +151,13 @@ struct EvoVideoConfig {
     void setDisplay(uint32_t canvas_width,
                     uint32_t canvas_height,
                     uint32_t panel_width,
-                    uint32_t panel_height) {
+                    uint32_t panel_height,
+                    uint32_t dest_x = 0U) {
         width = canvas_width;
         height = canvas_height;
         display_width = panel_width;
         display_height = panel_height;
+        dst_x = dest_x;
         if ((canvas_width > 1280U || canvas_height > 720U) &&
             pool_buf_size < (2U << 20)) {
             pool_buf_size = (2U << 20);
@@ -151,6 +190,11 @@ public:
     bool isReady() const;
     bool isStarted() const;
     bool firstFrameSeen() const;
+
+    /// Configures optional minimum pacing interval (ms) between consecutive non-IDR frames
+    /// (0 = disabled for wired; 25 ms recommended for wireless Wi-Fi bursts).
+    void setFramePacingMs(uint32_t ms);
+    uint32_t framePacingMs() const;
 
     /// Caches SPS/PPS Annex-B bytes and marks them to be prepended to the next IDR frame.
     void postCodecConfig(const uint8_t* data, size_t len);
@@ -232,6 +276,7 @@ private:
     uint64_t idr_seen_;
     uint64_t frames_at_start_;
     DecoderStall stall_;
+    WirelessFramePacer pacer_;
 };
 
 /// MediaSink adapter forwarding CarPlay main screen callbacks (default type 110) to EvoVideo.

@@ -1944,6 +1944,12 @@ void AlpsSppManager::handleAdvertTimer(uint32_t timer_id) {
         if (link_->isLinkUp()) {
             return;
         }
+        if (rc == 4) {
+            // ALPS status 4 (busy / SDP+RFCOMM stack not ready yet): leave the borrowed slot
+            // armed and retry on the next scheduled advertisement refresh cycle.
+            CARPLAY_LOG_INFO("alps", "advertisement refresh temporarily busy (status=4); will retry");
+            return;
+        }
         CARPLAY_LOG_WARN("alps", "advertisement refresh failed (status=%d); stopping and restoring", rc);
         last_error_ = "UUID advertisement refresh failed";
         stop();

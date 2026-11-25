@@ -384,6 +384,38 @@ bool loadDaemonConfigFile(const std::string& path,
                 }
             }
             out.oem_label = val;
+        } else if (key == "right_hand_drive") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for right_hand_drive";
+                return false;
+            }
+            out.has_right_hand_drive = true;
+            out.right_hand_drive = b;
+        } else if (key == "vehicle_model") {
+            if (val.size() > 48U) {
+                error_out = path + ": invalid vehicle_model (max 48 characters)";
+                return false;
+            }
+            for (size_t i = 0; i < val.size(); ++i) {
+                const unsigned char ch = static_cast<unsigned char>(val[i]);
+                if (ch < 0x20U || ch > 0x7EU) {
+                    error_out = path + ": invalid vehicle_model (printable ASCII expected)";
+                    return false;
+                }
+            }
+            out.vehicle_model = val;
+        } else if (key == "kombi_nav") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for kombi_nav";
+                return false;
+            }
+            out.kombi_nav = b;
+        } else if (key == "wireless_frame_pacing_ms") {
+            if (!parseUintRange(val, 0UL, 50UL, u)) {
+                error_out = path + ": invalid wireless_frame_pacing_ms (0..50)";
+                return false;
+            }
+            out.wireless_frame_pacing_ms = static_cast<uint32_t>(u);
         } else if (key == "usb_port") {
             if (!val.empty() && !isValidUsbPortName(val)) {
                 error_out = path + ": invalid usb_port (" + val + ")";
@@ -489,6 +521,11 @@ void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig
     daemon_cfg.oem_icon_visible = file_cfg.oem_icon_visible;
     daemon_cfg.oem_icon_path = file_cfg.oem_icon;
     daemon_cfg.oem_label = file_cfg.oem_label;
+    daemon_cfg.has_right_hand_drive = file_cfg.has_right_hand_drive;
+    daemon_cfg.right_hand_drive = file_cfg.right_hand_drive;
+    daemon_cfg.vehicle_model = file_cfg.vehicle_model;
+    daemon_cfg.kombi_config.enabled = file_cfg.kombi_nav;
+    daemon_cfg.wireless_frame_pacing_ms = file_cfg.wireless_frame_pacing_ms;
     if (!file_cfg.usb_port.empty()) {
         daemon_cfg.connectivity_config.usb_host_config.usb_port_filter = file_cfg.usb_port;
     }

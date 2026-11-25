@@ -13,6 +13,7 @@
 #endif
 
 #include "carplay/platform/file_util.hpp"
+#include "carplay/platform/kept_log.hpp"
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/net_compat.hpp"
 
@@ -44,6 +45,15 @@ bool ensureDirExists(const std::string& path) {
 #endif
 }
 
+bool readSmallTextFile(const std::string& path, std::string& out, size_t max_bytes) {
+    std::vector<uint8_t> bytes;
+    if (readFileBounded(path, max_bytes, bytes) != kFileReadOk || bytes.empty()) {
+        return false;
+    }
+    out.assign(reinterpret_cast<const char*>(&bytes[0]), bytes.size());
+    return true;
+}
+
 }  // namespace
 
 CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
@@ -72,6 +82,10 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       knob_(),
       touch_(),
       input_bridge_(NULL),
+      route_guidance_(),
+      kombi_hud_(config.kombi_config),
+      kombi_attached_(false),
+      last_log_trim_ms_(0),
       control_(),
       peek_(),
       volume_state_(),
@@ -153,30 +167,102 @@ bool CarPlayDaemon::start() {
                          config_.data_dir.c_str(), storageStatusName(pair_status));
     }
 
+    // Read optional vehicle coding exported by libEntryCarPlay.so on HmiMain3D startup
+    // (controller layout, BMW/MINI brand, LHD/RHD driver side, BAUREIHE series; never VIN).
+    if (!config_.knob_config.controller_coding.known && !config_.controller_coding_file.empty()) {
+        std::string coding_text;
+        if (readSmallTextFile(config_.controller_coding_file, coding_text, 256U)) {
+            ControllerCoding parsed;
+            if (parseControllerCoding(coding_text.c_str(), parsed)) {
+                config_.knob_config.controller_coding = parsed;
+                CARPLAY_LOG_INFO("daemon", "CarPlayDaemon: vehicle controller coding %s",
+                                 coding_text.c_str());
+            }
+        }
+    }
+    VehicleBrand brand = kVehicleBrandBmw;
+    if (!config_.brand_coding_file.empty()) {
+        std::string brand_text;
+        if (readSmallTextFile(config_.brand_coding_file, brand_text, 64U)) {
+            if (parseVehicleBrand(brand_text.c_str(), brand)) {
+                CARPLAY_LOG_INFO("daemon", "CarPlayDaemon: vehicle brand=%s",
+                                 vehicleBrandName(brand));
+            }
+        }
+    }
+    bool coded_rhd = false;
+    bool has_coded_rhd = false;
+    if (!config_.driver_side_coding_file.empty()) {
+        std::string side_text;
+        if (readSmallTextFile(config_.driver_side_coding_file, side_text, 64U)) {
+            if (parseDriverSide(side_text.c_str(), coded_rhd)) {
+                has_coded_rhd = true;
+            }
+        }
+    }
+    std::string coded_series;
+    if (!config_.series_coding_file.empty()) {
+        std::string series_text;
+        if (readSmallTextFile(config_.series_coding_file, series_text, 64U)) {
+            parseVehicleSeries(series_text.c_str(), coded_series);
+        }
+    }
+
     // Discover display dimensions dynamically from LayerManager when enabled.
-    uint32_t w = config_.fallback_width;
-    uint32_t h = config_.fallback_height;
+    uint32_t panel_w = config_.fallback_width;
+    uint32_t panel_h = config_.fallback_height;
     if (config_.query_display_from_ilm) {
         EvoIlm ilm(config_.video_config.ilm_ctl_path,
                    config_.video_config.compositor_conf_path);
         uint32_t ilm_w = 0U;
         uint32_t ilm_h = 0U;
         if (ilm.screenSize(ilm_w, ilm_h) && ilm_w > 0U && ilm_h > 0U) {
-            w = ilm_w;
-            h = ilm_h;
-            CARPLAY_LOG_INFO("daemon", "CarPlayDaemon: LayerManager reported screen %ux%u", w, h);
+            panel_w = ilm_w;
+            panel_h = ilm_h;
+            CARPLAY_LOG_INFO("daemon", "CarPlayDaemon: LayerManager reported screen %ux%u",
+                             panel_w, panel_h);
         }
+    }
+    const uint32_t bezel_margin = miniRoundBezelMarginPx(brand, panel_w);
+    uint32_t w = (panel_w > 2U * bezel_margin) ? (panel_w - 2U * bezel_margin) : panel_w;
+    uint32_t h = panel_h;
+    if (bezel_margin > 0U) {
+        CARPLAY_LOG_INFO("daemon", "CarPlayDaemon: MINI round bezel margin=%u px -> canvas %ux%u on %ux%u",
+                         bezel_margin, w, h, panel_w, panel_h);
     }
     if (!info::bmwEntryNav2ForDisplay(
             static_cast<int32_t>(w), static_cast<int32_t>(h),
             config_.touch_enabled, airplay_config_)) {
         w = 800U;
         h = 480U;
+        panel_w = 800U;
+        panel_h = 480U;
         info::bmwEntryNav2ForDisplay(800, 480, config_.touch_enabled, airplay_config_);
+    }
+    if (config_.has_right_hand_drive) {
+        airplay_config_.right_hand_drive = config_.right_hand_drive;
+    } else if (has_coded_rhd) {
+        airplay_config_.right_hand_drive = coded_rhd;
+    }
+    if (!config_.vehicle_model.empty()) {
+        airplay_config_.model = config_.vehicle_model;
+        airplay_config_.device_name = config_.vehicle_model;
+    } else if (!coded_series.empty()) {
+        const std::string display_model = formatVehicleDisplayModel(brand, coded_series);
+        if (!display_model.empty()) {
+            airplay_config_.model = display_model;
+            airplay_config_.device_name = display_model;
+        }
     }
     if (!config_.oem_label.empty()) {
         airplay_config_.oem_label = config_.oem_label;
+    } else if (brand == kVehicleBrandMini) {
+        airplay_config_.oem_label = "MINI";
     }
+    CARPLAY_LOG_INFO("daemon", "CarPlayDaemon: vehicle model=\"%s\" rhd=%d oem_label=\"%s\"",
+                     airplay_config_.model.c_str(),
+                     airplay_config_.right_hand_drive ? 1 : 0,
+                     airplay_config_.oem_label.c_str());
     {
         std::string icon_warn;
         const std::string icon_src = resolveOemIcons(config_.data_dir,
@@ -224,7 +310,8 @@ bool CarPlayDaemon::start() {
     }
     display_width_ = w;
     display_height_ = h;
-    config_.video_config.setDisplay(display_width_, display_height_, display_width_, display_height_);
+    const uint32_t video_dst_x = (panel_w >= display_width_) ? ((panel_w - display_width_) / 2U) : 0U;
+    config_.video_config.setDisplay(display_width_, display_height_, panel_w, panel_h, video_dst_x);
 
     if (config_.enable_control) {
         if (!control_.start(config_.control_name.c_str(),
@@ -314,8 +401,15 @@ bool CarPlayDaemon::start() {
         br_cfg.phone_to_idrive = in_call_;
         input_bridge_ = new EvoInputBridge(reactor_, *server_, br_cfg, this);
         touch_.setDisplaySize(display_width_, display_height_);
+        if (video_dst_x > 0U) {
+            touch_.setScaleOffset(1.0, 1.0, -static_cast<double>(video_dst_x), 0.0);
+        }
         input_bridge_->attach(&knob_, &touch_);
 
+        if (config_.kombi_config.enabled) {
+            knob_.setPeer(&kombi_hud_);
+            kombi_attached_ = true;
+        }
         if (!knob_.start(config_.knob_config, NULL, NULL)) {
             CARPLAY_LOG_WARN("daemon", "CarPlayDaemon: EvoKnob unavailable");
         }
@@ -565,6 +659,12 @@ void CarPlayDaemon::stop() {
     knob_.setAppKeyCallback(NULL, NULL);
     touch_.stop();
     knob_.stop();
+    if (kombi_attached_) {
+        knob_.setPeer(NULL);
+        kombi_attached_ = false;
+    }
+    route_guidance_.reset();
+    kombi_hud_.onSessionEnded();
 
     if (input_bridge_ != NULL) {
         input_bridge_->setOwned(false);
@@ -844,6 +944,14 @@ void CarPlayDaemon::onTimer(uint32_t /*timer_id*/) {
     if (!started_ || stopping_) {
         return;
     }
+#ifndef _WIN32
+    if (now_ms - last_log_trim_ms_ >= 5000 && !config_.data_dir.empty()) {
+        last_log_trim_ms_ = now_ms;
+        const std::string kept = config_.data_dir + "/carplayd.log";
+        const std::string kept_old = config_.data_dir + "/carplayd.old.log";
+        rotateKeptLogIfNeeded(STDERR_FILENO, kept.c_str(), kept_old.c_str());
+    }
+#endif
     if (st != breadcrumb_state_ || now_ms - breadcrumb_ms_ >= 30000) {
         writeBreadcrumb(st != breadcrumb_state_ ? "state change" : "periodic");
     }
@@ -1044,6 +1152,9 @@ void CarPlayDaemon::activateSessionFocus() {
 
 void CarPlayDaemon::onSessionActive(session::Session& /*session*/) {
     connectivity_.onAirPlaySessionStarted();
+    video_.setFramePacingMs(connectivity_.activeTransport() == kActiveWireless
+                                ? config_.wireless_frame_pacing_ms
+                                : 0U);
     activateSessionFocus();
 }
 
@@ -1088,6 +1199,8 @@ void CarPlayDaemon::onDebugLog(const std::string& message) {
 
 void CarPlayDaemon::onSessionEnded(session::Session& /*session*/) {
     connectivity_.onAirPlaySessionEnded();
+    route_guidance_.reset();
+    kombi_hud_.onSessionEnded();
     session_focus_initialized_ = false;
     stream_started_ms_ = 0;
     last_keyframe_req_ms_ = 0;
@@ -1119,6 +1232,9 @@ void CarPlayDaemon::onScreenStreamActive(int32_t type, bool active) {
         activateSessionFocus();
         ensureVideoStarted();
         if (type == 110) {
+            video_.setFramePacingMs(connectivity_.activeTransport() == kActiveWireless
+                                        ? config_.wireless_frame_pacing_ms
+                                        : 0U);
             stream_started_ms_ = monotonicMillis();
             last_keyframe_req_ms_ = 0;
         }
@@ -1183,6 +1299,11 @@ void CarPlayDaemon::onVideoFrame(int32_t type,
 
 void CarPlayDaemon::onIapMessage(const uint8_t* data, size_t len) {
     connectivity_.onAirPlayIapMessage(data, len);
+    if (config_.kombi_config.enabled && data != NULL && len > 0U) {
+        if (route_guidance_.feedCsmBytes(data, len)) {
+            kombi_hud_.updateGuidance(route_guidance_.snapshot());
+        }
+    }
 }
 
 // ---- EvoInputListener ----

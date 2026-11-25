@@ -23,6 +23,18 @@ from pathlib import Path
 
 FIXED_DATE = (2026, 1, 1, 0, 0, 0)
 
+
+def read_project_version():
+    vfile = Path(__file__).resolve().parent.parent / "VERSION"
+    if vfile.is_file():
+        v = vfile.read_text(encoding="utf-8").strip()
+        if v:
+            return v
+    return "0.1.0-alpha.13"
+
+
+VERSION = read_project_version()
+
 # Language codes expected by BMW HU_ENTRYNAV2 HmiMain3D (matching PluginsCoded apps).
 LANGS = (
     ("de", "Deutsch"),
@@ -33,11 +45,13 @@ LANGS = (
     ("fr-FR", "Francais"),
     ("fr-CA", "Francais (CA)"),
     ("it", "Italiano"),
+    ("pl", "Polski"),
     ("pt", "Portugues"),
     ("ru", "Russian"),
+    ("tr", "Turkce"),
 )
 
-# English fallback strings used across all language files (ASCII-only for iDrive safety).
+# English base strings used across all language files (ASCII-only for iDrive safety).
 TEXTS = {
     1: "Apple CarPlay",
     2: "Apple CarPlay: Connecting...",
@@ -58,14 +72,252 @@ TEXTS = {
     22: "COM / wheel phone: CarPlay phone",
     23: "MENU: iDrive  OPTION: this menu",
     24: "USB: plug iPhone data cable in",
-    25: "EntryNav2-CarPlay v0.1.0-alpha.12",
+    25: "EntryNav2-CarPlay " + VERSION,
     28: "Tap Trust on your iPhone",
-    29: "Help - v0.1.0-alpha.12",
+    29: "Help - " + VERSION,
     30: " ",
+    31: "Keep logs",
+    # Copy logs to USB button states
+    40: "Copy logs to USB stick",
+    41: "Copying logs...",
+    42: "Logs copied to USB stick",
+    43: "No USB stick found",
+    44: "No logs: tick Keep logs",
+    45: "Copy failed",
+    # Update from USB stick button states
+    46: "Update from USB stick",
+    47: "Reading USB stick...",
+    48: "Install the update",
+    49: "Install the older version",
+    50: "Reinstall this version",
+    51: "Finish the update",
+    52: "Already up to date",
+    53: "No update on USB stick",
+    54: "Update not valid",
+    55: "Update not for this car",
+    56: "Stopping CarPlay...",
+    57: "Installing: keep ignition on",
+    58: "Installed: iDrive restarting",
+    59: "Installed: restart iDrive",
+    60: "Update failed: nothing changed",
+    61: "Incomplete: install it again",
+    62: "Busy: try again shortly",
+    63: "Installation not recognised",
+    64: "Not during a call or in reverse",
 }
 
-# Optional per-language overrides (same fallback pattern: English base + overrides).
-LANG_TEXTS = {}
+# Per-language ASCII overrides (English base fills any omitted ID).
+LANG_TEXTS = {
+    "tr": {
+        2: "Apple CarPlay: Baglaniyor...",
+        3: "Apple CarPlay (BT ses icin yeniden baslat)",
+        4: "Apple CarPlay: USB Hatasi",
+        5: "Apple CarPlay: iPhone'a Guven",
+        10: "Apple CarPlay'i Baslat",
+        11: "Apple CarPlay'i Durdur",
+        13: "iPhone'a baglaniyor...",
+        14: "Apple CarPlay'i Ac",
+        15: "Otomatik baslat",
+        16: "Yardim",
+        17: "Kablosuz yerine USB kablosu",
+        18: "CarPlay Baslat (BT ses icin yeniden baslat)",
+        19: "USB hatasi - CarPlay'i yeniden baslat",
+        20: "NAV / MAP: CarPlay navigasyon",
+        21: "MEDIA: CarPlay (2x MEDIA geri doner)",
+        22: "COM / direksiyon: CarPlay telefon",
+        23: "MENU: iDrive  OPTION: bu menu",
+        24: "USB: iPhone veri kablosunu takin",
+        28: "iPhone ekraninda Guven'e dokunun",
+        29: "Yardim - " + VERSION,
+        31: "Kayitlari sakla",
+        40: "Kayitlari USB bellege kopyala",
+        41: "Kayitlar kopyalaniyor...",
+        42: "Kayitlar USB bellege kopyalandi",
+        43: "USB bellek bulunamadi",
+        44: "Kayit yok: Kayitlari sakla secin",
+        45: "Kopyalama basarisiz",
+        46: "USB bellekten guncelle",
+        47: "USB bellek okunuyor...",
+        48: "Guncellemeyi yukle",
+        49: "Eski surumu yukle",
+        50: "Bu surumu yeniden yukle",
+        51: "Guncellemeyi tamamla",
+        52: "Zaten guncel",
+        53: "USB bellekte guncelleme yok",
+        54: "Guncelleme gecersiz",
+        55: "Guncelleme bu arac icin degil",
+        56: "CarPlay durduruluyor...",
+        57: "Yukleniyor: kontagi kapatmayin",
+        58: "Yuklendi: iDrive yeniden basliyor",
+        59: "Yuklendi: iDrive'i yeniden baslatin",
+        60: "Guncelleme basarisiz: degisiklik yok",
+        61: "Yarim kaldi: tekrar yukleyin",
+        62: "Mesgul: birazdan tekrar deneyin",
+        63: "Kurulum taninmadi",
+        64: "Aramada veya geri viteste yapilamaz",
+    },
+    "de": {
+        2: "Apple CarPlay: Verbindet...",
+        10: "Apple CarPlay starten",
+        11: "Apple CarPlay beenden",
+        13: "Verbindung zum iPhone...",
+        14: "Apple CarPlay oeffnen",
+        15: "Automatisch starten",
+        16: "Hilfe",
+        17: "USB-Kabel statt WLAN",
+        20: "NAV / MAP: CarPlay Navigation",
+        21: "MEDIA: CarPlay (2x MEDIA zurueck)",
+        22: "COM / Lenkrad: CarPlay Telefon",
+        23: "MENU: iDrive  OPTION: dieses Menue",
+        24: "USB: iPhone Datenkabel anschliessen",
+        28: "Auf dem iPhone Vertrauen tippen",
+        29: "Hilfe - " + VERSION,
+        31: "Protokolle behalten",
+        40: "Protokolle auf USB kopieren",
+        41: "Protokolle werden kopiert...",
+        42: "Protokolle auf USB kopiert",
+        43: "Kein USB-Stick gefunden",
+        44: "Keine Protokolle: Option aktivieren",
+        45: "Kopieren fehlgeschlagen",
+        46: "Ueber USB-Stick aktualisieren",
+        47: "USB-Stick wird gelesen...",
+        48: "Update installieren",
+        49: "Aeltere Version installieren",
+        50: "Version neu installieren",
+        51: "Update abschliessen",
+        52: "Bereits aktuell",
+        53: "Kein Update auf USB-Stick",
+        54: "Update ungueltig",
+        55: "Update nicht fuer dieses Fahrzeug",
+        56: "CarPlay wird beendet...",
+        57: "Installation: Zuendung anlassen",
+        58: "Installiert: iDrive startet neu",
+        59: "Installiert: iDrive neu starten",
+        60: "Update fehlgeschlagen",
+        61: "Unvollstaendig: erneut installieren",
+        62: "Beschaeftigt: kurz warten",
+        63: "Installation nicht erkannt",
+        64: "Nicht bei Anruf oder Rueckwaertsgang",
+    },
+    "fr-FR": {
+        2: "Apple CarPlay : connexion...",
+        10: "Demarrer Apple CarPlay",
+        11: "Arreter Apple CarPlay",
+        13: "Connexion a l'iPhone...",
+        14: "Ouvrir Apple CarPlay",
+        15: "Demarrer automatiquement",
+        16: "Aide",
+        17: "Cable USB au lieu du sans-fil",
+        20: "NAV / MAP : navigation CarPlay",
+        21: "MEDIA : CarPlay (2x MEDIA retour)",
+        22: "COM / volant : telephone CarPlay",
+        23: "MENU : iDrive  OPTION : ce menu",
+        24: "USB : brancher le cable iPhone",
+        28: "Appuyer sur Se fier sur l'iPhone",
+        29: "Aide - " + VERSION,
+        31: "Conserver les journaux",
+        40: "Copier les journaux sur cle USB",
+        41: "Copie des journaux...",
+        42: "Journaux copies sur la cle USB",
+        43: "Aucune cle USB trouvee",
+        44: "Aucun journal : cocher Conserver",
+        45: "Echec de la copie",
+        46: "Mettre a jour par cle USB",
+        47: "Lecture de la cle USB...",
+        48: "Installer la mise a jour",
+        49: "Installer l'ancienne version",
+        50: "Reinstaller cette version",
+        51: "Terminer la mise a jour",
+        52: "Deja a jour",
+        53: "Aucune mise a jour sur la cle",
+        54: "Mise a jour non valide",
+        55: "Mise a jour incompatible",
+        56: "Arret de CarPlay...",
+        57: "Installation : garder le contact",
+        58: "Installe : iDrive redemarre",
+        59: "Installe : redemarrer l'iDrive",
+        60: "Echec : rien n'a change",
+        61: "Incomplet : reinstaller",
+        62: "Occupe : reessayer",
+        63: "Installation non reconnue",
+        64: "Pas pendant un appel ou marche arr.",
+    },
+    "it": {
+        2: "Apple CarPlay: Connessione...",
+        10: "Avvia Apple CarPlay",
+        11: "Arresta Apple CarPlay",
+        13: "Connessione all'iPhone...",
+        14: "Apri Apple CarPlay",
+        15: "Avvio automatico",
+        16: "Aiuto",
+        17: "Cavo USB invece del wireless",
+        29: "Aiuto - " + VERSION,
+        31: "Conserva log",
+        40: "Copia log su chiavetta USB",
+        41: "Copia log in corso...",
+        42: "Log copiati su chiavetta USB",
+        43: "Nessuna chiavetta USB trovata",
+        44: "Nessun log: attiva Conserva log",
+        45: "Copia non riuscita",
+        46: "Aggiorna da chiavetta USB",
+        47: "Lettura chiavetta USB...",
+        48: "Installa aggiornamento",
+        49: "Installa versione precedente",
+        50: "Reinstalla questa versione",
+        51: "Completa aggiornamento",
+        52: "Gia aggiornato",
+        53: "Nessun aggiornamento su USB",
+        54: "Aggiornamento non valido",
+        55: "Aggiornamento non compatibile",
+        56: "Arresto CarPlay...",
+        57: "Installazione: quadro acceso",
+        58: "Installato: riavvio iDrive",
+        59: "Installato: riavvia iDrive",
+        60: "Aggiornamento fallito",
+        61: "Incompleto: reinstalla",
+        62: "Occupato: riprova",
+        63: "Installazione non riconosciuta",
+        64: "Non in chiamata o retromarcia",
+    },
+    "pl": {
+        2: "Apple CarPlay: Laczenie...",
+        10: "Uruchom Apple CarPlay",
+        11: "Zatrzymaj Apple CarPlay",
+        13: "Laczenie z iPhone...",
+        14: "Otworz Apple CarPlay",
+        15: "Uruchamiaj automatycznie",
+        16: "Pomoc",
+        17: "Kabel USB zamiast Wi-Fi",
+        29: "Pomoc - " + VERSION,
+        31: "Zachowaj logi",
+        40: "Kopiuj logi na pendrive USB",
+        41: "Kopiowanie logow...",
+        42: "Logi skopiowane na USB",
+        43: "Brak pendrive USB",
+        44: "Brak logow: wlacz Zachowaj logi",
+        45: "Kopiowanie nieudane",
+        46: "Aktualizuj z pendrive USB",
+        47: "Odczyt pendrive USB...",
+        48: "Zainstaluj aktualizacje",
+        49: "Zainstaluj starsza wersje",
+        50: "Przeinstaluj ta wersje",
+        51: "Dokoncz aktualizacje",
+        52: "Wersja aktualna",
+        53: "Brak aktualizacji na USB",
+        54: "Nieprawidlowa aktualizacja",
+        55: "Nie dla tego pojazdu",
+        56: "Zatrzymywanie CarPlay...",
+        57: "Instalacja: nie wylaczaj zaplonu",
+        58: "Zainstalowano: restart iDrive",
+        59: "Zainstalowano: zrestartuj iDrive",
+        60: "Blad aktualizacji: bez zmian",
+        61: "Niekompletna: zainstaluj ponownie",
+        62: "Zajety: sprobuj za chwile",
+        63: "Nierozpoznana instalacja",
+        64: "Nie podczas rozmowy lub cofania",
+    },
+}
+LANG_TEXTS["fr-CA"] = dict(LANG_TEXTS["fr-FR"])
 
 # Spinner animation IDs referenced by rhmi::kImgSpinFirst / kSpinFrames in hold_machine.hpp.
 SPIN_FIRST_ID = 55010
@@ -184,122 +436,162 @@ def _sd_round_box(px, py, cx, cy, hw, hh, rad):
     return math.hypot(dx, dy) + min(max(qx, qy), 0.0) - rad
 
 
-def _sd_triangle(px, py, ax, ay, bx, by, cx, cy):
-    def edge(x0, y0, x1, y1):
-        ex = x1 - x0
-        ey = y1 - y0
-        vx = px - x0
-        vy = py - y0
-        t = (vx * ex + vy * ey) / (ex * ex + ey * ey)
-        t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
-        return math.hypot(vx - ex * t, vy - ey * t), ex * vy - ey * vx
+def _sd_segment(px, py, ax, ay, bx, by):
+    pax = px - ax
+    pay = py - ay
+    bax = bx - ax
+    bay = by - ay
+    denom = bax * bax + bay * bay
+    h = 0.0 if denom < 1e-12 else max(0.0, min(1.0, (pax * bax + pay * bay) / denom))
+    return math.hypot(pax - bax * h, pay - bay * h)
 
-    d0, c0 = edge(ax, ay, bx, by)
-    d1, c1 = edge(bx, by, cx, cy)
-    d2, c2 = edge(cx, cy, ax, ay)
+
+def _sd_triangle(px, py, ax, ay, bx, by, cx, cy):
+    """Exact signed distance to a triangle (negative inside, positive outside)."""
+    e0x, e0y = bx - ax, by - ay
+    e1x, e1y = cx - bx, cy - by
+    e2x, e2y = ax - cx, ay - cy
+    v0x, v0y = px - ax, py - ay
+    v1x, v1y = px - bx, py - by
+    v2x, v2y = px - cx, py - cy
+
+    d0 = _sd_segment(px, py, ax, ay, bx, by)
+    d1 = _sd_segment(px, py, bx, by, cx, cy)
+    d2 = _sd_segment(px, py, cx, cy, ax, ay)
     d = min(d0, d1, d2)
-    inside = (c0 >= 0.0 and c1 >= 0.0 and c2 >= 0.0) or (c0 <= 0.0 and c1 <= 0.0 and c2 <= 0.0)
-    return -d if inside else d
+
+    s = 1.0 if (e0x * e2y - e0y * e2x) < 0.0 else -1.0
+    c0 = s * (v0x * e0y - v0y * e0x)
+    c1 = s * (v1x * e1y - v1y * e1x)
+    c2 = s * (v2x * e2y - v2y * e2x)
+    if c0 <= 0.0 and c1 <= 0.0 and c2 <= 0.0:
+        return -d
+    return d
+
+
+def _sd_c_arc_beveled(px, py, cx, cy, r_mid, half_thick, open_half_rad, cap_round):
+    """Exact SDF to a C-shaped ring open to the right (+x) with radial flat ends and softly
+    rounded corners (matching the classic CarPlay C-ring silhouette).
+    """
+    dx = px - cx
+    dy = abs(py - cy)  # symmetric across x-axis
+    r = math.hypot(dx, dy)
+    ang = math.atan2(dy, dx)
+
+    inner_ht = max(0.0, half_thick - cap_round)
+    r_in = r_mid - inner_ht
+    r_out = r_mid + inner_ht
+
+    # Closest point on the radial end-cap line segment at angle open_half_rad.
+    ca = math.cos(open_half_rad)
+    sa = math.sin(open_half_rad)
+    ax, ay = r_in * ca, r_in * sa
+    bx, by = r_out * ca, r_out * sa
+    d_cap = _sd_segment(dx, dy, ax, ay, bx, by) - cap_round
+
+    if ang < open_half_rad:
+        return d_cap
+
+    # Inside the angular span [open_half_rad, pi]: check radial ring distance and angular cut distance.
+    d_radial = abs(r - r_mid) - inner_ht
+    # Distance to the radial cut line (positive inside the arc, 0 on the cut line).
+    # Unit normal pointing into the arc from the cut ray is (-sa, ca).
+    dist_from_cut = -dx * sa + dy * ca
+    if dist_from_cut < cap_round:
+        # Near the radial end-cap: smoothly blend into the rounded corner cap.
+        return min(d_cap, max(d_radial - cap_round, cap_round - dist_from_cut - cap_round))
+    return d_radial - cap_round
+
+
+def _sd_carplay_glyph(nx, ny):
+    """Signed distance to the frameless CarPlay C-ring + play-triangle icon in normalized [-1, 1]
+    coordinates (y down). Negative inside, positive outside.
+    """
+    # 1. Bold frameless C-ring open +/-21.5 deg on the right, with gently rounded radial end-caps.
+    d_arc = _sd_c_arc_beveled(nx, ny, 0.0, 0.0, 0.855, 0.105, math.radians(21.5), 0.028)
+
+    # 2. Large centered right-pointing play triangle with crisp gently rounded corners.
+    d_play = _sd_triangle(nx, ny, -0.24, -0.44, -0.24, 0.44, 0.54, 0.0) - 0.035
+
+    return min(d_arc, d_play)
 
 
 def make_entry_icon(w=63, h=54):
-    """Generate an original 63x54 RGBA icon: rounded cyan-blue projection badge with play glyph."""
+    """Generate a 63x54 RGBA BMW iDrive monochrome white CarPlay C+Play icon with soft shadow."""
     rows = [bytearray(w * 4) for _ in range(h)]
     cx = (w - 1) * 0.5
     cy = (h - 1) * 0.5
+    scale = 23.0
+
+    # Pass 1: soft subtle drop shadow (matches BMW iDrive native menu icons).
+    sh_ox, sh_oy = 1.2, 1.8
     for y in range(h):
         row = rows[y]
-        t_y = y / float(h - 1)
-        bg_r = int(20 + 18 * (1.0 - t_y))
-        bg_g = int(105 + 75 * (1.0 - t_y))
-        bg_b = int(215 + 30 * (1.0 - t_y))
         for x in range(w):
-            # Outer rounded badge
-            d_box = _sd_round_box(x, y, cx, cy, 22.0, 20.0, 8.5)
-            cov = max(0.0, min(1.0, 0.7 - d_box))
-            if cov > 0.0:
-                _blend_pixel(row, x, bg_r, bg_g, bg_b, int(cov * 255.0 + 0.5))
-                # Subtle inner highlight border
-                d_rim = abs(d_box + 1.2) - 0.6
-                if d_rim < 0.8:
-                    rim_cov = max(0.0, min(1.0, 0.7 - d_rim)) * cov
-                    _blend_pixel(row, x, 190, 235, 255, int(rim_cov * 95.0))
+            nx = (x - cx - sh_ox) / scale
+            ny = (y - cy - sh_oy) / scale
+            d_px = _sd_carplay_glyph(nx, ny) * scale
+            if d_px < 3.5:
+                t = max(0.0, min(1.0, (3.5 - d_px) / 4.2))
+                sa = int(128.0 * t * t)
+                if sa > 0:
+                    _blend_pixel(row, x, 0, 0, 0, sa)
 
-            # Left dock column (three small rounded white tiles)
-            for idx_dot, dy in enumerate((-7.5, 0.0, 7.5)):
-                d_dot = _sd_round_box(x, y, cx - 10.5, cy + dy, 2.3, 2.3, 1.0)
-                dcov = max(0.0, min(1.0, 0.6 - d_dot))
-                if dcov > 0.0:
-                    _blend_pixel(row, x, 245, 250, 255, int(dcov * 245.0))
-
-            # Play triangle on right side (generic media/projection symbol)
-            d_tri = _sd_triangle(x, y, cx - 1.5, cy - 8.5, cx - 1.5, cy + 8.5, cx + 13.0, cy)
-            tcov = max(0.0, min(1.0, 0.6 - d_tri))
-            if tcov > 0.0:
-                _blend_pixel(row, x, 255, 255, 255, int(tcov * 255.0))
+    # Pass 2: crisp iDrive UI white CarPlay glyph with subtle vertical luminance gradient.
+    for y in range(h):
+        row = rows[y]
+        t_y = y / float(max(1, h - 1))
+        lum = int(253 - 13 * t_y)
+        for x in range(w):
+            nx = (x - cx) / scale
+            ny = (y - cy) / scale
+            d_px = _sd_carplay_glyph(nx, ny) * scale
+            if d_px < 0.85:
+                cov = max(0.0, min(1.0, 0.55 - d_px))
+                _blend_pixel(row, x, lum, lum, min(255, lum + 2), int(cov * 255.0 + 0.5))
 
     return encode_rgba_png(w, h, rows)
 
 
 def make_preview_image(w=549, h=484):
-    """Generate an original 549x484 RGBA preview image for the iDrive Media preview pane."""
-    # Precompute a vertical slate gradient row template, then paint geometric shapes via bounding boxes.
-    rows = []
+    """Generate a 549x484 RGBA iDrive dark-vignette preview pane with silver-white CarPlay icon."""
+    rows = [bytearray(w * 4) for _ in range(h)]
+    cx = w * 0.5
+    cy = h * 0.5
+
+    # Soft dark rounded-square vignette fading smoothly to transparent edges (iDrive preview look).
+    hw = 152.0
+    hh = 132.0
+    rad = 48.0
+    feather = 88.0
     for y in range(h):
-        t = y / float(h - 1)
-        r = int(14 + 10 * (1.0 - t))
-        g = int(20 + 18 * (1.0 - t))
-        b = int(34 + 28 * (1.0 - t))
-        row_px = bytes((r, g, b, 240)) * w
-        rows.append(bytearray(row_px))
+        row = rows[y]
+        for x in range(w):
+            d = _sd_round_box(x, y, cx, cy, hw, hh, rad)
+            if d < feather:
+                t = max(0.0, min(1.0, (feather - d) / (feather + 24.0)))
+                sm = t * t * (3.0 - 2.0 * t)
+                a = int(232.0 * sm)
+                if a > 0:
+                    _blend_pixel(row, x, 10, 11, 14, a)
 
-    def paint_round_box(cx, cy, hw, hh, rad, r, g, b, a):
-        x0 = max(0, int(cx - hw - 2))
-        x1 = min(w - 1, int(cx + hw + 2))
-        y0 = max(0, int(cy - hh - 2))
-        y1 = min(h - 1, int(cy + hh + 2))
-        for py in range(y0, y1 + 1):
-            row = rows[py]
-            for px in range(x0, x1 + 1):
-                d = _sd_round_box(px, py, cx, cy, hw, hh, rad)
-                if d < 0.8:
-                    cov = max(0.0, min(1.0, 0.7 - d))
-                    _blend_pixel(row, px, r, g, b, int(a * cov))
-
-    # Outer bezel card
-    paint_round_box(w * 0.5, h * 0.5, 232.0, 178.0, 26.0, 26, 38, 58, 255)
-    paint_round_box(w * 0.5, h * 0.5, 224.0, 170.0, 22.0, 18, 26, 42, 255)
-
-    # Sidebar dock on the left of the preview dashboard
-    paint_round_box(84.0, h * 0.5, 24.0, 146.0, 12.0, 32, 48, 72, 255)
-    for dy, col in ((-80.0, (48, 165, 245)), (0.0, (56, 200, 150)), (80.0, (125, 145, 240))):
-        paint_round_box(84.0, h * 0.5 + dy, 13.0, 13.0, 5.0, col[0], col[1], col[2], 255)
-
-    # Main dashboard navigation tile (left-center)
-    paint_round_box(236.0, h * 0.5, 112.0, 146.0, 16.0, 28, 66, 108, 255)
-    # Stylized route ribbon inside the nav tile
-    paint_round_box(228.0, h * 0.5 + 32.0, 52.0, 10.0, 5.0, 72, 195, 255, 235)
-    paint_round_box(270.0, h * 0.5 - 24.0, 10.0, 62.0, 5.0, 72, 195, 255, 235)
-    paint_round_box(270.0, h * 0.5 - 78.0, 18.0, 18.0, 9.0, 245, 250, 255, 245)
-
-    # Secondary media & status tiles (right column)
-    paint_round_box(426.0, h * 0.5 - 76.0, 62.0, 70.0, 14.0, 34, 88, 138, 255)
-    paint_round_box(426.0, h * 0.5 + 76.0, 62.0, 70.0, 14.0, 34, 54, 86, 255)
-
-    # Play glyph inside top-right media tile
-    tcx, tcy = 428.0, h * 0.5 - 76.0
-    for py in range(int(tcy - 28), int(tcy + 29)):
-        row = rows[py]
-        for px in range(int(tcx - 24), int(tcx + 29)):
-            d = _sd_triangle(px, py, tcx - 14.0, tcy - 20.0, tcx - 14.0, tcy + 20.0, tcx + 20.0, tcy)
-            if d < 0.8:
-                cov = max(0.0, min(1.0, 0.7 - d))
-                _blend_pixel(row, px, 240, 248, 255, int(250 * cov))
-
-    # Waveform bars inside bottom-right tile
-    for idx, bar_h in enumerate((14.0, 28.0, 20.0, 32.0, 16.0)):
-        bx = 394.0 + idx * 16.0
-        paint_round_box(bx, h * 0.5 + 76.0, 4.0, bar_h, 4.0, 120, 210, 255, 230)
+    # Crisp silver-white CarPlay C+Play glyph centered in the preview card (matching iDrive palette).
+    scale = 114.0
+    x0 = max(0, int(cx - scale * 1.10))
+    x1 = min(w - 1, int(cx + scale * 1.10))
+    y0 = max(0, int(cy - scale * 1.10))
+    y1 = min(h - 1, int(cy + scale * 1.10))
+    for y in range(y0, y1 + 1):
+        row = rows[y]
+        t_y = (y - y0) / float(max(1, y1 - y0))
+        lum = int(222 - 44 * t_y)
+        for x in range(x0, x1 + 1):
+            nx = (x - cx) / scale
+            ny = (y - cy) / scale
+            d_px = _sd_carplay_glyph(nx, ny) * scale
+            if d_px < 1.2:
+                cov = max(0.0, min(1.0, 0.65 - d_px * 0.7))
+                _blend_pixel(row, x, lum, lum + 1, min(255, lum + 4), int(cov * 246.0 + 0.5))
 
     return encode_rgba_png(w, h, rows)
 
@@ -311,25 +603,50 @@ def make_clear_png(w=549, h=484):
 
 
 def make_spinner_frame(frame_idx, total_frames=SPIN_FRAMES, w=63, h=54):
-    """Generate one frame of a 63x54 RGBA 8-dot circular spinner."""
+    """Generate one frame of a 63x54 RGBA BMW iDrive circular quarter-arc spinner.
+
+    Clean dark-grey circular track with a crisp 90-degree bright white arc stepping
+    45 degrees clockwise per frame (8 frames total).
+    """
     rows = [bytearray(w * 4) for _ in range(h)]
     cx = (w - 1) * 0.5
     cy = (h - 1) * 0.5
-    orbit_r = 16.0
-    for dot in range(total_frames):
-        angle = (2.0 * math.pi * dot) / total_frames - math.pi * 0.5
-        dx = cx + orbit_r * math.cos(angle)
-        dy = cy + orbit_r * math.sin(angle)
-        age = (frame_idx - dot) % total_frames
-        alpha = int(255 * max(0.18, 1.0 - age / float(total_frames)))
-        dot_r = 3.2 if age == 0 else 2.5
-        for py in range(max(0, int(dy - 6)), min(h, int(dy + 7))):
-            row = rows[py]
-            for px in range(max(0, int(dx - 6)), min(w, int(dx + 7))):
-                d = math.hypot(px - dx, py - dy) - dot_r
-                if d < 0.8:
-                    cov = max(0.0, min(1.0, 0.7 - d))
-                    _blend_pixel(row, px, 140, 215, 255, int(alpha * cov))
+    r_mid = 15.5
+    half_thick = 2.65
+    # Start angle steps clockwise 45 deg per frame from 12 o'clock (-pi/2).
+    start_ang = (2.0 * math.pi * frame_idx) / float(total_frames) - math.pi * 0.5
+    arc_sweep = math.pi * 0.5  # exact 90-degree white quarter arc
+
+    # Supersample 4x4 per pixel for crisp, smooth edges on both ring and 90-deg cut lines.
+    sub_offsets = (-0.375, -0.125, 0.125, 0.375)
+    for y in range(h):
+        row = rows[y]
+        for x in range(w):
+            # Quick bounding reject.
+            approx_d = abs(math.hypot(x - cx, y - cy) - r_mid) - half_thick
+            if approx_d > 1.5:
+                continue
+            ring_hits = 0
+            white_hits = 0
+            for sy in sub_offsets:
+                dy = (y + sy) - cy
+                for sx in sub_offsets:
+                    dx = (x + sx) - cx
+                    dist = math.hypot(dx, dy)
+                    if abs(dist - r_mid) <= half_thick:
+                        ring_hits += 1
+                        rel = (math.atan2(dy, dx) - start_ang) % (2.0 * math.pi)
+                        if rel <= arc_sweep:
+                            white_hits += 1
+            if ring_hits == 0:
+                continue
+            cov = ring_hits / 16.0
+            frac_white = white_hits / float(ring_hits)
+            # Dark grey track (78) + pure white 90-deg active arc (255).
+            lum = int(78 + (255 - 78) * frac_white + 0.5)
+            alpha = int(255.0 * cov + 0.5)
+            _blend_pixel(row, x, lum, lum, lum, alpha)
+
     return encode_rgba_png(w, h, rows)
 
 

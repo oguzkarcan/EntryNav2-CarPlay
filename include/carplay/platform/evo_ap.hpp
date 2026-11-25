@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "carplay/platform/ap_uapsd.hpp"
+
 namespace carplay {
 namespace platform {
 
@@ -102,7 +104,15 @@ public:
     virtual bool readFrequencyMhz(const std::string& interface_name, unsigned& mhz_out);
     virtual bool readConnectedStations(const std::string& interface_name,
                                        std::vector<std::string>& macs_out);
+
+private:
+    HostapdSocketId uapsd_reloaded_sock_;
 };
+
+/// Disables U-APSD on the car-native hostapd instance via `hostapd_cli` (safe: only issues
+/// `raw RELOAD` once per hostapd control-socket inode and only when `all_sta` is empty).
+UapsdWithdrawResult withdrawNativeApUapsd(const NativeWlanPaths& paths,
+                                          HostapdSocketId& reloaded_sock_in_out);
 
 }  // namespace platform
 }  // namespace carplay

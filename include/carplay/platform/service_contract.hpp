@@ -16,6 +16,9 @@ namespace carplay {
 namespace platform {
 namespace contract {
 
+// ---- Project version (kept in sync with VERSION and hmiapp/make_db.py) ----
+static const char* const kVersion = "0.1.0-alpha.13";
+
 // ---- System partition binaries & plugin directory (/opt) ----
 static const char* const kSupervisor = "/opt/carplay/carplay-supervisor";
 static const char* const kService = "/opt/carplay/carplayd";
@@ -31,10 +34,17 @@ static const char* const kPairingsFile = "/var/local/data/CarPlay/controller_pai
 static const char* const kAutostart = "/var/local/data/CarPlay/autostart";
 static const char* const kEntryDirect = "/var/local/data/CarPlay/entry-direct";
 static const char* const kMaintenance = "/var/local/data/CarPlay/maintenance";
+static const char* const kKeepLogs = "/var/local/data/CarPlay/keep_logs";
+static const char* const kKombiOff = "/var/local/data/CarPlay/kombi-off";
 static const char* const kUsb = "/var/local/data/CarPlay/usb";
 static const char* const kVehicle = "/var/local/data/CarPlay/vehicle";
 static const char* const kAppLog = "/var/local/data/CarPlay/app.log";
 static const char* const kAppLogOld = "/var/local/data/CarPlay/app.old.log";
+static const char* const kServiceLogKept = "/var/local/data/CarPlay/carplayd.log";
+static const char* const kServiceLogKeptOld = "/var/local/data/CarPlay/carplayd.old.log";
+static const char* const kUpdatePending = "/var/local/data/CarPlay/update-pending";
+static const char* const kUpdateReport = "/var/local/data/CarPlay/update-report.txt";
+static const char* const kKombiMarker = "/var/local/data/CarPlay/kombi-up";
 static const char* const kAppDisable = "/var/local/data/CarPlay/app.disable";
 static const char* const kKillSwitch = "/var/local/data/CarPlay/killswitch";
 static const char* const kConfigFile = "/var/local/data/CarPlay/carplay.conf";
@@ -53,6 +63,10 @@ static const char* const kDayNightFile = "/tmp/entry-carplayd-daynight";
 static const char* const kWirelessLock = "/tmp/entry-carplayd-wireless.lock";
 static const char* const kMediaRecallFile = "/tmp/entry-carplayd-media-recall";
 static const char* const kDdpNeedsRebootFile = "/tmp/entry-carplayd-ddp-needs-reboot";
+static const char* const kControllerFile = "/tmp/entry-carplayd-controller";
+static const char* const kBrandFile = "/tmp/entry-carplayd-brand";
+static const char* const kDriverSideFile = "/tmp/entry-carplayd-driver-side";
+static const char* const kSeriesFile = "/tmp/entry-carplayd-series";
 
 // ---- Runtime file in /run (root-only tmpfs, cleared across reboot) ----
 // USB configuration hold flag tested by the installed udev override rule

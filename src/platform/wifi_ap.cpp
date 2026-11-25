@@ -482,7 +482,8 @@ bool generateHostapdConfig(const WifiApConfig& cfg,
         << "channel=" << static_cast<unsigned int>(creds.channel) << "\n";
     if (cfg.ieee80211n) {
         oss << "ieee80211n=1\n"
-            << "wmm_enabled=1\n";
+            << "wmm_enabled=1\n"
+            << "uapsd_advertisement_enabled=0\n";
     }
     if (cfg.max_num_sta > 0) {
         oss << "max_num_sta=" << cfg.max_num_sta << "\n";

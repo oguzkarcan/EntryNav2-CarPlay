@@ -33,6 +33,7 @@
 #include <string.h>
 
 #include "carplay/airplay_hid.hpp"
+#include "carplay/platform/vehicle_coding.hpp"
 
 namespace carplay {
 namespace platform {
@@ -99,11 +100,15 @@ public:
           ccs_tilt_key_(kCcsKeyNone),
           ccs_dir_mask_(0),
           ccs_push_(false),
-          ccs_button_mask_(0) {
+          ccs_button_mask_(0),
+          coding_(defaultControllerCoding()) {
         for (int i = 0; i < kSlots; ++i) {
             slots_[i] = false;
         }
     }
+
+    void setControllerCoding(const ControllerCoding& coding) { coding_ = coding; }
+    const ControllerCoding& controllerCoding() const { return coding_; }
 
     static const char* slotName(int slot) {
         static const char* const kNames[kSlots] = {
@@ -175,25 +180,42 @@ public:
                 events.addKey(kCcsKeyCenter, 0U, 0U, push, "PUSH");
             }
         } else if ((fkt == 0xC47U || fkt == 0xC4FU) && n >= 1U) {
-            for (int slot = 0; slot < kSlots && static_cast<size_t>(slot) < n; ++slot) {
-                const uint8_t v = d[slot];
-                bool down = slots_[slot];
+            // Multiple physical buttons can share one logical CarPlay slot (e.g. F-series
+            // RADIO + MEDIA both map to kCodingSlotMedia), so aggregate pressed state per slot
+            // before diffing against `slots_` (otherwise an unpressed sibling byte would
+            // immediately cancel a pressed one in the same packet).
+            bool slot_seen[kSlots];
+            bool slot_down[kSlots];
+            for (int i = 0; i < kSlots; ++i) {
+                slot_seen[i] = false;
+                slot_down[i] = false;
+            }
+            for (int byte_idx = 0; byte_idx < kSlots && static_cast<size_t>(byte_idx) < n; ++byte_idx) {
+                const int slot = coding_.known ? ccs35upByteToCodingSlot(byte_idx, coding_) : byte_idx;
+                if (slot < 0 || slot >= kSlots) {
+                    continue;
+                }
+                const uint8_t v = d[byte_idx];
                 if (v == 1U || v == 2U || v == 3U) {
-                    down = true;
+                    slot_seen[slot] = true;
+                    slot_down[slot] = true;
                 } else if (v == 0U || v == 4U) {
                     // 4 = finger resting on capacitive key (not pressed).
-                    down = false;
+                    slot_seen[slot] = true;
                 }
-                if (down != slots_[slot]) {
-                    slots_[slot] = down;
-                    const uint8_t bit = slotBit(slot);
-                    if (down) {
-                        button_mask_ |= bit;
-                    } else {
-                        button_mask_ &= static_cast<uint8_t>(~bit);
-                    }
-                    events.addKey(slotKeyId(slot), bit, 0U, down, slotName(slot));
+            }
+            for (int slot = 0; slot < kSlots; ++slot) {
+                if (!slot_seen[slot] || slot_down[slot] == slots_[slot]) {
+                    continue;
                 }
+                slots_[slot] = slot_down[slot];
+                const uint8_t bit = slotBit(slot);
+                if (slot_down[slot]) {
+                    button_mask_ |= bit;
+                } else {
+                    button_mask_ &= static_cast<uint8_t>(~bit);
+                }
+                events.addKey(slotKeyId(slot), bit, 0U, slot_down[slot], slotName(slot));
             }
         }
         return events.count;
@@ -399,6 +421,16 @@ private:
                         setOlderButtonBit(kMap[i].bit, kMap[i].key, kMap[i].name, false, events);
                     }
                 }
+            } else if (coding_.known) {
+                static const unsigned kSensorBits[] = {0x01U, 0x02U, 0x04U, 0x08U, 0x10U, 0x20U, 0x40U};
+                for (size_t i = 0; i < sizeof(kSensorBits) / sizeof(kSensorBits[0]); ++i) {
+                    if ((sensor & kSensorBits[i]) != 0U) {
+                        const int slot = olderSensorToCodingSlot(kSensorBits[i], coding_);
+                        if (slot >= 0 && slot < kSlots) {
+                            setOlderButtonBit(slotBit(slot), slotKeyId(slot), slotName(slot), down, events);
+                        }
+                    }
+                }
             } else {
                 for (size_t i = 0; i < sizeof(kMap) / sizeof(kMap[0]); ++i) {
                     if ((sensor & kMap[i].bit) != 0U) {
@@ -423,6 +455,7 @@ private:
     uint8_t ccs_dir_mask_;
     bool ccs_push_;
     uint8_t ccs_button_mask_;
+    ControllerCoding coding_;
 };
 
 /// Tracks which controller protocol (CCS35up E5.03 vs older CCS E5.01) a vehicle speaks,

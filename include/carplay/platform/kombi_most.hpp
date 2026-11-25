@@ -1,0 +1,226 @@
+// EntryNav2-CarPlay F-series 6WA/KOMBI MOST HUD_Terminal navigation arrow driver.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Rides on EvoKnob's single vMOST client connection (VmostPeer) to draw CarPlay iAP2
+// RouteGuidance turn-by-turn arrows, distance, unit, and street name on F-series MOST
+// instrument clusters (HUD_Terminal FBlock 0x82, Inst 0x00).
+//
+// Safety guarantees:
+//   - Never touches G-series Ethernet KOMBI (checks /proc/net/arp for 160.48.199.98).
+//   - Respects `/var/local/data/CarPlay/kombi-off` opt-out file.
+//   - Never creates cluster fields; verifies all 6 existing field sizes via 0xC04 first.
+//   - Yields immediately without clearing if BMW OEM navigation draws on HUD_Terminal.
+//   - Handles cold-boot slow cluster latency (10 s answer wait, 20 ms pacing, max 8 in flight).
+//   - Monitors FBlock 0x52 Inst 0x00 Fkt 0xCFF to re-read picture sizes on cluster/HUD switch.
+
+#ifndef CARPLAY_PLATFORM_KOMBI_MOST_HPP
+#define CARPLAY_PLATFORM_KOMBI_MOST_HPP
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <deque>
+#include <string>
+#include <vector>
+
+#include "carplay/iap2_route_guidance.hpp"
+#include "carplay/platform/evo_knob.hpp"
+#include "carplay/platform/service_contract.hpp"
+#include "carplay/platform/thread.hpp"
+
+namespace carplay {
+namespace platform {
+
+static const uint8_t kMostHudFblock = 0x82U;
+static const uint8_t kMostHudInst = 0x00U;
+static const uint8_t kMostRegistryFblock = 0x02U;
+static const uint8_t kMostRegistryInst = 0x00U;
+static const uint16_t kMostRegistryAddr = 0x0100U;
+static const uint16_t kMostRegistryFkt = 0xA01U;
+static const uint8_t kMostNavFblock = 0x52U;
+static const uint8_t kMostNavInst = 0x00U;
+static const uint16_t kMostNavMovedFkt = 0xCFFU;
+
+enum MostHudFkt {
+    kMostHudShow = 0x204U,
+    kMostHudSwap = 0x20EU,
+    kMostHudText = 0x210U,
+    kMostHudLineWidth = 0x219U,
+    kMostHudColor = 0x21BU,
+    kMostHudPolygon = 0x21DU,
+    kMostHudEmpty = 0x220U,
+    kMostHudSize = 0xC04U
+};
+
+static const uint8_t kMostHudColorGrey = 3U;
+static const uint8_t kMostHudColorWhite = 4U;
+
+struct MostHudFieldSize {
+    uint16_t w;
+    uint16_t h;
+
+    MostHudFieldSize() : w(0U), h(0U) {}
+    MostHudFieldSize(uint16_t width, uint16_t height) : w(width), h(height) {}
+};
+
+struct MostHudCall {
+    uint16_t fkt;
+    std::vector<uint8_t> data;
+
+    MostHudCall() : fkt(0U), data() {}
+    MostHudCall(uint16_t f, const std::vector<uint8_t>& d) : fkt(f), data(d) {}
+    bool operator==(const MostHudCall& o) const { return fkt == o.fkt && data == o.data; }
+};
+
+struct MostHudPoint {
+    int16_t x;
+    int16_t y;
+
+    MostHudPoint() : x(0), y(0) {}
+    MostHudPoint(int16_t px, int16_t py) : x(px), y(py) {}
+};
+
+struct MostHudShape {
+    uint8_t color;
+    std::vector<MostHudPoint> points;
+
+    MostHudShape() : color(kMostHudColorWhite), points() {}
+};
+
+struct MostHudView {
+    iap2::KombiDirection direction;
+    std::string distance;
+    std::string unit;
+    std::string street;
+
+    MostHudView() : direction(iap2::kKombiDirNone), distance(), unit(), street() {}
+    bool operator==(const MostHudView& o) const {
+        return direction == o.direction && distance == o.distance &&
+               unit == o.unit && street == o.street;
+    }
+    bool operator!=(const MostHudView& o) const { return !(*this == o); }
+};
+
+/// Pure protocol helpers (unit-tested without vMOST daemon).
+bool parseMostCentralRegistry(const uint8_t* data,
+                              size_t len,
+                              uint8_t fblock,
+                              uint8_t inst,
+                              uint16_t& addr_out);
+bool parseMostHudFieldSize(const uint8_t* data,
+                           size_t len,
+                           uint16_t& field_out,
+                           MostHudFieldSize& size_out);
+bool validateMostHudSizes(const MostHudFieldSize sizes[6], std::string* reason_out);
+bool arpTableHasCompleteEntry(const std::string& arp_text, const std::string& ip);
+
+MostHudCall makeHudShowCall(uint16_t field, bool visible);
+MostHudCall makeHudSwapCall(uint16_t hide_field, uint16_t show_field);
+MostHudCall makeHudTextCall(uint16_t field, const std::string& utf8);
+MostHudCall makeHudEmptyCall(uint16_t field);
+MostHudCall makeHudSizeCall(uint16_t field);
+
+std::vector<MostHudShape> buildKombiArrowShapes(iap2::KombiDirection dir, uint16_t w, uint16_t h);
+void appendPictureDrawCalls(const std::vector<MostHudShape>& shapes,
+                            uint16_t buffer_field,
+                            std::vector<MostHudCall>& out);
+void buildHudViewCalls(const MostHudView& view,
+                       const MostHudView* prev_shown,
+                       MostHudFieldSize pic_size,
+                       uint16_t& visible_pic_in_out,
+                       std::vector<MostHudCall>& out);
+void buildHudClearCalls(std::vector<MostHudCall>& out);
+
+struct KombiMostConfig {
+    bool enabled;
+    std::string off_file;
+    std::string marker_file;
+    std::string ethernet_kombi_ip;
+
+    KombiMostConfig()
+        : enabled(true),
+          off_file(contract::kKombiOff),
+          marker_file(contract::kKombiMarker),
+          ethernet_kombi_ip("160.48.199.98") {}
+};
+
+class KombiMostHud : public VmostPeer {
+public:
+    enum Phase {
+        kPhaseIdle = 0,
+        kPhaseLookup = 1,
+        kPhaseSizing = 2,
+        kPhaseReady = 3,
+        kPhaseAbsent = 4,
+        kPhaseStopped = 5
+    };
+
+    explicit KombiMostHud(const KombiMostConfig& cfg = KombiMostConfig());
+    virtual ~KombiMostHud();
+
+    /// Thread-safe: called from daemon/session thread when CarPlay iAP2 RouteGuidance updates.
+    void updateGuidance(const iap2::RouteGuidanceSnapshot& snap);
+    void onSessionEnded();
+
+    // VmostPeer (invoked on EvoKnob's vMOST thread)
+    virtual bool wants(const VmostMsgView& m) const;
+    virtual void onMessage(const VmostMsgView& m);
+    virtual int dueInMs(uint32_t now_ms) const;
+    virtual void tick(uint32_t now_ms, VmostPort& port);
+    virtual void finish(VmostPort& port);
+
+    Phase phase() const { return phase_; }
+    bool isShowing() const { return showing_; }
+
+private:
+    struct PendingCall {
+        MostHudCall call;
+        uint32_t sent_ms;
+    };
+
+    void enqueueCalls(const std::vector<MostHudCall>& calls);
+    void flushQueue(uint32_t now_ms, VmostPort& port);
+    void expireTimeouts(uint32_t now_ms);
+    void setMarker(bool up);
+    bool isAllowedNow(uint32_t now_ms);
+    void startLookup(uint32_t now_ms, VmostPort& port);
+    void askAllSizes();
+    void stopWithReason(const char* why);
+    void deregisterShadows(VmostPort& port);
+
+    KombiMostConfig cfg_;
+
+    Mutex input_mu_;
+    bool has_guidance_;
+    MostHudView pending_view_;
+    uint32_t input_gen_;
+    bool session_ended_flag_;
+
+    Phase phase_;
+    uint16_t hud_addr_;
+    bool reg_shadowed_;
+    bool hud_shadowed_;
+    bool nav_shadowed_;
+    bool sizes_received_[6];
+    MostHudFieldSize sizes_[6];
+    uint32_t phase_since_ms_;
+    uint32_t last_tick_ms_;
+    uint32_t last_send_ms_;
+    uint32_t last_policy_check_ms_;
+    uint32_t seen_input_gen_;
+    unsigned consecutive_timeouts_;
+    bool allowed_;
+    bool showing_;
+    bool has_shown_view_;
+    MostHudView shown_view_;
+    uint16_t visible_pic_;
+    std::vector<uint8_t> last_moved_payload_;
+
+    std::deque<MostHudCall> send_queue_;
+    std::deque<PendingCall> in_flight_;
+};
+
+}  // namespace platform
+}  // namespace carplay
+
+#endif  // CARPLAY_PLATFORM_KOMBI_MOST_HPP
