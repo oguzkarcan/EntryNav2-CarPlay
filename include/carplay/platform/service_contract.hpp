@@ -22,8 +22,10 @@ static const char* const kVersion = "0.1.0-beta.1";
 // ---- System partition binaries & plugin directory (/opt) ----
 static const char* const kSupervisor = "/opt/carplay/carplay-supervisor";
 static const char* const kService = "/opt/carplay/carplayd";
+static const char* const kIntegrityFile = "/opt/carplay/integrity.sig";
 static const char* const kPluginDir = "/opt/hmi/data/ro/Plugins/EntryCarPlay";
 static const char* const kPluginLibrary = "/opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay";
+static const char* const kPluginSharedLib = "/opt/hmi/data/ro/Plugins/EntryCarPlay/libEntryCarPlay.so";
 static const char* const kPluginManifest = "/opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay.manifest";
 static const char* const kPluginXml = "/opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay.xml";
 
@@ -48,6 +50,7 @@ static const char* const kKombiMarker = "/var/local/data/CarPlay/kombi-up";
 static const char* const kAppDisable = "/var/local/data/CarPlay/app.disable";
 static const char* const kKillSwitch = "/var/local/data/CarPlay/killswitch";
 static const char* const kConfigFile = "/var/local/data/CarPlay/carplay.conf";
+static const char* const kLicenseFile = "/var/local/data/CarPlay/license.lic";
 static const char* const kAppGuard = "/var/local/data/CarPlay/app-guard";
 static const char* const kBootGuard = "/var/local/data/CarPlay/bootguard";
 

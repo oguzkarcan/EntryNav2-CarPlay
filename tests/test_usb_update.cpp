@@ -306,6 +306,33 @@ TEST_CASE(updateFlowTwoPressAndSafetyGuards) {
     CHECK_EQ(plat::rhmi::kTextUpdateRestartByHand, flow.textId());
 }
 
+TEST_CASE(builtInReleaseUpdateKeyLoaded) {
+    // Built-in release Ed25519 public key is always loaded even if data_dir does not exist.
+    const std::string empty_dir = makeTempDir("usb_key_test");
+    const std::vector<plat::Ed25519PublicKeyBytes> builtin = plat::loadTrustedUpdateKeys(empty_dir);
+    REQUIRE(builtin.size() == 1U);
+
+    plat::Ed25519PublicKeyBytes expected;
+    REQUIRE(plat::parseHexPublicKey32(
+        "9871fe24b4edf1fa280103ab6a7fba090baa5ddbc5d12f08d593397f56b53332", expected));
+    CHECK(memcmp(expected.bytes, builtin[0].bytes, 32U) == 0);
+
+    // Optional <data_dir>/update-pubkey.hex appends an additional trusted key.
+    const std::string extra_hex =
+        "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\n";
+    REQUIRE(plat::writeFileAtomic(
+        empty_dir + "/update-pubkey.hex",
+        reinterpret_cast<const uint8_t*>(extra_hex.data()), extra_hex.size()));
+    const std::vector<plat::Ed25519PublicKeyBytes> with_extra =
+        plat::loadTrustedUpdateKeys(empty_dir);
+    REQUIRE(with_extra.size() == 2U);
+    CHECK(memcmp(expected.bytes, with_extra[0].bytes, 32U) == 0);
+    CHECK_EQ(static_cast<uint8_t>(0x01U), with_extra[1].bytes[0]);
+    CHECK_EQ(static_cast<uint8_t>(0x20U), with_extra[1].bytes[31]);
+
+    removeTempDir(empty_dir);
+}
+
 int main() {
     return test_support::runAll("test_usb_update");
 }

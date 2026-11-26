@@ -43,6 +43,7 @@
 #include "carplay/platform/service_contract.hpp"
 #include "carplay/platform/update_flow.hpp"
 #include "carplay/platform/vehicle_coding.hpp"
+#include "carplay/platform/vehicle_license.hpp"
 
 namespace carplay {
 namespace platform {
@@ -722,6 +723,40 @@ void launchDaemonProcess() {
             appLog("launch: neither %s nor %s exists",
                    g_supervisor_bin ? g_supervisor_bin : "(null)",
                    g_service_bin ? g_service_bin : "(null)");
+            return;
+        }
+    }
+
+    // Independent HMI-side authorization & mutual binary integrity gate (commercial builds):
+    // verifies live HWID + license.lic AND verifies /opt/carplay/carplayd SHA-256 against
+    // signed /opt/carplay/integrity.sig before spawning the daemon.
+    if (isLicenseEnforcementCompiledIn()) {
+        try {
+            const std::string data_dir_chk =
+                (g_data_dir != NULL && g_data_dir[0] != '\0')
+                    ? std::string(g_data_dir)
+                    : std::string(contract::kDataDir);
+            const std::string lic_path = joinPath(data_dir_chk, kLicenseFileName);
+            VehicleLicense lic;
+            std::string lic_err;
+            if (verifyVehicleLicenseFile(lic_path, std::string(), lic, lic_err) != kLicenseValid) {
+#if !defined(CARPLAY_COMMERCIAL_LOCK) || (CARPLAY_COMMERCIAL_LOCK == 0)
+                appLog("launch: authorization check failed: %s", lic_err.c_str());
+#endif
+                return;
+            }
+            if (isCommercialLockCompiledIn()) {
+                std::string int_err;
+                const std::string daemon_path =
+                    (g_service_bin != NULL && g_service_bin[0] != '\0')
+                        ? std::string(g_service_bin)
+                        : std::string(contract::kService);
+                if (!verifyPeerBinaryIntegrity(
+                        contract::kIntegrityFile, daemon_path, true, int_err, NULL)) {
+                    return;
+                }
+            }
+        } catch (...) {
             return;
         }
     }

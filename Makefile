@@ -96,7 +96,7 @@ TEST_HDRS   := $(wildcard tests/*.hpp)
 TEST_SRCS := $(sort $(wildcard tests/test_*.cpp))
 TEST_BINS := $(patsubst tests/%.cpp,$(BUILD_DIR)/%$(BIN_EXT),$(TEST_SRCS))
 
-.PHONY: all core platform daemon hmiapp hmiapp-res install-layout tests test-host fuzz carlib-smoke clean arm-core arm-platform arm-daemon arm-hmiapp
+.PHONY: all core platform daemon hmiapp hmiapp-res install-layout tests test-host fuzz carlib-smoke clean arm-core arm-platform arm-daemon arm-hmiapp arm-release
 
 all: test-host
 
@@ -162,6 +162,7 @@ install-layout: $(DAEMON_BIN) $(HMI_PLUGIN_SO) hmiapp/EntryCarPlay.manifest hmia
 	cp hmiapp/EntryCarPlay.xml $(STAGE_DIR)/opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay.xml
 	cp $(HMI_TEXTS_ZIP) $(STAGE_DIR)/opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay_ALL_Texts.zip
 	cp $(HMI_IMAGES_ZIP) $(STAGE_DIR)/opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay_ALL_Images.zip
+	cp THIRD_PARTY_NOTICES.md $(STAGE_DIR)/opt/carplay/THIRD_PARTY_NOTICES.md
 
 $(BUILD_DIR)/test_%$(BIN_EXT): tests/test_%.cpp $(PLATFORM_LIB) $(CORE_LIB) $(PUBLIC_HDRS) $(TEST_HDRS) | $(BUILD_DIR)
 	$(CXX) $(TEST_CPPFLAGS) $(CXXFLAGS) $< $(PLATFORM_LIB) $(CORE_LIB) $(SYS_LIBS) -o $@
@@ -180,9 +181,18 @@ test-host: $(TEST_BINS) $(DAEMON_BIN) $(HMI_PLUGIN_SO)
 	if [ $$fail -ne 0 ]; then echo "test-host: one or more test binaries FAILED"; exit 1; fi; \
 	echo "test-host: all $(words $(TEST_BINS)) test binaries passed"
 
-ARM_MAKE_VARS = CXX=arm-linux-gnueabihf-g++ CC=arm-linux-gnueabihf-gcc AR=arm-linux-gnueabihf-ar \
+ARM_CXX   ?= arm-linux-gnueabihf-g++
+ARM_CC    ?= arm-linux-gnueabihf-gcc
+ARM_AR    ?= arm-linux-gnueabihf-ar
+ARM_STRIP ?= arm-linux-gnueabihf-strip
+
+ARM_MAKE_VARS = CXX=$(ARM_CXX) CC=$(ARM_CC) AR=$(ARM_AR) \
 		BUILD_DIR=build/arm-entrynav2 TARGET_OS=linux \
 		CXXFLAGS="-std=gnu++0x -O2 -march=armv7-a -mfpu=neon -mfloat-abi=hard $(COMMON_WARN)"
+
+ARM_RELEASE_MAKE_VARS = CXX=$(ARM_CXX) CC=$(ARM_CC) AR=$(ARM_AR) \
+		BUILD_DIR=build/arm-release TARGET_OS=linux \
+		CXXFLAGS="-std=gnu++0x -O2 -march=armv7-a -mfpu=neon -mfloat-abi=hard -DCARPLAY_ENFORCE_LICENSE=1 -DCARPLAY_COMMERCIAL_LOCK=1 $(COMMON_WARN)"
 
 arm-core:
 	$(MAKE) $(ARM_MAKE_VARS) core
@@ -195,6 +205,12 @@ arm-daemon:
 
 arm-hmiapp:
 	$(MAKE) $(ARM_MAKE_VARS) EVO=1 hmiapp
+
+arm-release:
+	$(MAKE) $(ARM_RELEASE_MAKE_VARS) EVO=1 daemon hmiapp
+	$(ARM_STRIP) --strip-all build/arm-release/carplayd
+	$(ARM_STRIP) --strip-unneeded build/arm-release/libEntryCarPlay.so
+	$(MAKE) $(ARM_RELEASE_MAKE_VARS) EVO=1 hmiapp-res install-layout
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)

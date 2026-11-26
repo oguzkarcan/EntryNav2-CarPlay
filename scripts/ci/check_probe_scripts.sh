@@ -543,6 +543,8 @@ mkdir -p \
     "$STAGE_DIR/opt/hmi/data/ro/Plugins/EntryCarPlay"
 printf 'FAKE_CARPLAYD_ELF_V2' > "$STAGE_DIR/opt/carplay/carplayd"
 chmod +x "$STAGE_DIR/opt/carplay/carplayd"
+printf 'FAKE_INTEGRITY_SIG\n' > "$STAGE_DIR/opt/carplay/integrity.sig"
+printf 'FAKE_THIRD_PARTY_NOTICES\n' > "$STAGE_DIR/opt/carplay/THIRD_PARTY_NOTICES.md"
 printf 'FAKE_PLUGIN_SO' > "$STAGE_DIR/opt/hmi/data/ro/Plugins/EntryCarPlay/libEntryCarPlay.so"
 printf 'FAKE_MANIFEST' > "$STAGE_DIR/opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay.manifest"
 printf 'FAKE_XML' > "$STAGE_DIR/opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay.xml"
@@ -585,6 +587,8 @@ fi
 # 4b. Install in default safe mode
 sh scripts/deploy/install.sh --root "$FAKE_ROOT" --stage "$STAGE_DIR" --with-systemd >/dev/null
 [ -x "$FAKE_ROOT/opt/carplay/carplayd" ]
+[ -f "$FAKE_ROOT/opt/carplay/integrity.sig" ]
+[ -f "$FAKE_ROOT/opt/carplay/THIRD_PARTY_NOTICES.md" ]
 [ -f "$FAKE_ROOT/opt/carplay/.installed-by-entrycarplay" ]
 [ -f "$FAKE_ROOT/opt/hmi/data/ro/Plugins/EntryCarPlay/EntryCarPlay.manifest" ]
 [ -f "$FAKE_ROOT/etc/systemd/system/entry-carplay.service" ]

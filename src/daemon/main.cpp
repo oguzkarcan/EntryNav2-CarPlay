@@ -23,6 +23,7 @@
 #include "carplay/platform/net_compat.hpp"
 #include "carplay/platform/usb_config_hold.hpp"
 #include "carplay/platform/usb_update.hpp"
+#include "carplay/platform/vehicle_license.hpp"
 #include "carplay/platform/wired_firewall.hpp"
 #include "carplay/platform/safe_mode.hpp"
 #include "carplay/platform/sched_policy.hpp"
@@ -101,6 +102,9 @@ void printUsage(const char* argv0) {
         "  --copy-logs            Copy diagnostic logs to a mounted USB stick and exit\n"
         "  --check-update         Verify a signed USB update archive without modifying / and exit\n"
         "  --install-update       Verify and atomically install a signed USB update archive, then reboot\n"
+        "  --hwid                 Print this head unit's hardware fingerprint (HWID) and exit\n"
+        "  --check-license        Verify <data-dir>/license.lic against this head unit and exit\n"
+        "  --license-file PATH    Override license.lic path (default: <data-dir>/license.lic)\n"
         "  --firewall-cleanup     Remove the wired CarPlay ip6tables/iptables ACCEPT hole (ENTRYCARPLAY_IN/OUT) and exit\n"
         "  --service              Supervisor compatibility flag (default mode)\n"
         "  --version              Show version information and exit\n"
@@ -116,6 +120,12 @@ struct CliOverrides {
     bool copy_logs;
     bool check_update;
     bool install_update;
+    bool show_hwid;
+    bool check_license;
+    bool has_license_file;
+    std::string license_file;
+    bool has_sysfs_root;
+    std::string sysfs_root;
     bool compat_mode;
     bool compat_mfi_read;
     bool has_port;
@@ -160,6 +170,12 @@ struct CliOverrides {
           copy_logs(false),
           check_update(false),
           install_update(false),
+          show_hwid(false),
+          check_license(false),
+          has_license_file(false),
+          license_file(),
+          has_sysfs_root(false),
+          sysfs_root(),
           compat_mode(false),
           compat_mfi_read(false),
           has_port(false),
@@ -230,6 +246,19 @@ int main(int argc, char** argv) {
             cli.check_update = true;
         } else if (strcmp(arg, "--install-update") == 0) {
             cli.install_update = true;
+        } else if (strcmp(arg, "--hwid") == 0) {
+            cli.show_hwid = true;
+        } else if (strcmp(arg, "--check-license") == 0) {
+            cli.check_license = true;
+        } else if (strcmp(arg, "--license-file") == 0 && val != NULL) {
+            cli.has_license_file = true;
+            cli.license_file = val;
+            ++i;
+        } else if (strcmp(arg, "--sysfs-root") == 0 && val != NULL &&
+                   !carplay::platform::isCommercialLockCompiledIn()) {
+            cli.has_sysfs_root = true;
+            cli.sysfs_root = val;
+            ++i;
         } else if (strcmp(arg, "--compat") == 0 || strcmp(arg, "--self-check") == 0) {
             cli.compat_mode = true;
         } else if (strcmp(arg, "--firewall-cleanup") == 0) {
@@ -380,6 +409,42 @@ int main(int argc, char** argv) {
         return carplay::platform::installUpdateFromUsbMain(cli.data_dir);
     }
 
+    const std::string resolved_license =
+        cli.has_license_file ? cli.license_file
+                             : carplay::platform::joinPath(cli.data_dir,
+                                                           carplay::platform::kLicenseFileName);
+    const std::string resolved_sysfs =
+        carplay::platform::isCommercialLockCompiledIn() ? std::string() : cli.sysfs_root;
+
+    if (cli.show_hwid) {
+        carplay::platform::VehicleHardwareFingerprint fp;
+        std::string err;
+        if (!carplay::platform::readVehicleHardwareFingerprint(resolved_sysfs, fp, err)) {
+            fprintf(stderr, "carplayd: --hwid failed: %s\n", err.c_str());
+            return 1;
+        }
+        printf("HWID=%s\nSHORT=%s\nMMC=%s\nETH=%s\n",
+               fp.hwid_hex.c_str(), fp.hwid_short.c_str(),
+               fp.mmc_id.c_str(), fp.eth_mac.c_str());
+        return 0;
+    }
+
+    if (cli.check_license) {
+        carplay::platform::VehicleLicense lic;
+        std::string err;
+        const carplay::platform::LicenseVerifyResult lres =
+            carplay::platform::verifyVehicleLicenseFile(resolved_license, resolved_sysfs, lic, err);
+        if (lres != carplay::platform::kLicenseValid) {
+            printf("@block|license|%s: %s\n",
+                   carplay::platform::licenseVerifyResultName(lres), err.c_str());
+            return carplay::platform::kLicenseExitDenied;
+        }
+        printf("@ok|license|id=%s dealer=%s hwid=%s features=%s issued=%s\n",
+               lic.license_id.c_str(), lic.dealer_id.c_str(), lic.hwid_hex.c_str(),
+               lic.features.c_str(), lic.issued.c_str());
+        return 0;
+    }
+
     if (cli.firewall_cleanup) {
         // systemd ExecStopPost / HMI reaper after an abnormal exit / manual recovery. Removes only
         // our ENTRYCARPLAY_IN/OUT chains and their INPUT/OUTPUT jumps, for both families; BMW
@@ -492,6 +557,40 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 2b. Per-vehicle hardware-bound Ed25519 license & mutual binary integrity check
+    //     (enforced on commercial builds before crash-loop guard).
+    if (carplay::platform::isLicenseEnforcementCompiledIn()) {
+        carplay::platform::VehicleLicense lic;
+        std::string lic_err;
+        const carplay::platform::LicenseVerifyResult lres =
+            carplay::platform::verifyVehicleLicenseFile(resolved_license, resolved_sysfs, lic, lic_err);
+        if (lres != carplay::platform::kLicenseValid) {
+#if defined(CARPLAY_COMMERCIAL_LOCK) && (CARPLAY_COMMERCIAL_LOCK != 0)
+            CARPLAY_LOG_ERROR("daemon", "init check failed (%d)", static_cast<int>(lres));
+#else
+            CARPLAY_LOG_ERROR("license", "carplayd: license denied (%s): %s",
+                              carplay::platform::licenseVerifyResultName(lres), lic_err.c_str());
+            fprintf(stderr, "carplayd: license denied (%s): %s\n",
+                    carplay::platform::licenseVerifyResultName(lres), lic_err.c_str());
+#endif
+            return carplay::platform::kLicenseExitDenied;
+        }
+        if (carplay::platform::isCommercialLockCompiledIn()) {
+            std::string int_err;
+            if (!carplay::platform::verifyPeerBinaryIntegrity(
+                    carplay::platform::contract::kIntegrityFile,
+                    carplay::platform::contract::kPluginSharedLib,
+                    false, int_err, NULL)) {
+                CARPLAY_LOG_ERROR("daemon", "init check failed (6:%s)", int_err.c_str());
+                return carplay::platform::kLicenseExitDenied;
+            }
+        }
+#if !defined(CARPLAY_COMMERCIAL_LOCK) || (CARPLAY_COMMERCIAL_LOCK == 0)
+        CARPLAY_LOG_INFO("license", "carplayd: license valid id=%s dealer=%s features=%s",
+                         lic.license_id.c_str(), lic.dealer_id.c_str(), lic.features.c_str());
+#endif
+    }
+
     // 3. Crash-loop guard (disables until reboot after N rapid starts within window).
     carplay::platform::CrashLoopGuardConfig guard_cfg;
     if (cli.has_runtime_dir) {
@@ -532,6 +631,12 @@ int main(int argc, char** argv) {
 
     if (cli.has_data_dir) {
         cfg.data_dir = cli.data_dir;
+    }
+    if (cli.has_license_file) {
+        cfg.license_file = cli.license_file;
+    }
+    if (cli.has_sysfs_root && !carplay::platform::isCommercialLockCompiledIn()) {
+        cfg.license_sysfs_root = cli.sysfs_root;
     }
     // iDrive menu "USB cable instead of wireless" checkbox writes <data_dir>/usb.
     // Honor it when explicit CLI --wired/--wireless flags were not supplied.

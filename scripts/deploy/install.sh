@@ -279,8 +279,15 @@ if [ "$DRY_RUN" -eq 0 ]; then
     : > "$DIRS_LOG"
 fi
 
-# 1. Daemon binary
+# 1. Daemon binary, integrity manifest, and third-party notices
 backup_and_install_file "$STAGE_DIR/opt/carplay/carplayd" "opt/carplay/carplayd" "0755"
+for _optf in integrity.sig THIRD_PARTY_NOTICES.md; do
+    if [ -f "$STAGE_DIR/opt/carplay/$_optf" ]; then
+        backup_and_install_file "$STAGE_DIR/opt/carplay/$_optf" "opt/carplay/$_optf" "0644"
+    elif [ -f "$STAGE_DIR/$_optf" ]; then
+        backup_and_install_file "$STAGE_DIR/$_optf" "opt/carplay/$_optf" "0644"
+    fi
+done
 
 # 2. HMI Plugin directory (all staged files under opt/hmi/data/ro/Plugins/EntryCarPlay)
 PLUGIN_REL="opt/hmi/data/ro/Plugins/EntryCarPlay"
