@@ -351,9 +351,11 @@ fi
 if [ "$NO_REMOUNT" -eq 0 ] && [ "$IS_LIVE_ROOT" -eq 1 ]; then
     log_act "sync && mount -o remount,ro /"
     if [ "$DRY_RUN" -eq 0 ]; then
-        sync
-        mount -o remount,ro /
+        sync || true
         REMOUNTED_RW=0
+        if ! mount -o remount,ro /; then
+            echo "WARNING: mount -o remount,ro / failed (/ is busy, e.g. HmiMain3D still maps a replaced plugin .so); reboot to restore read-only" >&2
+        fi
     fi
 fi
 
