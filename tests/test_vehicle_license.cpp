@@ -345,6 +345,18 @@ TEST_CASE(mutualBinaryIntegrityAndDaemonEnforcement) {
 #endif
 }
 
+TEST_CASE(readFileBoundedHandlesLinuxSysfsPseudoFiles) {
+#ifdef __linux__
+    std::vector<uint8_t> raw;
+    // /sys/class/net/lo/address reports st_size=4096 (st_blocks=0) on Linux while actual read()
+    // returns 18 bytes ("00:00:00:00:00:00\n"). Must NOT fail with kFileTooLarge.
+    if (plat::pathExists("/sys/class/net/lo/address")) {
+        CHECK_EQ(plat::readFileBounded("/sys/class/net/lo/address", 64U, raw), plat::kFileReadOk);
+        CHECK(raw.size() >= 17U && raw.size() <= 64U);
+    }
+#endif
+}
+
 int main() {
     return test_support::runAll("test_vehicle_license");
 }

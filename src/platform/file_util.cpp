@@ -162,7 +162,11 @@ FileReadResult readFileBounded(const std::string& path, size_t max_bytes, std::v
         close(fd);
         return kFileReadError;
     }
-    if (st.st_size < 0 || static_cast<unsigned long long>(st.st_size) > max_bytes) {
+    // Linux sysfs/procfs pseudo-files report st_size=PAGE_SIZE (e.g. 4096) with st_blocks=0
+    // even when actual read() returns < 64 bytes (eMMC CID, eth0 MAC, USB idVendor).
+    // Fast-reject only when disk blocks are allocated; the read loop enforces max_bytes below.
+    if (st.st_size < 0 ||
+        (st.st_blocks > 0 && static_cast<unsigned long long>(st.st_size) > max_bytes)) {
         close(fd);
         return kFileTooLarge;
     }
