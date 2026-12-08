@@ -108,6 +108,21 @@ void* g_run_app = NULL;
 void* g_vtbl[36];
 void* g_cp_entry_vtbl[62];
 bool g_home_bar_registered = false;
+int g_home_bar_visible = -1;
+typedef uintptr_t (*HomeBarGetUsageFn)();
+typedef void* (*HomeBarUsageGetFn)(const uintptr_t* usage);
+typedef void* (*HomeBarUiGetFn)(void* factory, unsigned id, bool load);
+typedef void (*HomeBarSetAvailFn)(void* self, int availability);
+typedef void (*HomeBarSetVisMmFn)(void* unused_self, bool visible);
+typedef void (*HomeBarUiSetVisFn)(void* ui_obj, bool visible);
+HomeBarGetUsageFn g_home_bar_uif_get = NULL;
+HomeBarUsageGetFn g_home_bar_uif_use = NULL;
+HomeBarUiGetFn g_home_bar_ui_get = NULL;
+HomeBarSetAvailFn g_home_bar_set_avail = NULL;
+HomeBarSetVisMmFn g_home_bar_set_vis_mm = NULL;
+HomeBarUiSetVisFn g_home_bar_ui_set_vis = NULL;
+void* g_home_bar_ui10 = NULL;
+void* g_home_bar_entry = NULL;
 void* g_cp_svc_vtbl[20];
 struct HomeCarPlayServiceStub {
     void** vptr;
@@ -1385,6 +1400,47 @@ void onHomeCarPlayExecute(void*, int reason) {
         appLog("home-carplay-bar: caught unexpected exception");
     }
 }
+
+void setHomeCarPlayBarVisible(bool visible) {
+    if (!g_home_bar_registered) {
+        return;
+    }
+    const int want = visible ? 1 : 0;
+    if (want == g_home_bar_visible) {
+        return;
+    }
+    try {
+        if (g_home_bar_entry != NULL && g_home_bar_set_avail != NULL) {
+            g_home_bar_set_avail(g_home_bar_entry, visible ? 2 : 0);
+        }
+        if (g_home_bar_set_vis_mm != NULL) {
+            g_home_bar_set_vis_mm(NULL, visible);
+        }
+        void* ui10 = g_home_bar_ui10;
+        if (g_home_bar_uif_get != NULL && g_home_bar_uif_use != NULL && g_home_bar_ui_get != NULL) {
+            const uintptr_t uif_usage = g_home_bar_uif_get();
+            void* const uif = (uif_usage != 0U) ? g_home_bar_uif_use(&uif_usage) : NULL;
+            if (uif != NULL) {
+                void* const fresh = g_home_bar_ui_get(uif, 10U, true);
+                if (fresh != NULL) {
+                    ui10 = fresh;
+                }
+            }
+        }
+        if (ui10 != NULL && g_home_bar_ui_set_vis != NULL) {
+            g_home_bar_ui_set_vis(ui10, visible);
+        }
+        g_home_bar_visible = want;
+        appLog("home-carplay-bar: visibility -> %d (%s)",
+               want, visible ? "connected" : "disconnected");
+    } catch (...) {
+        appLog("home-carplay-bar: setHomeCarPlayBarVisible caught unexpected exception");
+    }
+}
+#else
+void setHomeCarPlayBarVisible(bool visible) {
+    (void)visible;
+}
 #endif
 
 void writeVehicleCodingFiles() {
@@ -1525,6 +1581,9 @@ void writeVehicleCodingFiles() {
         int has_prov1 = -1;
         int has_entry2535 = -1;
         void* ui10 = NULL;
+        HomeBarGetUsageFn saved_uif_get = NULL;
+        HomeBarUsageGetFn saved_uif_use = NULL;
+        HomeBarUiGetFn saved_ui_get = NULL;
 
         void* sym_cp_get = dlsym(
             RTLD_DEFAULT, "_ZN9hmiplugin3getI18IHmiCarPlayServiceEENS_25CPluginInstanceCacheUsageIT_EEv");
@@ -1556,6 +1615,9 @@ void writeVehicleCodingFiles() {
                 typedef void* (*UiGetFn)(void* factory, unsigned id, bool load);
                 UiGetFn ui_get = NULL;
                 memcpy(&ui_get, &sym_ui_get, sizeof(ui_get));
+                saved_uif_get = uif_get;
+                saved_uif_use = uif_use;
+                saved_ui_get = ui_get;
                 ui10 = ui_get(uif, 10U, true);
                 has_ui10 = (ui10 != NULL) ? 1 : 0;
                 has_ui12115 = (ui_get(uif, 0x12115U, true) != NULL) ? 1 : 0;
@@ -1664,22 +1726,31 @@ void writeVehicleCodingFiles() {
                                     g_cp_entry_vtbl[2 + 2] = reinterpret_cast<void*>(&onHomeCarPlayExecute);
                                     *reinterpret_cast<void***>(mem) = &g_cp_entry_vtbl[2];
 
-                                    set_avail(mem, 2);  // visible + selectable
+                                    // Start hidden; shown dynamically only while an iPhone CarPlay session is connected.
+                                    set_avail(mem, 0);
 
                                     void* tmp_entry = mem;
                                     uint32_t* const refc =
                                         reinterpret_cast<uint32_t*>(static_cast<char*>(mem) + 4U);
-                                    *refc += 1U;
+                                    *refc += 2U;  // one ref for add_entry/dtor_entry, one retained by g_home_bar_entry
                                     add_entry(out_prov, &tmp_entry);
                                     dtor_entry(&tmp_entry);
 
-                                    // Only enable the visual bar if IHmiCarPlayService stub registered cleanly;
+                                    // Only enable dynamic bar toggling if IHmiCarPlayService stub registered cleanly;
                                     // otherwise clicking the bar would dereference NULL in HmiMain3D.
                                     if (registerHomeCarPlayServiceStub()) {
-                                        set_vis_mm(NULL, true);
-                                        ui_set_vis(ui10, true);
+                                        g_home_bar_uif_get = saved_uif_get;
+                                        g_home_bar_uif_use = saved_uif_use;
+                                        g_home_bar_ui_get = saved_ui_get;
+                                        g_home_bar_set_avail = set_avail;
+                                        g_home_bar_set_vis_mm = set_vis_mm;
+                                        g_home_bar_ui_set_vis = ui_set_vis;
+                                        g_home_bar_ui10 = ui10;
+                                        g_home_bar_entry = mem;
                                         g_home_bar_registered = true;
-                                        appLog("home-carplay-bar: registered 0x2535 (%s) + IHmiCarPlayService stub and enabled CarPlayVisible + UIObject(10) (%s)",
+                                        g_home_bar_visible = -1;
+                                        setHomeCarPlayBarVisible(false);
+                                        appLog("home-carplay-bar: registered 0x2535 (%s) + IHmiCarPlayService stub (hidden until phone connects, ui=%s)",
                                                add_info.dli_sname, ui_vis_info.dli_sname);
                                     } else {
                                         appLog("home-carplay-bar: IHmiCarPlayService stub unavailable; leaving bar hidden");
@@ -2292,6 +2363,7 @@ void statusRun(void*) {
         const bool trust_iphone = d.is("trust_iphone");
         const bool usb_error = d.is("usb_error");
         setConnectingSpinner(connecting && !connected);
+        setHomeCarPlayBarVisible(connected);
         bool ddp_needs_reboot = false;
 #ifndef _WIN32
         ddp_needs_reboot =
@@ -2434,6 +2506,7 @@ void appOnError(void*, unsigned code, const BmwBasicStringChar& text) {
 
 void appOnFinalize(void* self) {
     try {
+        setHomeCarPlayBarVisible(false);
         g_run_app = NULL;
         {
             TouchLock lock;
