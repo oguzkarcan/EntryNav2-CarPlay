@@ -242,7 +242,10 @@ TEST_CASE(kombiMostPausesOnClusterErrorAck) {
     gp.addU8(1U, 1U);  // Route guidance active
     gp.addString(8U, "200");
     gp.addU8(9U, 2U);  // meters
-    gp.addU16(15U, 1U);
+    std::vector<uint16_t> mlist;
+    mlist.push_back(1U);
+    mlist.push_back(2U);
+    gp.addU16List(15U, mlist);
     iap2::Frame gf;
     REQUIRE(iap2::Frame::build(iap2::msg::kRouteGuidanceUpdate, gp, gf));
     CHECK(tracker.feedFrame(gf));
@@ -251,6 +254,30 @@ TEST_CASE(kombiMostPausesOnClusterErrorAck) {
     CHECK_EQ(std::string("200"), tracker.snapshot().distance);
     CHECK_EQ(std::string("m"), tracker.snapshot().unit);
     CHECK_EQ(std::string("Bagdat Cd"), tracker.snapshot().street);
+
+    // Verify 6WA HUD_Terminal AddPolygon (0x21D) uses 16-bit idx + SetLineWidth(0).
+    std::vector<plat::MostHudCall> draw_calls;
+    const std::vector<plat::MostHudShape> shapes =
+        plat::buildKombiArrowShapes(iap2::kKombiDirRight, 176U, 126U);
+    REQUIRE(!shapes.empty());
+    plat::appendPictureDrawCalls(shapes, 6U, draw_calls);
+    REQUIRE(draw_calls.size() >= 4U);
+    CHECK_EQ(static_cast<uint16_t>(plat::kMostHudEmpty), draw_calls[0].fkt);
+    CHECK_EQ(static_cast<uint16_t>(plat::kMostHudLineWidth), draw_calls[1].fkt);
+    REQUIRE(draw_calls[1].data.size() == 3U);
+    CHECK_EQ(static_cast<uint8_t>(0x00U), draw_calls[1].data[2]);
+    bool saw_poly = false;
+    for (size_t i = 0U; i < draw_calls.size(); ++i) {
+        if (draw_calls[i].fkt == static_cast<uint16_t>(plat::kMostHudPolygon)) {
+            saw_poly = true;
+            // [h16][idx16][0x03][k][x16 y16]*k => 6 + 4*k bytes
+            REQUIRE(draw_calls[i].data.size() >= 6U);
+            CHECK_EQ(static_cast<uint8_t>(0x03U), draw_calls[i].data[4]);
+            const size_t k = draw_calls[i].data[5];
+            CHECK_EQ(static_cast<size_t>(6U + 4U * k), draw_calls[i].data.size());
+        }
+    }
+    CHECK(saw_poly);
 
     hud.updateGuidance(tracker.snapshot());
 

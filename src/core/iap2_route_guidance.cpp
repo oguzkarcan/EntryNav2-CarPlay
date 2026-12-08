@@ -198,9 +198,9 @@ bool RouteGuidanceTracker::handleGuidanceUpdate(const ParameterList& params) {
         distance_units_ = units;
         has_distance_units_ = true;
     }
-    uint16_t idx = 0U;
-    if (params.readU16(15U, idx)) {
-        active_index_ = idx;
+    std::vector<uint16_t> idx_list;
+    if (params.readU16List(15U, idx_list) && !idx_list.empty() && idx_list[0] != 0xFFFFU) {
+        active_index_ = idx_list[0];
         has_active_index_ = true;
     }
     return true;
@@ -257,7 +257,13 @@ void RouteGuidanceTracker::rebuildSnapshot() {
 
     if (active_m != NULL) {
         next.direction = active_m->direction;
-        next.street = !active_m->after_road_name.empty() ? active_m->after_road_name : current_road_;
+        if (!active_m->after_road_name.empty()) {
+            next.street = active_m->after_road_name;
+        } else if (!active_m->description.empty()) {
+            next.street = active_m->description;
+        } else {
+            next.street = current_road_;
+        }
     } else {
         next.street = current_road_;
     }

@@ -306,6 +306,12 @@ void appendPictureDrawCalls(const std::vector<MostHudShape>& shapes,
                             uint16_t buffer_field,
                             std::vector<MostHudCall>& out) {
     out.push_back(makeHudEmptyCall(buffer_field));
+    {
+        std::vector<uint8_t> lw;
+        pushBe16(lw, buffer_field);
+        lw.push_back(0x00U);  // zero border line width on 6WA
+        out.push_back(MostHudCall(static_cast<uint16_t>(kMostHudLineWidth), lw));
+    }
     uint8_t active_color = 0xFFU;
     for (size_t i = 0U; i < shapes.size(); ++i) {
         const MostHudShape& s = shapes[i];
@@ -321,8 +327,8 @@ void appendPictureDrawCalls(const std::vector<MostHudShape>& shapes,
         }
         std::vector<uint8_t> p;
         pushBe16(p, buffer_field);
-        p.push_back(static_cast<uint8_t>(i & 0xFFU));
-        p.push_back(0x03U);  // filled polygon
+        pushBe16(p, static_cast<uint16_t>(i));  // 16-bit polygon index
+        p.push_back(0x03U);                     // filled polygon
         p.push_back(static_cast<uint8_t>(s.points.size()));
         for (size_t j = 0U; j < s.points.size(); ++j) {
             pushBe16(p, static_cast<uint16_t>(s.points[j].x));
@@ -337,8 +343,20 @@ void buildHudViewCalls(const MostHudView& view,
                        MostHudFieldSize pic_size,
                        uint16_t& visible_pic_in_out,
                        std::vector<MostHudCall>& out) {
-    if (prev_shown == NULL) {
-        out.push_back(makeHudShowCall(kFieldFrame, true));
+    if (prev_shown == NULL || prev_shown->direction != view.direction) {
+        const uint16_t cur_vis = (visible_pic_in_out == kFieldPicB) ? kFieldPicB : kFieldPicA;
+        const uint16_t hidden = (cur_vis == kFieldPicA) ? kFieldPicB : kFieldPicA;
+        const std::vector<MostHudShape> shapes =
+            buildKombiArrowShapes(view.direction, pic_size.w, pic_size.h);
+        if (shapes.empty()) {
+            out.push_back(makeHudShowCall(kFieldPicA, false));
+            out.push_back(makeHudShowCall(kFieldPicB, false));
+        } else {
+            appendPictureDrawCalls(shapes, hidden, out);
+            out.push_back(makeHudSwapCall(cur_vis, hidden));
+            out.push_back(makeHudEmptyCall(cur_vis));
+            visible_pic_in_out = hidden;
+        }
     }
     if (prev_shown == NULL || prev_shown->street != view.street) {
         out.push_back(makeHudTextCall(kFieldStreet, view.street));
@@ -352,29 +370,20 @@ void buildHudViewCalls(const MostHudView& view,
         out.push_back(makeHudTextCall(kFieldUnit, view.unit));
         out.push_back(makeHudShowCall(kFieldUnit, !view.unit.empty()));
     }
-    if (prev_shown == NULL || prev_shown->direction != view.direction) {
-        const uint16_t cur_vis = (visible_pic_in_out == kFieldPicB) ? kFieldPicB : kFieldPicA;
-        const uint16_t hidden = (cur_vis == kFieldPicA) ? kFieldPicB : kFieldPicA;
-        const std::vector<MostHudShape> shapes =
-            buildKombiArrowShapes(view.direction, pic_size.w, pic_size.h);
-        if (shapes.empty()) {
-            out.push_back(makeHudShowCall(kFieldPicA, false));
-            out.push_back(makeHudShowCall(kFieldPicB, false));
-        } else {
-            appendPictureDrawCalls(shapes, hidden, out);
-            out.push_back(makeHudSwapCall(cur_vis, hidden));
-            visible_pic_in_out = hidden;
-        }
+    if (prev_shown == NULL) {
+        out.push_back(makeHudShowCall(kFieldFrame, true));
     }
 }
 
 void buildHudClearCalls(std::vector<MostHudCall>& out) {
+    out.push_back(makeHudShowCall(kFieldFrame, false));
     out.push_back(makeHudShowCall(kFieldPicA, false));
     out.push_back(makeHudShowCall(kFieldPicB, false));
+    out.push_back(makeHudEmptyCall(kFieldPicA));
+    out.push_back(makeHudEmptyCall(kFieldPicB));
     out.push_back(makeHudShowCall(kFieldStreet, false));
     out.push_back(makeHudShowCall(kFieldDistance, false));
     out.push_back(makeHudShowCall(kFieldUnit, false));
-    out.push_back(makeHudShowCall(kFieldFrame, false));
 }
 
 KombiMostHud::KombiMostHud(const KombiMostConfig& cfg)
