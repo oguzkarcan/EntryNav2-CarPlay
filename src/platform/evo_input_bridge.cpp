@@ -2,6 +2,8 @@
 
 #include "carplay/platform/log.hpp"
 
+#include <time.h>
+
 namespace carplay {
 namespace platform {
 
@@ -23,6 +25,8 @@ EvoInputBridge::EvoInputBridge(Reactor& reactor,
       tel_down_(false),
       mfl_tel_down_(false),
       mfl_ptt_down_(false),
+      mfl_ptt_down_ms_(0U),
+      now_ms_(&EvoInputBridge::monoMs),
       touch_reports_sent_(0U),
       knob_reports_sent_(0U),
       media_reports_sent_(0U),
@@ -383,17 +387,34 @@ void EvoInputBridge::handleMflTelephone(bool pressed) {
     }
 }
 
+const uint32_t EvoInputBridge::kPttLongPressMs;
+
+uint64_t EvoInputBridge::monoMs() {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0U;
+    }
+    return static_cast<uint64_t>(ts.tv_sec) * 1000U + static_cast<uint64_t>(ts.tv_nsec) / 1000000U;
+}
+
 void EvoInputBridge::handleMflPtt(bool pressed) {
     if (!owned_) {
         return;
     }
-    if (pressed && !mfl_ptt_down_) {
-        mfl_ptt_down_ = true;
-        if (server_.requestSiri()) {
-            ++siri_requests_sent_;
+    if (pressed) {
+        if (!mfl_ptt_down_) {
+            mfl_ptt_down_ = true;
+            mfl_ptt_down_ms_ = now_ms_();
         }
-    } else if (!pressed) {
-        mfl_ptt_down_ = false;
+        return;
+    }
+    if (!mfl_ptt_down_) {
+        return;
+    }
+    mfl_ptt_down_ = false;
+    const uint64_t held = now_ms_() - mfl_ptt_down_ms_;
+    if (held < kPttLongPressMs && server_.requestSiri()) {
+        ++siri_requests_sent_;
     }
 }
 

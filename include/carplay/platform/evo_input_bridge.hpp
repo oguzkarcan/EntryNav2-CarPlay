@@ -101,6 +101,12 @@ public:
     uint64_t telephonyReportsSent() const { return telephony_reports_sent_; }
     uint64_t siriRequestsSent() const { return siri_requests_sent_; }
 
+    // Steering wheel voice key: a short press (released before kPttLongPressMs) starts Siri on its
+    // release; a longer hold is left to iDrive (BMW's own long-press use), as factory CarPlay does.
+    static const uint32_t kPttLongPressMs = 750U;
+    typedef uint64_t (*MonoMsFn)();
+    void setClockForTest(MonoMsFn fn) { now_ms_ = fn; }
+
 private:
     EvoInputBridge(const EvoInputBridge&) = delete;
     EvoInputBridge& operator=(const EvoInputBridge&) = delete;
@@ -136,6 +142,7 @@ private:
     };
 
     static void onPostedDrain(void* ctx);
+    static uint64_t monoMs();
     static void touchThunk(const TouchEventOut& ev, void* user);
     static void zbe3Thunk(const hid::Zbe3Event& hw, void* user);
     static void mflTelThunk(bool pressed, void* user);
@@ -167,6 +174,8 @@ private:
     bool tel_down_;
     bool mfl_tel_down_;
     bool mfl_ptt_down_;
+    uint64_t mfl_ptt_down_ms_;
+    MonoMsFn now_ms_;
 
     uint64_t touch_reports_sent_;
     uint64_t knob_reports_sent_;

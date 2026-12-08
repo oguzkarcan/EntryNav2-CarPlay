@@ -1411,6 +1411,11 @@ TEST_CASE(testEvoTouchUdpWorkerAndTimeout) {
 // 4. End-to-End EvoInputBridge + SessionServer + Encrypted EventChannel Loopback Client
 // =============================================================================================
 
+static uint64_t g_fake_ptt_ms = 0U;
+static uint64_t fakePttClock() {
+    return g_fake_ptt_ms;
+}
+
 TEST_CASE(testEvoInputBridgeE2eOverEncryptedEventChannel) {
 #ifdef _WIN32
     return;
@@ -1620,6 +1625,27 @@ TEST_CASE(testEvoInputBridgeE2eOverEncryptedEventChannel) {
     std::vector<bplist::Value> rel_cmds;
     REQUIRE(phone.readEventCommands(4U, rel_cmds, 2000));
     CHECK_EQ(4U, rel_cmds.size());
+
+    // 7. Steering wheel voice key: a long hold stays iDrive's, a short press starts Siri on release.
+    bridge.setOwned(true);
+    bridge.setClockForTest(&fakePttClock);
+    const uint64_t siri_before = bridge.siriRequestsSent();
+    g_fake_ptt_ms = 1000U;
+    bridge.handleMflPtt(true);
+    g_fake_ptt_ms = 1000U + plat::EvoInputBridge::kPttLongPressMs;
+    bridge.handleMflPtt(false);
+    CHECK_EQ(siri_before, bridge.siriRequestsSent());
+    g_fake_ptt_ms = 5000U;
+    bridge.handleMflPtt(true);
+    CHECK_EQ(siri_before, bridge.siriRequestsSent());  // nothing on the press itself
+    g_fake_ptt_ms = 5200U;
+    bridge.handleMflPtt(false);
+    CHECK_EQ(siri_before + 1U, bridge.siriRequestsSent());
+    bridge.handleMflPtt(false);  // a repeated release sends nothing more
+    CHECK_EQ(siri_before + 1U, bridge.siriRequestsSent());
+    std::vector<bplist::Value> ptt_cmds;
+    REQUIRE(phone.readEventCommands(2U, ptt_cmds, 2000));
+    CHECK_EQ(2U, ptt_cmds.size());
 
     knob.stop();
     touch.stop();
