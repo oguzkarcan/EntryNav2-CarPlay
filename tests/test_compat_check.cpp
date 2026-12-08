@@ -700,7 +700,7 @@ TEST_CASE(compatUsbOwnIsolationRuleStates) {
                  static_cast<int>(findLine(r, "usb_own_flag")->level));
         const plat::CompatLine* c = findLine(r, "config");
         REQUIRE(c != NULL);
-        CHECK(c->detail.find("usb_own_isolate=1 usb_own_return=reset wired_current_ma=2400 "
+        CHECK(c->detail.find("usb_own_isolate=1 usb_own_return=reset wired_current_ma=1000 "
                              "fast_reattach=1") != std::string::npos);
     }
     {

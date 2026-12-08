@@ -245,6 +245,7 @@ public:
 
     int activeCount() const;
     unsigned messages() const { return messages_; }
+    unsigned skipped() const { return skipped_; }
     int lastContacts(RawTouchContact* out, int max) const;
     void reset();
 
@@ -285,6 +286,7 @@ private:
     uint8_t prev_seq0_;
     uint8_t prev_seq1_;
     unsigned messages_;
+    unsigned skipped_;
     RawTouchContact last_[NS];
     int last_n_;
 };

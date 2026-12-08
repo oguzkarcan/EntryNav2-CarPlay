@@ -1926,6 +1926,157 @@ TEST_CASE(decoderStallStateMachine) {
     CHECK(s.starved(13000U, true));
 }
 
+TEST_CASE(evoVideoMiniInsetCanvasBoundsAndAttach) {
+#ifndef _WIN32
+    REQUIRE(!g_self_exe.empty());
+    ScopedVideoTestEnv env;
+    REQUIRE(env.ok);
+    writeFixtureScene(env.scene_dir, 1280U, 480U, "1 Surface(s):\r\n- Surface 0 (0x0)\r\n");
+
+    EvoVideo video;
+    video.setDrmOmapApiForTest(makeMockDrmApi());
+    video.setXsvApiForTest(makeMockXsvApi());
+
+    // 1. Non-inset smaller canvas (dst_x=0, 1200x480 on 1280x480) must still be refused.
+    {
+        EvoVideoConfig bad;
+        bad.setDisplay(1200U, 480U, 1280U, 480U, 0U);
+        bad.pool_count = 2U;
+        bad.pool_buf_size = 65536U;
+        bad.ilm_ctl_path = g_self_exe;
+        bad.compositor_conf_path = env.conf_flip;
+        CHECK(!video.init(bad));
+    }
+
+    // 2. Inset canvas overflowing panel width (dst_x=40 + 1241 > 1280) must be refused.
+    {
+        EvoVideoConfig bad;
+        bad.setDisplay(1241U, 480U, 1280U, 480U, 40U);
+        bad.pool_count = 2U;
+        bad.pool_buf_size = 65536U;
+        bad.ilm_ctl_path = g_self_exe;
+        bad.compositor_conf_path = env.conf_flip;
+        CHECK(!video.init(bad));
+    }
+
+    // 3. MINI F55 round-bezel inset (1200x480 at dst_x=40 on 1280x480 panel) must succeed
+    //    and attach as an overlay at destination x=40, y=0, w=1200, h=480.
+    EvoVideoConfig cfg;
+    cfg.setDisplay(1200U, 480U, 1280U, 480U, 40U);
+    cfg.pool_count = 2U;
+    cfg.pool_buf_size = 65536U;
+    cfg.acquire_timeout_ms = 25;
+    cfg.ilm_ctl_path = g_self_exe;
+    cfg.compositor_conf_path = env.conf_flip;
+
+    REQUIRE(video.init(cfg));
+    REQUIRE(video.start());
+    CHECK(video.isStarted());
+    CHECK(video.isReady());
+    {
+        LockGuard lock(g_xsv.mu);
+        CHECK_EQ(1200U, g_xsv.last_width);
+        CHECK_EQ(480U, g_xsv.last_height);
+    }
+
+    const std::string lm_log = readFileText(env.log_path.c_str());
+    CHECK(lm_log.find("set surface 0x7ec00001 source region 0 0 1200 480") != std::string::npos);
+    CHECK(lm_log.find("set surface 0x7ec00001 destination region 40 0 1200 480") !=
+          std::string::npos);
+
+    // 4. Reconfiguring to a narrower inset resolution (e.g. 1160x480) updates xsv + ILM cleanly.
+    const uint8_t sps_pps[] = {0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f};
+    video.onVideoConfig(110, carplay::stream::CODEC_H264_AVCC,
+                        sps_pps, sizeof(sps_pps), NULL, 0U, 1160.0f, 480.0f);
+    CHECK(video.isStarted());
+    CHECK_EQ(1160U, video.config().width);
+    CHECK_EQ(480U, video.config().height);
+    {
+        LockGuard lock(g_xsv.mu);
+        CHECK_EQ(1160U, g_xsv.last_width);
+        CHECK_EQ(480U, g_xsv.last_height);
+    }
+
+    video.stop();
+    CHECK(g_drm.allBosFreed());
+    CHECK(g_drm.allExportedFdsClosed());
+#endif
+}
+
+TEST_CASE(evoVideoAbortedDecoderStopsFeedingAndReportsStalledOnceWhenVisible) {
+#ifndef _WIN32
+    REQUIRE(!g_self_exe.empty());
+    ScopedVideoTestEnv env;
+    REQUIRE(env.ok);
+    writeFixtureScene(env.scene_dir, 800U, 480U, "1 Surface(s):\r\n- Surface 0 (0x0)\r\n");
+
+    EvoVideo video;
+    video.setDrmOmapApiForTest(makeMockDrmApi());
+    video.setXsvApiForTest(makeMockXsvApi());
+
+    EvoVideoConfig cfg;
+    cfg.setDisplay(800U, 480U, 800U, 480U, 0U);
+    cfg.pool_count = 2U;
+    cfg.pool_buf_size = 65536U;
+    cfg.acquire_timeout_ms = 25;
+    cfg.ilm_ctl_path = g_self_exe;
+    cfg.compositor_conf_path = env.conf_flip;
+
+    REQUIRE(video.init(cfg));
+    REQUIRE(video.start());
+    video.setVisible(false);
+
+    const uint8_t idr[] = {0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00};
+    const uint8_t slice[] = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x01, 0x00};
+
+    // Simulate libxsvideo aborting while reversing camera holds the shared decoder.
+    g_xsv.pushEvent(carplay::platform::XSV_EVENT_ABORTED, 0);
+    const int64_t deadline = carplay::platform::monotonicMillis() + 2000;
+    carplay::platform::VideoFrameFate fate = carplay::platform::kFrameDecoding;
+    while (fate == carplay::platform::kFrameDecoding &&
+           carplay::platform::monotonicMillis() < deadline) {
+        usleep(1000);
+        fate = video.postVideoFrameDetailed(idr, sizeof(idr), 0U);
+    }
+    CHECK_EQ(carplay::platform::kFrameLost, fate);
+
+    int decode_before = 0;
+    {
+        LockGuard lock(g_xsv.mu);
+        decode_before = g_xsv.decode_calls;
+    }
+    // Hidden by reversing camera: frames are dropped, never fed, stall not yet reported.
+    for (int i = 0; i < 5; ++i) {
+        CHECK_EQ(carplay::platform::kFrameLost,
+                 video.postVideoFrameDetailed(slice, sizeof(slice), 0U));
+    }
+    // Once CarPlay returns to screen, the very next frame reports kFrameStalled once.
+    video.setVisible(true);
+    CHECK(video.isVisible());
+    CHECK_EQ(carplay::platform::kFrameStalled,
+             video.postVideoFrameDetailed(slice, sizeof(slice), 0U));
+    for (int i = 0; i < 5; ++i) {
+        CHECK_EQ(carplay::platform::kFrameLost,
+                 video.postVideoFrameDetailed(slice, sizeof(slice), 0U));
+    }
+    {
+        LockGuard lock(g_xsv.mu);
+        CHECK_EQ(decode_before, g_xsv.decode_calls);
+    }
+
+    // Restarting the decoder clears aborted state and accepts frames again.
+    video.stop();
+    REQUIRE(video.init(cfg));
+    REQUIRE(video.start());
+    video.setVisible(true);
+    CHECK_EQ(carplay::platform::kFrameDecoding,
+             video.postVideoFrameDetailed(idr, sizeof(idr), 0U));
+    video.stop();
+    CHECK(g_drm.allBosFreed());
+    CHECK(g_drm.allExportedFdsClosed());
+#endif
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) {
         return runSubprocessHelper(argc, argv);

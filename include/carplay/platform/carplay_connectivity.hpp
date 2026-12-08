@@ -114,6 +114,7 @@ public:
     virtual void onConnectivityError(const std::string& /*reason*/) {}
     virtual void onWirelessCredentialsReady(const WifiCredentials& /*creds*/) {}
     virtual void onWiredTrustPromptChanged(bool /*required*/) {}
+    virtual void onIap2Frame(const iap2::Frame& /*frame*/) {}
 };
 
 struct CarPlayConnectivityConfig {
@@ -277,6 +278,7 @@ public:
     unsigned wiredRetryAttempts() const { return wired_backoff_.attempts(); }
     unsigned wiredBusDropRetries() const { return wired_bus_backoff_.attempts(); }
     uint64_t wiredFastReattaches() const { return wired_fast_reattaches_; }
+    uint16_t wiredEffectiveCurrentMa() const { return wired_effective_current_ma_; }
     const std::string& lastError() const { return last_error_; }
 
 private:
@@ -393,6 +395,9 @@ private:
         virtual void onError(const std::string& message) {
             owner_->handleWirelessIap2Error(message);
         }
+        virtual void onUnhandledMessage(const iap2::Frame& frame) {
+            owner_->handleIap2UnhandledMessage(frame);
+        }
     private:
         CarPlayConnectivity* owner_;
     };
@@ -413,6 +418,9 @@ private:
         }
         virtual void onError(const std::string& message) {
             owner_->handleWiredIap2Failure(message);
+        }
+        virtual void onUnhandledMessage(const iap2::Frame& frame) {
+            owner_->handleIap2UnhandledMessage(frame);
         }
     private:
         CarPlayConnectivity* owner_;
@@ -483,12 +491,14 @@ private:
     void handleUsbTrustPromptChanged(bool required);
     void handleWiredIap2Ready();
     void handleWiredIap2Failure(const std::string& reason);
+    void maybeStepDownWiredCurrent(const std::string& reason);
     bool handleWiredStartSessionRequested(const iap2::CarPlayAvailability& avail,
                                           iap2::StartSessionConfig& out);
 
     void handleIap2StateChanged(bool wireless,
                                 iap2::SessionState old_state,
                                 iap2::SessionState new_state);
+    void handleIap2UnhandledMessage(const iap2::Frame& frame);
     void handleTimer(uint32_t timer_id);
 
     void teardownWirelessSession(const std::string& reason, bool is_failure);
@@ -597,6 +607,8 @@ private:
     bool wired_start_repeated_;
     int64_t wired_session_started_ms_;
     unsigned wired_short_sessions_;
+    uint16_t wired_effective_current_ma_;
+    int64_t wired_iap2_ready_ms_;
 
     uint64_t rejected_concurrent_attempts_;
     uint64_t failure_teardowns_;

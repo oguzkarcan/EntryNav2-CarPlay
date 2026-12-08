@@ -1089,18 +1089,22 @@ TEST_CASE(testHmiPluginErrorGuardsAndEdgeCases) {
     CHECK(!plat::pathExists(guard_file));
     plat::removeFile(disable_file);
 
-    // 2. app-guard with 3 entries blocks createApp
-    static const char kThreeGuards[] = "100\n110\n120\n";
+    // 2. app-guard with 3 recent entries blocks createApp
+    const long now_sec = static_cast<long>(time(NULL));
+    char three_guards[128];
+    snprintf(three_guards, sizeof(three_guards), "%ld\n%ld\n%ld\n",
+             now_sec - 30, now_sec - 20, now_sec - 10);
     REQUIRE(plat::writeFileAtomic(
-        guard_file, reinterpret_cast<const uint8_t*>(kThreeGuards), sizeof(kThreeGuards) - 1U));
+        guard_file, reinterpret_cast<const uint8_t*>(three_guards), strlen(three_guards)));
     CHECK(info->create(&dummy_disp, "EntryCarPlay", &dummy_params, &dummy_cfg) == NULL);
     CHECK_EQ(static_cast<size_t>(3U), countNonEmptyLines(readTextFile(guard_file)));
     plat::removeFile(guard_file);
 
     // 3. Missing framework API returns NULL and does NOT consume an app-guard entry
-    static const char kOneGuard[] = "100\n";
+    char one_guard[64];
+    snprintf(one_guard, sizeof(one_guard), "%ld\n", now_sec - 10);
     REQUIRE(plat::writeFileAtomic(
-        guard_file, reinterpret_cast<const uint8_t*>(kOneGuard), sizeof(kOneGuard) - 1U));
+        guard_file, reinterpret_cast<const uint8_t*>(one_guard), strlen(one_guard)));
     set_api(NULL, dir.c_str(), "cp-test-err-ctrl", state_file.c_str(), NULL);
     CHECK(info->create(&dummy_disp, "EntryCarPlay", &dummy_params, &dummy_cfg) == NULL);
     CHECK_EQ(static_cast<size_t>(1U), countNonEmptyLines(readTextFile(guard_file)));

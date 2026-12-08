@@ -90,10 +90,22 @@ struct BmwFrameworkApi {
 };
 
 /// Crash-guard and boot-guard helpers over a configurable data directory.
+/// Entries record "<date> <boot_id> <lived>"; runs that survive 30 s (app-guard) or 15 s
+/// (bootguard) are marked lived and no longer count against subsequent head-unit wake-ups
+/// (prevents parked-car overnight wake-ups from tripping the guard).
 bool isAppDisabledInDir(const char* data_dir);
 bool crashGuardAllowsInDir(const char* data_dir, long now_sec);
+bool crashGuardAllowsInDirWithBoot(const char* data_dir, long now_sec, const char* boot_id);
+void markGuardsLivedInDir(const char* data_dir,
+                          long init_sec,
+                          long autostart_sec,
+                          long now_sec,
+                          bool& load_lived,
+                          bool& autostart_lived,
+                          const char* boot_id = NULL);
 void resetGuardsWhenStableInDir(const char* data_dir, long init_sec, long now_sec, bool& stable_marked);
 bool bootGuardAllowsInDir(const char* data_dir, long now_sec);
+bool bootGuardAllowsInDirWithBoot(const char* data_dir, long now_sec, const char* boot_id);
 
 /// Optional overrides passed via `entryCarPlaySetFrameworkApiForTest` in unit tests.
 /// Non-NULL pointers override defaults; stop timings <= 0 and `launch_debounce_ms < 0`

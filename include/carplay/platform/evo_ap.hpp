@@ -109,10 +109,14 @@ private:
     HostapdSocketId uapsd_reloaded_sock_;
 };
 
-/// Disables U-APSD on the car-native hostapd instance via `hostapd_cli` (safe: only issues
-/// `raw RELOAD` once per hostapd control-socket inode and only when `all_sta` is empty).
+/// Disables U-APSD and 802.11n on the car-native hostapd instance via `hostapd_cli`
+/// (rebuilds beacon once per hostapd control-socket inode, persisted across restarts).
 UapsdWithdrawResult withdrawNativeApUapsd(const NativeWlanPaths& paths,
-                                          HostapdSocketId& reloaded_sock_in_out);
+                                          HostapdSocketId& reloaded_sock_in_out,
+                                          bool force_rebuild = false);
+
+/// Counts stations on `wlan0` still associated over 802.11n (via mac80211 debugfs).
+int countNativeApHtStations(const std::string& interface_name = kNativeWlanInterface);
 
 }  // namespace platform
 }  // namespace carplay

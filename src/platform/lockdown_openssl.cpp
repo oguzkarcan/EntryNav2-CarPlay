@@ -7,11 +7,14 @@
 #endif
 
 #include "carplay/airplay_crypto.hpp"
+#include "carplay/platform/log.hpp"
 
 namespace carplay {
 namespace platform {
 
 namespace {
+
+const char kTag[] = "lockdown-ssl";
 
 static const int kSslErrorNone = 0;
 static const int kSslErrorWantRead = 2;
@@ -614,8 +617,187 @@ void OpenSslLockdownApi::sslShutdown(void* ssl) {
 // OpenSslLockdownCryptoProvider
 // ------------------------------------------------------------------------------------------------
 
+OpenSslLockdownCryptoProvider::OpenSslLockdownCryptoProvider()
+    : host_cached_(false), prewarm_epoch_sec_(0) {}
+
+OpenSslLockdownCryptoProvider::~OpenSslLockdownCryptoProvider() {
+    waitForPrewarm();
+    LockGuard lock(cache_mu_);
+    host_cached_ = false;
+    wipeVec(cached_root_priv_der_);
+    wipeVec(cached_root_priv_pem_);
+    cached_root_cert_pem_.clear();
+    wipeVec(cached_host_priv_pem_);
+    cached_host_cert_pem_.clear();
+}
+
 bool OpenSslLockdownCryptoProvider::isAvailable(std::string* reason_out) const {
     return OpenSslLockdownApi::instance().ensureLoaded(reason_out);
+}
+
+bool OpenSslLockdownCryptoProvider::hasCachedHostMaterial() const {
+    LockGuard lock(cache_mu_);
+    return host_cached_;
+}
+
+bool OpenSslLockdownCryptoProvider::seedHostMaterial(
+    const std::vector<uint8_t>& root_private_key_pem,
+    const std::vector<uint8_t>& root_certificate_pem,
+    const std::vector<uint8_t>& host_private_key_pem,
+    const std::vector<uint8_t>& host_certificate_pem) {
+    if (root_private_key_pem.empty() || root_certificate_pem.empty() ||
+        host_private_key_pem.empty() || host_certificate_pem.empty()) {
+        return false;
+    }
+    std::vector<uint8_t> root_priv_der;
+    std::vector<uint8_t> dummy;
+    if (!lockdown::pemDecode(&root_private_key_pem[0], root_private_key_pem.size(),
+                             "PRIVATE KEY", root_priv_der, NULL) ||
+        !lockdown::pemDecode(&root_certificate_pem[0], root_certificate_pem.size(),
+                             "CERTIFICATE", dummy, NULL) ||
+        !lockdown::pemDecode(&host_private_key_pem[0], host_private_key_pem.size(),
+                             "PRIVATE KEY", dummy, NULL) ||
+        !lockdown::pemDecode(&host_certificate_pem[0], host_certificate_pem.size(),
+                             "CERTIFICATE", dummy, NULL)) {
+        wipeVec(root_priv_der);
+        wipeVec(dummy);
+        return false;
+    }
+    wipeVec(dummy);
+
+    LockGuard lock(cache_mu_);
+    wipeVec(cached_root_priv_der_);
+    wipeVec(cached_root_priv_pem_);
+    wipeVec(cached_host_priv_pem_);
+    cached_root_priv_der_.swap(root_priv_der);
+    cached_root_priv_pem_ = root_private_key_pem;
+    cached_root_cert_pem_ = root_certificate_pem;
+    cached_host_priv_pem_ = host_private_key_pem;
+    cached_host_cert_pem_ = host_certificate_pem;
+    host_cached_ = true;
+    return true;
+}
+
+void OpenSslLockdownCryptoProvider::prewarmThreadEntry(void* arg) {
+    OpenSslLockdownCryptoProvider* self =
+        static_cast<OpenSslLockdownCryptoProvider*>(arg);
+    if (self != NULL) {
+        self->runPrewarm();
+    }
+}
+
+bool OpenSslLockdownCryptoProvider::generateHostMaterial(
+    int64_t now_epoch_sec,
+    std::vector<uint8_t>& root_priv_der_out,
+    std::vector<uint8_t>& root_priv_pem_out,
+    std::vector<uint8_t>& root_cert_pem_out,
+    std::vector<uint8_t>& host_priv_pem_out,
+    std::vector<uint8_t>& host_cert_pem_out,
+    std::string& error_out) {
+    wipeVec(root_priv_der_out);
+    wipeVec(root_priv_pem_out);
+    root_cert_pem_out.clear();
+    wipeVec(host_priv_pem_out);
+    host_cert_pem_out.clear();
+
+    OpenSslLockdownApi& api = OpenSslLockdownApi::instance();
+    std::vector<uint8_t> root_pub_der;
+    std::vector<uint8_t> root_priv_der;
+    if (!api.generateRsa2048KeyPair(root_pub_der, root_priv_der, error_out)) {
+        return false;
+    }
+
+    std::vector<uint8_t> host_pub_der;
+    std::vector<uint8_t> host_priv_der;
+    if (!api.generateRsa2048KeyPair(host_pub_der, host_priv_der, error_out)) {
+        wipeVec(root_priv_der);
+        return false;
+    }
+
+    std::vector<uint8_t> root_tbs, host_tbs;
+    std::vector<uint8_t> root_sig, host_sig;
+    const bool built =
+        lockdown::buildLockdownTbsCertificate(root_pub_der, now_epoch_sec, true, false,
+                                              root_tbs, &error_out) &&
+        lockdown::buildLockdownTbsCertificate(host_pub_der, now_epoch_sec, false, false,
+                                              host_tbs, &error_out) &&
+        api.signSha256WithRsaPkcs8(root_priv_der, root_tbs, root_sig, error_out) &&
+        api.signSha256WithRsaPkcs8(root_priv_der, host_tbs, host_sig, error_out);
+
+    if (!built) {
+        wipeVec(root_priv_der);
+        wipeVec(host_priv_der);
+        return false;
+    }
+
+    std::vector<uint8_t> root_cert_der, host_cert_der;
+    lockdown::wrapSignedCertificateDer(root_tbs, root_sig, root_cert_der);
+    lockdown::wrapSignedCertificateDer(host_tbs, host_sig, host_cert_der);
+
+    root_cert_pem_out =
+        lockdown::pemEncode("CERTIFICATE", &root_cert_der[0], root_cert_der.size());
+    host_cert_pem_out =
+        lockdown::pemEncode("CERTIFICATE", &host_cert_der[0], host_cert_der.size());
+    root_priv_pem_out =
+        lockdown::pemEncode("PRIVATE KEY", &root_priv_der[0], root_priv_der.size());
+    host_priv_pem_out =
+        lockdown::pemEncode("PRIVATE KEY", &host_priv_der[0], host_priv_der.size());
+    root_priv_der_out.swap(root_priv_der);
+
+    wipeVec(host_priv_der);
+    return true;
+}
+
+void OpenSslLockdownCryptoProvider::runPrewarm() {
+    std::vector<uint8_t> root_priv_der;
+    std::vector<uint8_t> root_priv_pem;
+    std::vector<uint8_t> root_cert_pem;
+    std::vector<uint8_t> host_priv_pem;
+    std::vector<uint8_t> host_cert_pem;
+    std::string err;
+    if (!generateHostMaterial(prewarm_epoch_sec_, root_priv_der, root_priv_pem, root_cert_pem,
+                              host_priv_pem, host_cert_pem, err)) {
+        CARPLAY_LOG_WARN(kTag, "Lockdown host key prewarm failed: %s", err.c_str());
+        return;
+    }
+    bool stored = false;
+    {
+        LockGuard lock(cache_mu_);
+        if (!host_cached_) {
+            cached_root_priv_der_.swap(root_priv_der);
+            cached_root_priv_pem_.swap(root_priv_pem);
+            cached_root_cert_pem_.swap(root_cert_pem);
+            cached_host_priv_pem_.swap(host_priv_pem);
+            cached_host_cert_pem_.swap(host_cert_pem);
+            host_cached_ = true;
+            stored = true;
+        }
+    }
+    wipeVec(root_priv_der);
+    wipeVec(root_priv_pem);
+    wipeVec(host_priv_pem);
+    if (stored) {
+        CARPLAY_LOG_INFO(kTag, "Lockdown RSA-2048 host pairing keys prewarmed in background");
+    }
+}
+
+void OpenSslLockdownCryptoProvider::prewarmHostMaterialAsync(int64_t now_epoch_sec) {
+    if (hasCachedHostMaterial() || prewarm_thread_.running()) {
+        return;
+    }
+    // Load libcrypto/libssl on the calling thread before spawning the worker so dlopen and
+    // symbol tables are immutable when the worker runs.
+    if (!OpenSslLockdownApi::instance().ensureLoaded()) {
+        return;
+    }
+    prewarm_epoch_sec_ = now_epoch_sec;
+    if (!prewarm_thread_.start(&OpenSslLockdownCryptoProvider::prewarmThreadEntry, this)) {
+        CARPLAY_LOG_WARN(kTag, "failed to start Lockdown host key prewarm thread");
+    }
+}
+
+void OpenSslLockdownCryptoProvider::waitForPrewarm() {
+    prewarm_thread_.join();
 }
 
 bool OpenSslLockdownCryptoProvider::generatePairRecord(
@@ -639,58 +821,80 @@ bool OpenSslLockdownCryptoProvider::generatePairRecord(
         return false;
     }
 
-    OpenSslLockdownApi& api = OpenSslLockdownApi::instance();
-    std::vector<uint8_t> root_pub_der;
     std::vector<uint8_t> root_priv_der;
-    if (!api.generateRsa2048KeyPair(root_pub_der, root_priv_der, error_out)) {
-        return false;
+    std::vector<uint8_t> root_priv_pem;
+    std::vector<uint8_t> root_cert_pem;
+    std::vector<uint8_t> host_priv_pem;
+    std::vector<uint8_t> host_cert_pem;
+    bool got_cached = false;
+    {
+        LockGuard lock(cache_mu_);
+        if (host_cached_) {
+            root_priv_der = cached_root_priv_der_;
+            root_priv_pem = cached_root_priv_pem_;
+            root_cert_pem = cached_root_cert_pem_;
+            host_priv_pem = cached_host_priv_pem_;
+            host_cert_pem = cached_host_cert_pem_;
+            got_cached = true;
+        }
     }
 
-    std::vector<uint8_t> host_pub_der;
-    std::vector<uint8_t> host_priv_der;
-    if (!api.generateRsa2048KeyPair(host_pub_der, host_priv_der, error_out)) {
-        wipeVec(root_priv_der);
-        return false;
+    if (!got_cached) {
+        // Join any in-flight background prewarm first so we reuse its work and avoid
+        // concurrent OpenSSL 1.0.x access.
+        waitForPrewarm();
+        LockGuard lock(cache_mu_);
+        if (host_cached_) {
+            root_priv_der = cached_root_priv_der_;
+            root_priv_pem = cached_root_priv_pem_;
+            root_cert_pem = cached_root_cert_pem_;
+            host_priv_pem = cached_host_priv_pem_;
+            host_cert_pem = cached_host_cert_pem_;
+            got_cached = true;
+        }
     }
 
-    std::vector<uint8_t> root_tbs, host_tbs, dev_tbs;
-    std::vector<uint8_t> root_sig, host_sig, dev_sig;
+    if (!got_cached) {
+        if (!generateHostMaterial(now_epoch_sec, root_priv_der, root_priv_pem, root_cert_pem,
+                                  host_priv_pem, host_cert_pem, error_out)) {
+            return false;
+        }
+        LockGuard lock(cache_mu_);
+        if (!host_cached_) {
+            cached_root_priv_der_ = root_priv_der;
+            cached_root_priv_pem_ = root_priv_pem;
+            cached_root_cert_pem_ = root_cert_pem;
+            cached_host_priv_pem_ = host_priv_pem;
+            cached_host_cert_pem_ = host_cert_pem;
+            host_cached_ = true;
+        }
+    }
+
+    OpenSslLockdownApi& api = OpenSslLockdownApi::instance();
+    std::vector<uint8_t> dev_tbs;
+    std::vector<uint8_t> dev_sig;
     const bool built =
-        lockdown::buildLockdownTbsCertificate(root_pub_der, now_epoch_sec, true, false,
-                                              root_tbs, &error_out) &&
-        lockdown::buildLockdownTbsCertificate(host_pub_der, now_epoch_sec, false, false,
-                                              host_tbs, &error_out) &&
         lockdown::buildLockdownTbsCertificate(dev_pub_der, now_epoch_sec, false, true,
                                               dev_tbs, &error_out) &&
-        api.signSha256WithRsaPkcs8(root_priv_der, root_tbs, root_sig, error_out) &&
-        api.signSha256WithRsaPkcs8(root_priv_der, host_tbs, host_sig, error_out) &&
         api.signSha256WithRsaPkcs8(root_priv_der, dev_tbs, dev_sig, error_out);
+    wipeVec(root_priv_der);
 
     if (!built) {
-        wipeVec(root_priv_der);
-        wipeVec(host_priv_der);
+        wipeVec(root_priv_pem);
+        wipeVec(host_priv_pem);
         return false;
     }
 
-    std::vector<uint8_t> root_cert_der, host_cert_der, dev_cert_der;
-    lockdown::wrapSignedCertificateDer(root_tbs, root_sig, root_cert_der);
-    lockdown::wrapSignedCertificateDer(host_tbs, host_sig, host_cert_der);
+    std::vector<uint8_t> dev_cert_der;
     lockdown::wrapSignedCertificateDer(dev_tbs, dev_sig, dev_cert_der);
 
     out.device_public_key_pem = device_public_key_pkcs1_pem;
-    out.root_certificate_pem =
-        lockdown::pemEncode("CERTIFICATE", &root_cert_der[0], root_cert_der.size());
-    out.host_certificate_pem =
-        lockdown::pemEncode("CERTIFICATE", &host_cert_der[0], host_cert_der.size());
+    out.root_certificate_pem.swap(root_cert_pem);
+    out.host_certificate_pem.swap(host_cert_pem);
     out.device_certificate_pem =
         lockdown::pemEncode("CERTIFICATE", &dev_cert_der[0], dev_cert_der.size());
-    out.root_private_key_pem =
-        lockdown::pemEncode("PRIVATE KEY", &root_priv_der[0], root_priv_der.size());
-    out.host_private_key_pem =
-        lockdown::pemEncode("PRIVATE KEY", &host_priv_der[0], host_priv_der.size());
-
-    wipeVec(root_priv_der);
-    wipeVec(host_priv_der);
+    out.root_private_key_pem.swap(root_priv_pem);
+    out.host_private_key_pem.swap(host_priv_pem);
     return true;
 }
 

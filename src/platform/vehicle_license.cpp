@@ -384,9 +384,21 @@ bool readVehicleHardwareFingerprint(const std::string& sysfs_root,
         }
     }
 
+    static const char* const kNetIfaces[] = {"eth0", "icec0", "vbr0", "eth1"};
     std::string eth_raw;
-    if (!readSysfsText(root + "/sys/class/net/eth0/address", eth_raw)) {
-        error_out = CARPLAY_LIC_ERR("h4", "cannot read /sys/class/net/eth0/address");
+    bool eth_ok = false;
+    for (size_t i = 0U; i < sizeof(kNetIfaces) / sizeof(kNetIfaces[0]); ++i) {
+        std::string cand;
+        std::string norm;
+        if (readSysfsText(root + "/sys/class/net/" + kNetIfaces[i] + "/address", cand) &&
+            normalizeMacAddress(cand, norm)) {
+            eth_raw = cand;
+            eth_ok = true;
+            break;
+        }
+    }
+    if (!eth_ok) {
+        error_out = CARPLAY_LIC_ERR("h4", "cannot read Ethernet MAC from /sys/class/net/{eth0,icec0,vbr0,eth1}/address");
         return false;
     }
 

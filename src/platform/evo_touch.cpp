@@ -138,6 +138,7 @@ void TouchTracker::reset() {
     prev_seq0_ = 0U;
     prev_seq1_ = 0U;
     messages_ = 0U;
+    skipped_ = 0U;
     last_n_ = 0;
 }
 
@@ -217,6 +218,10 @@ int TouchTracker::feed(const uint8_t* buf, size_t n, TouchEventOut* evs, int max
         have_msg_ = true;
         prev_seq0_ = msgs[mi].seq0;
         prev_seq1_ = msgs[mi].seq1;
+        if (!carriesTouchData(msgs[mi])) {
+            ++skipped_;
+            continue;
+        }
 
         RawTouchContact c[NS];
         int declared = 0;
@@ -694,9 +699,13 @@ int EvoTouch::handle(const UdpView& u, uint32_t now_ms) {
     {
         detail::EvoStateLock lock(state_sync_);
         ++touch_pdus_;
-        last_frame_ms_ = now_ms;
         tracker_.setPictureStarted(picture_started_);
+        const unsigned messages_before = tracker_.messages();
+        const unsigned skipped_before = tracker_.skipped();
         n = tracker_.feed(u.data, u.len, ev, 16);
+        if (tracker_.messages() != messages_before || tracker_.skipped() == skipped_before) {
+            last_frame_ms_ = now_ms;
+        }
         if (n > 0 && mode_ == kInputForward) {
             if (owned_) {
                 call_cb = cb_slot_.tryEnterLocked(tid, cb, user, gen);

@@ -40,6 +40,8 @@ public:
     const std::string& systemBuid() const { return system_buid_; }
 
     bool find(const std::string& device_id, lockdown::LockdownPairRecord& out) const;
+    /// Returns any stored complete pairing record (used to seed reusable Root/Host keys).
+    bool anyCompleteRecord(lockdown::LockdownPairRecord& out) const;
     bool save(const lockdown::LockdownPairRecord& record);
     bool remove(const std::string& device_id);
     size_t size() const { return records_.size(); }

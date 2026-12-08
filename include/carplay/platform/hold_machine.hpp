@@ -246,6 +246,9 @@ static const int kReverseGear = 2;
 static const int kGearUnknown = -1000;
 static const int kPdcUnknown = -1000;
 static const int kParkAssistOn = 1;
+static const int kScreenUnknown = -1;
+// hmi.graphicalContext visibleContext of iDrive's FM station page (auto-raised by AF tuner).
+static const int kRadioStationScreen = 523;
 
 class HoldIo {
 public:
@@ -256,6 +259,10 @@ public:
     virtual ServiceState readService() = 0;
     virtual bool appKeyAge(long* seconds) = 0;
     virtual void removeAppKey() = 0;
+    virtual bool hardKeyAge(long* seconds) {
+        (void)seconds;
+        return false;
+    }
 
 protected:
     ~HoldIo() {}
@@ -270,6 +277,9 @@ public:
     static const int kCallEndS = 10;
     static const int kCameraWaitS = 15;
     static const long kMenuRefireMs = 80;
+    static const int kHardKeyS = 6;
+    static const int kRadioBacksMax = 4;
+    static const int kRadioWindowS = 10;
 
     explicit HoldMachine(HoldIo& io);
 
@@ -281,6 +291,7 @@ public:
     bool gearChanged(int gear, long now);
     void pdcChanged(int status);
     void driveModeChanged(long now);
+    void screenChanged(int screen);
 
     // User / menu requests
     void showAndHold(const char* why, long now);
@@ -305,8 +316,11 @@ public:
 private:
     void fireHold(const char* why, long now);
     void holdViaMenu(const char* why, long now);
+    void closeOwnPopup();
+    void dropOwnPopup();
     bool appKeyRecent();
     bool keepForAppKey(const char* why, long now);
+    bool winBackRadioPage(long now);
     void flushGear(const char* why);
     void leaveParkAssist(const char* why);
     void updatePopupPeek(bool covered, long now);
@@ -353,6 +367,9 @@ private:
     int pdc_;
     bool park_dismissed_;
     long drive_mode_at_;
+    int screen_;
+    int radio_backs_;
+    long radio_since_;
 
     bool service_reachable_;
     char prev_state_[24];

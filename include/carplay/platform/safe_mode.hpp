@@ -32,7 +32,7 @@ struct DaemonFileConfig {
     bool usb_cfg_hold;                // `usb_cfg_hold` (default 1): udev revert-rule hold flag
     bool usb_own_isolate;             // `usb_own_isolate` (default 1, alpha.10): udev 0600 ownership
     UsbOwnReturn usb_own_return;      // `usb_own_return` reset|chmod|none (default reset, alpha.10)
-    uint32_t wired_available_current_ma;  // `wired_available_current_ma` 500..2400 (default 2400, alpha.11)
+    uint32_t wired_available_current_ma;  // `wired_available_current_ma` 500..2400 (default 1000)
     bool wired_fast_reattach;         // `wired_fast_reattach` (default 1, alpha.11)
     uint32_t usb_config_stable_ms;    // `usb_config_stable_ms` (0..5000, default 750)
     bool wired_firewall;              // `wired_firewall` (default 1; only acts when wired=1)
@@ -91,7 +91,7 @@ struct DaemonFileConfig {
           usb_cfg_hold(true),
           usb_own_isolate(true),
           usb_own_return(kUsbOwnReturnReset),
-          wired_available_current_ma(2400U),
+          wired_available_current_ma(1000U),
           wired_fast_reattach(true),
           usb_config_stable_ms(750U),
           wired_firewall(true),

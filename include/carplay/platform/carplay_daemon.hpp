@@ -353,6 +353,7 @@ public:
                                             ActiveTransportMode mode);
     virtual void onConnectivityError(const std::string& reason);
     virtual void onWiredTrustPromptChanged(bool required);
+    virtual void onIap2Frame(const iap2::Frame& frame);
 
 private:
     CarPlayDaemon(const CarPlayDaemon&) = delete;

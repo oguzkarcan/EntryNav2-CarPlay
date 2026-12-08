@@ -14,6 +14,10 @@
 #include <unistd.h>
 #endif
 
+#ifdef __linux__
+#include <sys/klog.h>
+#endif
+
 #include <sstream>
 
 #include "carplay/platform/log.hpp"
@@ -259,6 +263,30 @@ LogCopyStatus copyLogsToStickDir(const std::string& stick_root,
 #endif
 }
 
+#ifdef __linux__
+void writeKernelDmesgBestEffort(const std::string& folder) {
+    if (folder.empty()) {
+        return;
+    }
+    static const size_t kMaxDmesgBytes = 128U * 1024U;
+    std::vector<char> buf(kMaxDmesgBytes, '\0');
+    // SYSLOG_ACTION_READ_ALL (3): non-destructive read of kernel ring buffer.
+    const int n = klogctl(3, &buf[0], static_cast<int>(buf.size()));
+    if (n <= 0) {
+        return;
+    }
+    const int out_fd = open((folder + "/dmesg.txt").c_str(),
+                            O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (out_fd < 0) {
+        return;
+    }
+    if (writeAllFd(out_fd, &buf[0], static_cast<size_t>(n))) {
+        (void)fsync(out_fd);
+    }
+    (void)close(out_fd);
+}
+#endif
+
 int copyLogsToUsbMain(const std::string& data_dir) {
 #ifdef _WIN32
     (void)data_dir;
@@ -277,6 +305,11 @@ int copyLogsToUsbMain(const std::string& data_dir) {
     std::string folder;
     const LogCopyStatus status =
         copyLogsToStickDir(stick, defaultCarPlayLogSources(data_dir), stamp, folder);
+#ifdef __linux__
+    if (!folder.empty()) {
+        writeKernelDmesgBestEffort(folder);
+    }
+#endif
     sync();
     CARPLAY_LOG_INFO("log_copy", "copy to %s -> status=%d",
                      folder.empty() ? stick.c_str() : folder.c_str(),

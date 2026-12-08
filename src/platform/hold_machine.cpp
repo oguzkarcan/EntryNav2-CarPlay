@@ -41,6 +41,9 @@ HoldMachine::HoldMachine(HoldIo& io)
       pdc_(kPdcUnknown),
       park_dismissed_(false),
       drive_mode_at_(0),
+      screen_(kScreenUnknown),
+      radio_backs_(0),
+      radio_since_(0),
       service_reachable_(false) {
     memset(prev_state_, 0, sizeof(prev_state_));
     strcpy(prev_state_, "idle");
@@ -130,6 +133,10 @@ void HoldMachine::driveModeChanged(long now) {
     drive_mode_at_ = now;
 }
 
+void HoldMachine::screenChanged(int screen) {
+    screen_ = screen;
+}
+
 void HoldMachine::fireHold(const char* why, long now) {
     if (hold_tries_ >= kMaxHoldTries) {
         say("hold: not entering state %u (%s): already tried %d times",
@@ -153,15 +160,32 @@ void HoldMachine::holdViaMenu(const char* why, long now) {
         rhmi::kEvOpenMenu, rhmi::kCarPlayState, why, menu_route_tries_);
 }
 
+void HoldMachine::closeOwnPopup() {
+    if (popup_open_) {
+        popup_open_ = false;
+        io_.ownPopup(false);
+    }
+}
+
+void HoldMachine::dropOwnPopup() {
+    if (!popup_open_) {
+        return;
+    }
+    closeOwnPopup();
+    popup_tried_ = false;
+    if (waiting_) {
+        asks_ = 0;
+    }
+    say("hold: our own popup closed: %s on top",
+        in_call_ ? "iDrive's call screen" : "the camera");
+}
+
 void HoldMachine::showAndHold(const char* why, long now) {
     flushGear("driver chose CarPlay");
     leaveParkAssist("CarPlay chosen over it");
     waiting_ = false;
     unheld_ = false;
-    if (popup_open_) {
-        popup_open_ = false;
-        io_.ownPopup(false);
-    }
+    closeOwnPopup();
     io_.send("show");
     prev_overlay_ = false;
     holding_ = true;
@@ -174,6 +198,7 @@ void HoldMachine::showAndHold(const char* why, long now) {
 void HoldMachine::requestShow() {
     waiting_ = false;
     unheld_ = false;
+    closeOwnPopup();
     io_.send("show");
     prev_overlay_ = false;
 }
@@ -181,6 +206,39 @@ void HoldMachine::requestShow() {
 bool HoldMachine::appKeyRecent() {
     long age = 0;
     return io_.appKeyAge(&age) && age <= kAppKeyS;
+}
+
+bool HoldMachine::winBackRadioPage(long now) {
+    if (screen_ != kRadioStationScreen) {
+        return false;
+    }
+    long age = 0;
+    if (io_.hardKeyAge(&age) && age <= kHardKeyS) {
+        if (!left_seen_) {
+            say("hold: iDrive's radio page %ld s after a key left to iDrive: driver's choice", age);
+        }
+        return false;
+    }
+    if (radio_since_ == 0 || now - radio_since_ >= kRadioWindowS) {
+        radio_since_ = now;
+        radio_backs_ = 0;
+    }
+    if (radio_backs_ >= kRadioBacksMax) {
+        if (!left_seen_) {
+            say("hold: iDrive's radio page again, %d times in %d s: CarPlay steps aside this time",
+                radio_backs_, kRadioWindowS);
+        }
+        return false;
+    }
+    ++radio_backs_;
+    left_seen_ = 0;
+    hold_tries_ = 0;
+    menu_route_tries_ = 0;
+    popup_tried_ = false;
+    say("hold: iDrive raised its radio page (screen %d) without a key: back to state %u, %d of %d in %d s",
+        screen_, rhmi::kCarPlayState, radio_backs_, kRadioBacksMax, kRadioWindowS);
+    fireHold("iDrive raised its radio page", now);
+    return true;
 }
 
 bool HoldMachine::keepForAppKey(const char* why, long now) {
@@ -208,6 +266,8 @@ bool HoldMachine::keepForAppKey(const char* why, long now) {
 void HoldMachine::carPlayFocus(bool focused) {
     cp_focused_ = focused;
     if (focused) {
+        closeOwnPopup();
+        screen_ = kScreenUnknown;
         menu_focused_ = false;
         cp_visible_ = true;
         cp_seen_ = true;
@@ -231,6 +291,11 @@ void HoldMachine::carPlayFocus(bool focused) {
 void HoldMachine::carPlayVisible(bool visible, long now) {
     cp_visible_ = visible;
     if (visible) {
+        if (popup_open_) {
+            closeOwnPopup();
+            under_popup_ = true;
+        }
+        screen_ = kScreenUnknown;
         cp_seen_ = true;
         hold_tries_ = 0;
         menu_route_tries_ = 0;
@@ -253,6 +318,7 @@ void HoldMachine::menuFocus(unsigned state, bool focused, long now, long now_ms)
     menu_focused_ = focused;
     if (focused) {
         cp_focused_ = false;
+        closeOwnPopup();
         flushGear("our menu has the focus");
     }
     say("menu state %u focus -> %d", state, static_cast<int>(focused));
@@ -324,10 +390,7 @@ void HoldMachine::beginWait(long now) {
 void HoldMachine::bringIdrive(const ServiceState& service, long now) {
     if (service.onScreen() || service.pid <= 0 || !service.is("connected") || !service.asks()) {
         waiting_ = false;
-        if (popup_open_) {
-            popup_open_ = false;
-            io_.ownPopup(false);
-        }
+        closeOwnPopup();
         return;
     }
     if (in_call_ || cameraWins()) {
@@ -352,8 +415,7 @@ void HoldMachine::bringIdrive(const ServiceState& service, long now) {
     }
     if (asks_ >= 2) {
         io_.triggerEvent(rhmi::kEvHoldCarPlay);
-        io_.ownPopup(false);
-        popup_open_ = false;
+        closeOwnPopup();
         under_popup_ = true;
         asked_at_ = now;
         waiting_ = false;
@@ -393,6 +455,9 @@ void HoldMachine::poll(const ServiceState& service, long now) {
     if (gear_pending_ && now - gear_pending_since_ >= kCameraWaitS) {
         flushGear("camera focus wait timed out");
     }
+    if (in_call_ || cameraWins()) {
+        dropOwnPopup();
+    }
     const bool overlay = service.onScreen();
     const bool rose = overlay && !prev_overlay_;
     const bool fell = !overlay && prev_overlay_;
@@ -403,7 +468,7 @@ void HoldMachine::poll(const ServiceState& service, long now) {
         left_seen_ = 0;
     }
     updatePopupPeek(!rose && !fell && overlay && holding_ && blank &&
-                        !cp_focused_ && !in_call_ && !cameraWins() && !under_popup_,
+                        !cp_focused_ && !in_call_ && !cameraWins() && !under_popup_ && !popup_open_,
                     now);
     if (rose) {
         waiting_ = false;
@@ -427,10 +492,7 @@ void HoldMachine::poll(const ServiceState& service, long now) {
         return;
     }
     if (fell) {
-        if (popup_open_) {
-            popup_open_ = false;
-            io_.ownPopup(false);
-        }
+        closeOwnPopup();
         if (blank && !cp_focused_ && !cameraWins()) {
             io_.triggerEvent(rhmi::kEvOpenMenu);
             say("hold: OPTION: event %u -> CarPlay menu", rhmi::kEvOpenMenu);
@@ -518,11 +580,13 @@ void HoldMachine::poll(const ServiceState& service, long now) {
         fireHold("call ended", now);
         return;
     }
+    if (cameraWins()) {
+        return;
+    }
     if (!cp_seen_) {
         if (popup_open_) {
             io_.triggerEvent(rhmi::kEvHoldCarPlay);
-            io_.ownPopup(false);
-            popup_open_ = false;
+            closeOwnPopup();
             under_popup_ = true;
             cp_seen_ = false;
             hold_time_ = now;
@@ -549,10 +613,10 @@ void HoldMachine::poll(const ServiceState& service, long now) {
         }
         return;
     }
-    if (cameraWins()) {
+    if (keepForAppKey("a key kept CarPlay on screen (poll)", now)) {
         return;
     }
-    if (keepForAppKey("a key kept CarPlay on screen (poll)", now)) {
+    if (winBackRadioPage(now)) {
         return;
     }
     if (left_seen_ == 0 || now - left_seen_ > 3) {

@@ -1,6 +1,8 @@
 #include "carplay/platform/entry_carplay_plugin.hpp"
 
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef _WIN32
@@ -19,9 +21,167 @@ namespace platform {
 namespace {
 
 static const int kCrashGuardMax = 3;
+static const long kCrashGuardWindowSec = 15 * 60;
 static const long kStableAfterSec = 120;
+static const long kLoadLivedAfterSec = 30;
+static const long kAutostartLivedAfterSec = 15;
 static const int kBootGuardMax = 3;
 static const long kBootGuardWindowSec = 15 * 60;
+static const int kGuardEntriesMax = 8;
+static const size_t kBootIdMax = 40U;
+
+struct GuardEntry {
+    long date;
+    char boot[kBootIdMax];
+    bool lived;
+};
+
+bool validBootId(const char* id) {
+    if (id == NULL) {
+        return false;
+    }
+    const size_t n = strlen(id);
+    if (n >= kBootIdMax) {
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const char c = id[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const char* currentBootId() {
+    static char id[kBootIdMax] = "";
+    static bool read_once = false;
+    if (!read_once) {
+        read_once = true;
+#ifndef _WIN32
+        FILE* f = fopen("/proc/sys/kernel/random/boot_id", "r");
+        if (f != NULL) {
+            if (fgets(id, sizeof(id), f) != NULL) {
+                id[strcspn(id, "\r\n")] = '\0';
+            }
+            fclose(f);
+        }
+        if (!validBootId(id)) {
+            id[0] = '\0';
+        }
+#endif
+    }
+    return id;
+}
+
+bool guardDateRecent(long date, long now, long window) {
+    const long long d = static_cast<long long>(now) - static_cast<long long>(date);
+    return d < window && -d < window;
+}
+
+bool guardEntryCounts(const GuardEntry& e, const char* boot) {
+    return !e.lived || (boot != NULL && boot[0] != '\0' && strcmp(e.boot, boot) == 0);
+}
+
+bool parseGuardLine(const char* line, GuardEntry& e) {
+    char* end = NULL;
+    errno = 0;
+    const long date = strtol(line, &end, 10);
+    if (end == line || errno != 0) {
+        return false;
+    }
+    e.date = date;
+    e.boot[0] = '\0';
+    e.lived = false;
+    if (*end == '\n' || *end == '\r' || *end == '\0') {
+        return true;  // legacy "<date>" line
+    }
+    char boot[kBootIdMax + 1];
+    int lived = -1;
+    char rest = '\0';
+    if (*end != ' ' || sscanf(end, " %40s %d%c", boot, &lived, &rest) < 2 ||
+        (rest != '\0' && rest != '\n' && rest != '\r') ||
+        (lived != 0 && lived != 1) || !validBootId(boot)) {
+        return false;
+    }
+    if (strcmp(boot, "-") != 0) {
+        memcpy(e.boot, boot, strlen(boot) + 1U);
+    }
+    e.lived = (lived == 1);
+    return true;
+}
+
+int readGuardEntries(const std::string& path, long now, long window, GuardEntry* out) {
+    FILE* f = fopen(path.c_str(), "r");
+    if (f == NULL) {
+        return 0;
+    }
+    int n = 0;
+    char line[128];
+    while (n < kGuardEntriesMax && fgets(line, sizeof(line), f) != NULL) {
+        GuardEntry e;
+        if (parseGuardLine(line, e) && guardDateRecent(e.date, now, window)) {
+            out[n++] = e;
+        }
+    }
+    fclose(f);
+    return n;
+}
+
+bool writeGuardEntries(const std::string& path, const GuardEntry* entries, int n) {
+    std::string out;
+    char line[96];
+    for (int i = 0; i < n && i < kGuardEntriesMax; ++i) {
+        snprintf(line, sizeof(line), "%ld %s %d\n",
+                 entries[i].date,
+                 entries[i].boot[0] ? entries[i].boot : "-",
+                 entries[i].lived ? 1 : 0);
+        out += line;
+    }
+    return writeFileAtomic(path, reinterpret_cast<const uint8_t*>(out.data()), out.size());
+}
+
+bool guardTurnFile(const std::string& path, long now_sec, long window_sec, int max_count, const char* boot) {
+    GuardEntry entries[kGuardEntriesMax];
+    const int n = readGuardEntries(path, now_sec, window_sec, entries);
+    int kept = 0;
+    for (int i = 0; i < n; ++i) {
+        if (guardEntryCounts(entries[i], boot)) {
+            entries[kept++] = entries[i];
+        }
+    }
+    if (kept >= max_count || kept >= kGuardEntriesMax) {
+        return false;
+    }
+    GuardEntry& e = entries[kept++];
+    e.date = now_sec;
+    e.boot[0] = '\0';
+    if (boot != NULL && validBootId(boot)) {
+        memcpy(e.boot, boot, strlen(boot) + 1U);
+    }
+    e.lived = false;
+    writeGuardEntries(path, entries, kept);
+    return true;
+}
+
+void markGuardFileLived(const std::string& path, const char* boot) {
+    if (boot == NULL || boot[0] == '\0' || !validBootId(boot)) {
+        return;
+    }
+    GuardEntry entries[kGuardEntriesMax];
+    const long kAnyDate = 0x7fffffffL;
+    const int n = readGuardEntries(path, 0L, kAnyDate, entries);
+    bool changed = false;
+    for (int i = 0; i < n; ++i) {
+        if (!entries[i].lived && strcmp(entries[i].boot, boot) == 0) {
+            entries[i].lived = true;
+            changed = true;
+        }
+    }
+    if (changed) {
+        writeGuardEntries(path, entries, n);
+    }
+}
 
 #ifndef _WIN32
 template <typename FnPtr>
@@ -137,38 +297,45 @@ bool isAppDisabledInDir(const char* data_dir) {
     }
 }
 
-bool crashGuardAllowsInDir(const char* data_dir, long now_sec) {
+bool crashGuardAllowsInDirWithBoot(const char* data_dir, long now_sec, const char* boot_id) {
     try {
         if (!data_dir || !data_dir[0]) {
             return true;
         }
         const std::string path = std::string(data_dir) + "/app-guard";
-        int lines = 0;
-        FILE* f = fopen(path.c_str(), "r");
-        if (f) {
-            char buf[64];
-            while (fgets(buf, sizeof(buf), f) != NULL) {
-                ++lines;
-            }
-            fclose(f);
-        }
-        if (lines >= kCrashGuardMax) {
-            return false;
-        }
-        f = fopen(path.c_str(), "a");
-        if (f) {
-            fprintf(f, "%ld\n", now_sec);
-            fflush(f);
-#ifndef _WIN32
-            // The attempt must be on stable storage before the risky load proceeds:
-            // a watchdog reset would otherwise lose it and the guard never trips.
-            fsync(fileno(f));
-#endif
-            fclose(f);
-        }
-        return true;
+        return guardTurnFile(path, now_sec, kCrashGuardWindowSec, kCrashGuardMax,
+                             boot_id != NULL ? boot_id : currentBootId());
     } catch (...) {
         return false;
+    }
+}
+
+bool crashGuardAllowsInDir(const char* data_dir, long now_sec) {
+    return crashGuardAllowsInDirWithBoot(data_dir, now_sec, NULL);
+}
+
+void markGuardsLivedInDir(const char* data_dir,
+                          long init_sec,
+                          long autostart_sec,
+                          long now_sec,
+                          bool& load_lived,
+                          bool& autostart_lived,
+                          const char* boot_id) {
+    try {
+        if (!data_dir || !data_dir[0]) {
+            return;
+        }
+        const char* boot = (boot_id != NULL) ? boot_id : currentBootId();
+        if (!load_lived && init_sec > 0 && now_sec - init_sec >= kLoadLivedAfterSec) {
+            load_lived = true;
+            markGuardFileLived(std::string(data_dir) + "/app-guard", boot);
+        }
+        if (!autostart_lived && autostart_sec > 0 &&
+            now_sec - autostart_sec >= kAutostartLivedAfterSec) {
+            autostart_lived = true;
+            markGuardFileLived(std::string(data_dir) + "/bootguard", boot);
+        }
+    } catch (...) {
     }
 }
 
@@ -189,42 +356,21 @@ void resetGuardsWhenStableInDir(const char* data_dir,
     }
 }
 
-bool bootGuardAllowsInDir(const char* data_dir, long now_sec) {
+bool bootGuardAllowsInDirWithBoot(const char* data_dir, long now_sec, const char* boot_id) {
     try {
         if (!data_dir || !data_dir[0]) {
             return true;
         }
         const std::string path = std::string(data_dir) + "/bootguard";
-        long t[8];
-        int n = 0;
-        FILE* f = fopen(path.c_str(), "r");
-        if (f) {
-            long v = 0;
-            while (n < 8 && fscanf(f, "%ld", &v) == 1) {
-                if (v <= now_sec && now_sec - v < kBootGuardWindowSec) {
-                    t[n++] = v;
-                }
-            }
-            fclose(f);
-        }
-        if (n >= kBootGuardMax) {
-            return false;
-        }
-        // Atomic replace (temp + fsync + rename): truncating in place would leave an
-        // empty guard, i.e. no boot-loop protection, if power drops mid-write.
-        std::string out;
-        char line[32];
-        for (int i = 0; i < n; ++i) {
-            snprintf(line, sizeof(line), "%ld\n", t[i]);
-            out += line;
-        }
-        snprintf(line, sizeof(line), "%ld\n", now_sec);
-        out += line;
-        writeFileAtomic(path, reinterpret_cast<const uint8_t*>(out.data()), out.size());
-        return true;
+        return guardTurnFile(path, now_sec, kBootGuardWindowSec, kBootGuardMax,
+                             boot_id != NULL ? boot_id : currentBootId());
     } catch (...) {
         return false;
     }
+}
+
+bool bootGuardAllowsInDir(const char* data_dir, long now_sec) {
+    return bootGuardAllowsInDirWithBoot(data_dir, now_sec, NULL);
 }
 
 }  // namespace platform

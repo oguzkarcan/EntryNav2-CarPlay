@@ -270,6 +270,8 @@ private:
     bool started_;
     bool config_sent_;
     bool seen_first_frame_;
+    bool aborted_;
+    bool abort_reported_;
     std::vector<uint8_t> codec_cfg_;
     uint64_t frames_in_;
     uint64_t frames_dropped_;

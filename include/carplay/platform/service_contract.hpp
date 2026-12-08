@@ -17,7 +17,7 @@ namespace platform {
 namespace contract {
 
 // ---- Project version (kept in sync with VERSION and hmiapp/make_db.py) ----
-static const char* const kVersion = "0.1.0-beta.1";
+static const char* const kVersion = "0.2.5";
 
 // ---- System partition binaries & plugin directory (/opt) ----
 static const char* const kSupervisor = "/opt/carplay/carplay-supervisor";
@@ -62,6 +62,8 @@ static const char* const kCrashGuardFile = "/tmp/entry-carplay-crash-guard";
 static const char* const kCrashDisabledFile = "/tmp/entry-carplay-disabled-until-reboot";
 static const char* const kStateFile = "/tmp/entry-carplayd-state";
 static const char* const kAppKeyFile = "/tmp/entry-carplayd-appkey";
+static const char* const kHardKeyFile = "/tmp/entry-carplayd-hardkey";
+static const char* const kApRebuiltFile = "/tmp/entry-carplayd-ap-rebuilt";
 static const char* const kDayNightFile = "/tmp/entry-carplayd-daynight";
 static const char* const kWirelessLock = "/tmp/entry-carplayd-wireless.lock";
 static const char* const kMediaRecallFile = "/tmp/entry-carplayd-media-recall";

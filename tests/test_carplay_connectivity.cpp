@@ -2103,6 +2103,237 @@ TEST_CASE(wiredGiveUpRecoversOnPhysicalReplug) {
     server.stop();
 }
 
+TEST_CASE(wiredCurrentDefaultAndPowerSagStepDown) {
+    struct Iap2BulkUsbHost : public ReadyBulkUsbHost {
+        Iap2BulkUsbHost() : listener(NULL), in_ctx(NULL), in_ep(0U), open(false) {}
+        virtual bool start(plat::Reactor&, plat::UsbHostListener* l) {
+            started = true;
+            listener = l;
+            return true;
+        }
+        virtual bool isDeviceOpen() const { return open; }
+        virtual void closeCurrentDevice() { open = false; }
+        virtual uint64_t submitBulkIn(uint8_t ep, size_t, void* ctx) {
+            in_ep = ep;
+            in_ctx = ctx;
+            return next_urb_++;
+        }
+        struct PendingOut {
+            uint64_t id;
+            uint8_t ep;
+            size_t len;
+            void* ctx;
+        };
+        virtual uint64_t submitBulkOut(uint8_t ep, const uint8_t* data, size_t len, bool, void* ctx) {
+            const uint64_t id = next_urb_++;
+            if (data != NULL && len > 0U) {
+                tx.insert(tx.end(), data, data + len);
+            }
+            PendingOut p;
+            p.id = id;
+            p.ep = ep;
+            p.len = len;
+            p.ctx = ctx;
+            pending_out.push_back(p);
+            return id;
+        }
+        void flushTx() {
+            while (!pending_out.empty()) {
+                const PendingOut p = pending_out.front();
+                pending_out.erase(pending_out.begin());
+                if (listener != NULL) {
+                    listener->onUsbUrbComplete(p.id, p.ep, false, 0, NULL, p.len, p.ctx);
+                }
+            }
+        }
+        void rx(const Bytes& b) {
+            flushTx();
+            REQUIRE(listener != NULL);
+            REQUIRE(in_ctx != NULL);
+            listener->onUsbUrbComplete(next_urb_++, in_ep, true, 0,
+                                       b.empty() ? NULL : &b[0], b.size(), in_ctx);
+            flushTx();
+        }
+        plat::UsbHostListener* listener;
+        void* in_ctx;
+        uint8_t in_ep;
+        bool open;
+        Bytes tx;
+        std::vector<PendingOut> pending_out;
+    };
+
+    // Default current matches BMW EntryNav2 safe port limit (1000 mA).
+    {
+        plat::CarPlayConnectivityConfig def_cfg;
+        CHECK_EQ(1000U, static_cast<unsigned>(def_cfg.wired_available_current_ma));
+    }
+
+    g_fake_now_ns = 400000000000LL;
+    plat::Reactor reactor(&fakeClockNs);
+    REQUIRE(reactor.init());
+    plat::OsRandomSource rng;
+    pairing::Identity id;
+    REQUIRE(pairing::generateIdentity(rng, id));
+    pairing::InMemoryPairingStore store;
+    info::AirPlayConfig ap_cfg = info::bmwEntryNav2_800x480(false);
+    NoopSessionListener sl;
+    NoopMediaHandler mh;
+    plat::SessionServerConfig scfg;
+    scfg.control_port = 0U;
+    plat::SessionServer server(reactor, ap_cfg, id, store, rng, sl, mh, NULL, scfg);
+    REQUIRE(server.start(plat::Address::ipv4Loopback(0U)));
+
+    plat::CarPlayConnectivity conn(reactor, rng);
+    Iap2BulkUsbHost fake_usb;
+    FakeGateTapPort fake_tap;
+    MockAuthProvider fake_auth;
+    conn.setIap2AuthProvider(&fake_auth);
+    conn.setUsbHostForTest(&fake_usb);
+    conn.setTapPortForTest(&fake_tap);
+
+    plat::CarPlayConnectivityConfig ccfg;
+    ccfg.enable_wired = true;
+    ccfg.iap2_tick_interval_ms = 0;
+    ccfg.wired_available_current_ma = 2400U;
+    REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+    CHECK_EQ(2400U, static_cast<unsigned>(conn.wiredEffectiveCurrentMa()));
+
+    carplay::usb::ConfigurationDescriptor cfg;
+    cfg.configuration_value = 1U;
+    carplay::usb::InterfaceDescriptor iface;
+    iface.number = 2U;
+    iface.interface_class = carplay::usb::kAppleIap2Class;
+    iface.interface_subclass = carplay::usb::kAppleIap2SubClass;
+    iface.interface_protocol = carplay::usb::kAppleIap2Protocol;
+    carplay::usb::EndpointDescriptor ep_in;
+    ep_in.address = 0x81U;
+    ep_in.attributes = carplay::usb::kEpTypeBulk;
+    ep_in.max_packet_size = 512U;
+    carplay::usb::EndpointDescriptor ep_out;
+    ep_out.address = 0x01U;
+    ep_out.attributes = carplay::usb::kEpTypeBulk;
+    ep_out.max_packet_size = 512U;
+    iface.endpoints.push_back(ep_in);
+    iface.endpoints.push_back(ep_out);
+    cfg.interfaces.push_back(iface);
+    const std::vector<carplay::usb::ConfigurationDescriptor> cfgs(1U, cfg);
+
+    auto driveWiredIap2ToReady = [&]() {
+        fake_usb.tx.clear();
+        fake_usb.open = true;
+        REQUIRE(conn.usbBridge() != NULL);
+        const_cast<plat::UsbCarPlayBridge*>(conn.usbBridge())->onUsbDeviceArrived(
+            plat::UsbDeviceInfo(), carplay::usb::DeviceDescriptor(), cfgs);
+        fake_usb.rx(Bytes(iap2::kDetectSequence, iap2::kDetectSequence + iap2::kDetectSequenceBytes));
+        iap2::LinkPacket acc_syn;
+        bool found_syn = false;
+        for (size_t pos = 0U; pos + iap2::kLinkHeaderBytes <= fake_usb.tx.size(); ) {
+            if (pos + iap2::kDetectSequenceBytes <= fake_usb.tx.size() &&
+                memcmp(&fake_usb.tx[pos], iap2::kDetectSequence, iap2::kDetectSequenceBytes) == 0) {
+                pos += iap2::kDetectSequenceBytes;
+                continue;
+            }
+            if (fake_usb.tx[pos] == 0xffU && fake_usb.tx[pos + 1U] == 0x5aU) {
+                const uint16_t pkt_len = static_cast<uint16_t>(
+                    (static_cast<uint16_t>(fake_usb.tx[pos + 2U]) << 8) | fake_usb.tx[pos + 3U]);
+                REQUIRE(pkt_len >= iap2::kLinkHeaderBytes && pos + pkt_len <= fake_usb.tx.size());
+                REQUIRE(iap2::LinkPacket::decode(&fake_usb.tx[pos], pkt_len, acc_syn));
+                if ((acc_syn.control & iap2::kCtrlSyn) != 0U) {
+                    found_syn = true;
+                    break;
+                }
+                pos += pkt_len;
+                continue;
+            }
+            ++pos;
+        }
+        REQUIRE(found_syn);
+        iap2::SynPayload dev_syn;
+        dev_syn.sessions.push_back(iap2::SynSession(10U, iap2::kSessionTypeControl, 2U));
+        iap2::LinkPacket syn_ack;
+        syn_ack.control = static_cast<uint8_t>(iap2::kCtrlSyn | iap2::kCtrlAck);
+        syn_ack.seq = 10U;
+        syn_ack.ack = acc_syn.seq;
+        REQUIRE(dev_syn.encode(syn_ack.payload));
+        Bytes raw_syn_ack;
+        REQUIRE(syn_ack.encode(raw_syn_ack));
+        fake_usb.rx(raw_syn_ack);
+
+        uint8_t dev_seq = 10U;
+        fake_usb.rx(buildPeerFramePacket(dev_seq, acc_syn.seq, 10U, iap2::msg::kStartIdentification));
+        fake_usb.rx(buildPeerFramePacket(dev_seq, acc_syn.seq, 10U, iap2::msg::kIdentificationAccepted));
+        fake_usb.rx(buildPeerFramePacket(dev_seq, acc_syn.seq, 10U, iap2::msg::kRequestAuthenticationCertificate));
+        iap2::ParameterList chal;
+        chal.addRaw(iap2::param::kAuthChallengeData, Bytes(16U, 0x22U));
+        fake_usb.rx(buildPeerFramePacket(dev_seq, acc_syn.seq, 10U,
+                                         iap2::msg::kRequestAuthenticationChallengeResponse, chal));
+        fake_usb.rx(buildPeerFramePacket(dev_seq, acc_syn.seq, 10U, iap2::msg::kAuthenticationSucceeded));
+        REQUIRE(conn.wiredIap2Session() != NULL);
+        REQUIRE(conn.wiredIap2Session()->isReady());
+    };
+
+    // 1. Drop 220 ms after PowerSourceUpdate(2400 mA) before AirPlay starts -> steps down to 1000 mA.
+    driveWiredIap2ToReady();
+    CHECK_EQ(2400U, static_cast<unsigned>(conn.wiredIap2Session()->config().wired_available_current_ma));
+    g_fake_now_ns += 220LL * 1000000LL;
+    fake_usb.open = false;
+    const_cast<plat::UsbCarPlayBridge*>(conn.usbBridge())->onUsbDeviceRemoved();
+    CHECK_EQ(1000U, static_cast<unsigned>(conn.wiredEffectiveCurrentMa()));
+
+    // 2. Next attach uses 1000 mA; dropping 220 ms after PowerSourceUpdate(1000 mA) -> steps down to 500 mA.
+    driveWiredIap2ToReady();
+    CHECK_EQ(1000U, static_cast<unsigned>(conn.wiredIap2Session()->config().wired_available_current_ma));
+    g_fake_now_ns += 220LL * 1000000LL;
+    fake_usb.open = false;
+    const_cast<plat::UsbCarPlayBridge*>(conn.usbBridge())->onUsbDeviceRemoved();
+    CHECK_EQ(500U, static_cast<unsigned>(conn.wiredEffectiveCurrentMa()));
+
+    // 3. Next attach uses 500 mA and never steps below 500 mA.
+    driveWiredIap2ToReady();
+    CHECK_EQ(500U, static_cast<unsigned>(conn.wiredIap2Session()->config().wired_available_current_ma));
+    g_fake_now_ns += 220LL * 1000000LL;
+    fake_usb.open = false;
+    const_cast<plat::UsbCarPlayBridge*>(conn.usbBridge())->onUsbDeviceRemoved();
+    CHECK_EQ(500U, static_cast<unsigned>(conn.wiredEffectiveCurrentMa()));
+
+    conn.stop();
+
+    // 4. Drop early in an active AirPlay session (5.5 s after PowerSourceUpdate, 3.3 s into
+    // active session, when H.264 encoding + charging load peak) MUST step down 1000 -> 500 mA.
+    ccfg.wired_available_current_ma = 1000U;
+    REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+    driveWiredIap2ToReady();
+    g_fake_now_ns += 2200LL * 1000000LL;
+    conn.onAirPlaySessionStarted();
+    g_fake_now_ns += 3300LL * 1000000LL;
+    fake_usb.open = false;
+    const_cast<plat::UsbCarPlayBridge*>(conn.usbBridge())->onUsbDeviceRemoved();
+    CHECK_EQ(500U, static_cast<unsigned>(conn.wiredEffectiveCurrentMa()));
+
+    conn.stop();
+
+    // 5. Normal unplug > 15 s after PowerSourceUpdate (while active) must NOT step down.
+    ccfg.wired_available_current_ma = 1000U;
+    REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+    driveWiredIap2ToReady();
+    g_fake_now_ns += 2000LL * 1000000LL;
+    conn.onAirPlaySessionStarted();
+    g_fake_now_ns += 14000LL * 1000000LL;
+    fake_usb.open = false;
+    const_cast<plat::UsbCarPlayBridge*>(conn.usbBridge())->onUsbDeviceRemoved();
+    CHECK_EQ(1000U, static_cast<unsigned>(conn.wiredEffectiveCurrentMa()));
+
+    // 6. Drop > 15 s after PowerSourceUpdate (before active) must NOT step down from 1000 mA.
+    driveWiredIap2ToReady();
+    g_fake_now_ns += 16000LL * 1000000LL;
+    fake_usb.open = false;
+    const_cast<plat::UsbCarPlayBridge*>(conn.usbBridge())->onUsbDeviceRemoved();
+    CHECK_EQ(1000U, static_cast<unsigned>(conn.wiredEffectiveCurrentMa()));
+
+    conn.stop();
+    server.stop();
+}
+
 }  // namespace
 
 int main() {

@@ -2204,4 +2204,76 @@ TEST_CASE(wiredUsbmuxEndToEndFakeIphone) {
     removeTempDirFile(tmp_dir, kLockdownPairingsFileName);
 }
 
+TEST_CASE(openSslHostKeyCachingAndBackgroundPrewarm) {
+    OpenSslLockdownCryptoProvider first_provider;
+    if (!first_provider.isAvailable()) {
+        return;
+    }
+
+    const std::vector<uint8_t> pub_pem_1 = makeTestDevicePublicKeyPem();
+    lockdown::LockdownPairRecord rec1;
+    std::string err;
+    REQUIRE(first_provider.generatePairRecord(
+        pub_pem_1, "11:22:33:44:55:66", "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222", "IPHONE-ONE", 1705000000LL, rec1, err));
+    CHECK(rec1.isComplete());
+    CHECK(first_provider.hasCachedHostMaterial());
+
+    // Persist rec1 into a LockdownPairingStore and verify anyCompleteRecord() seeds a fresh
+    // provider so pairing a 2nd iPhone reuses Root/Host keys without RSA-2048 keygen.
+    const std::string tmp_dir = makeTempDirPath();
+    DeterministicRandom rng;
+    {
+        LockdownPairingStore store;
+        REQUIRE(kStorageCreated == store.open(tmp_dir, rng));
+        lockdown::LockdownPairRecord empty_out;
+        CHECK(!store.anyCompleteRecord(empty_out));
+        REQUIRE(store.save(rec1));
+    }
+
+    OpenSslLockdownCryptoProvider seeded_provider;
+    CHECK(!seeded_provider.hasCachedHostMaterial());
+    {
+        LockdownPairingStore store;
+        REQUIRE(kStorageLoaded == store.open(tmp_dir, rng));
+        lockdown::LockdownPairRecord stored;
+        REQUIRE(store.anyCompleteRecord(stored));
+        REQUIRE(seeded_provider.seedHostMaterial(stored.root_private_key_pem,
+                                                 stored.root_certificate_pem,
+                                                 stored.host_private_key_pem,
+                                                 stored.host_certificate_pem));
+        CHECK(seeded_provider.hasCachedHostMaterial());
+    }
+
+    lockdown::LockdownPairRecord rec2;
+    REQUIRE(seeded_provider.generatePairRecord(
+        pub_pem_1, "aa:bb:cc:dd:ee:ff", "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222", "IPHONE-TWO", 1705000100LL, rec2, err));
+    CHECK(rec2.isComplete());
+    CHECK(rec2.root_certificate_pem == rec1.root_certificate_pem);
+    CHECK(rec2.host_certificate_pem == rec1.host_certificate_pem);
+    CHECK(rec2.host_private_key_pem == rec1.host_private_key_pem);
+    CHECK(rec2.device_certificate_pem != rec1.device_certificate_pem);
+
+    // Background prewarm path for a brand-new head unit with an empty pairing store.
+    OpenSslLockdownCryptoProvider bg_provider;
+    CHECK(!bg_provider.hasCachedHostMaterial());
+    bg_provider.prewarmHostMaterialAsync(1705000200LL);
+    bg_provider.waitForPrewarm();
+    CHECK(bg_provider.hasCachedHostMaterial());
+    lockdown::LockdownPairRecord rec3;
+    REQUIRE(bg_provider.generatePairRecord(
+        pub_pem_1, "22:33:44:55:66:77", "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222", "IPHONE-THREE", 1705000205LL, rec3, err));
+    CHECK(rec3.isComplete());
+
+    // Invalid PEM seed must be rejected without poisoning the cache.
+    OpenSslLockdownCryptoProvider bad_provider;
+    std::vector<uint8_t> junk(16U, 'X');
+    CHECK(!bad_provider.seedHostMaterial(junk, junk, junk, junk));
+    CHECK(!bad_provider.hasCachedHostMaterial());
+
+    removeTempDirFile(tmp_dir, kLockdownPairingsFileName);
+}
+
 int main() { return test_support::runAll("test_usbmux_lockdown"); }

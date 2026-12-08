@@ -527,11 +527,11 @@ TEST_CASE(parsesWiredCurrentAndFastReattachKeys) {
     const std::string conf = plat::joinPath(dir, "carplay.conf");
     {
         plat::DaemonFileConfig f;
-        CHECK_EQ(2400U, f.wired_available_current_ma);
+        CHECK_EQ(1000U, f.wired_available_current_ma);
         CHECK(f.wired_fast_reattach);
         plat::CarPlayDaemonConfig d;
         plat::applyDaemonFileConfig(f, d);
-        CHECK_EQ(2400U, static_cast<unsigned>(d.connectivity_config.wired_available_current_ma));
+        CHECK_EQ(1000U, static_cast<unsigned>(d.connectivity_config.wired_available_current_ma));
         CHECK(d.connectivity_config.wired_fast_reattach);
     }
     const char* good[] = {"wired_available_current_ma=500\nwired_fast_reattach=0\n",

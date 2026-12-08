@@ -166,6 +166,19 @@ bool LockdownPairingStore::find(const std::string& device_id,
     return false;
 }
 
+bool LockdownPairingStore::anyCompleteRecord(lockdown::LockdownPairRecord& out) const {
+    if (!open_) {
+        return false;
+    }
+    for (size_t i = 0U; i < records_.size(); ++i) {
+        if (records_[i].isComplete()) {
+            out = records_[i];
+            return true;
+        }
+    }
+    return false;
+}
+
 bool LockdownPairingStore::save(const lockdown::LockdownPairRecord& record) {
     if (!open_ || !record.isComplete()) {
         return false;

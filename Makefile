@@ -179,7 +179,8 @@ test-host: $(TEST_BINS) $(DAEMON_BIN) $(HMI_PLUGIN_SO)
 		if ./$$t; then :; else echo "FAILED: $$t"; fail=1; fi; \
 	done; \
 	if [ $$fail -ne 0 ]; then echo "test-host: one or more test binaries FAILED"; exit 1; fi; \
-	echo "test-host: all $(words $(TEST_BINS)) test binaries passed"
+	$(PYTHON3) tests/test_rhmi_ids.py && \
+	echo "test-host: all $(words $(TEST_BINS)) test binaries + RHMI ID check passed"
 
 ARM_CXX   ?= arm-linux-gnueabihf-g++
 ARM_CC    ?= arm-linux-gnueabihf-gcc

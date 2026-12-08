@@ -191,7 +191,7 @@ CarPlayConnectivityConfig::CarPlayConnectivityConfig()
       accessory_hardware_version("HU_ENTRYNAV2"),
       language("en"),
       ea_protocol("com.shilapi.xcertplay"),
-      wired_available_current_ma(2400U),
+      wired_available_current_ma(1000U),
       iap2_tick_interval_ms(50),
       handoff_timeout_ms(30000),
       wired_failure_retry_ms(1000),
@@ -311,6 +311,8 @@ CarPlayConnectivity::CarPlayConnectivity(Reactor& reactor, pairing::RandomSource
       wired_start_repeated_(false),
       wired_session_started_ms_(-1),
       wired_short_sessions_(0U),
+      wired_effective_current_ma_(1000U),
+      wired_iap2_ready_ms_(-1),
       rejected_concurrent_attempts_(0U),
       failure_teardowns_(0U) {
     memset(wired_tap_mac_, 0, sizeof(wired_tap_mac_));
@@ -479,6 +481,7 @@ bool CarPlayConnectivity::start(SessionServer& server,
     pending_wired_start_session_ = false;
     wired_start_sent_ms_ = -1;
     wired_link_opened_ms_ = -1;
+    wired_iap2_ready_ms_ = -1;
     wired_start_repeated_ = false;
     wired_bridge_busy_ = false;
     handleUsbTrustPromptChanged(false);
@@ -486,6 +489,8 @@ bool CarPlayConnectivity::start(SessionServer& server,
     wired_permanent_giveup_ = false;
     wired_short_sessions_ = 0U;
     wired_session_started_ms_ = -1;
+    wired_effective_current_ma_ = config_.wired_available_current_ma;
+    wired_iap2_ready_ms_ = -1;
     wired_trust_prompt_active_ = false;
     {
         WiredRetryBackoffConfig bcfg;
@@ -683,7 +688,7 @@ bool CarPlayConnectivity::startWiredSubsystem() {
 
     const iap2::IdentificationConfig ident = makeWiredIdent(0U);
     const iap2::SessionConfig scfg =
-        iap2::SessionConfig::wiredUsb(ident, config_.wired_available_current_ma);
+        iap2::SessionConfig::wiredUsb(ident, wired_effective_current_ma_);
     wired_iap2_session_ = new iap2::Session(usb_adapter_,
                                             effectiveAuthProvider(),
                                             wired_iap2_listener_,
@@ -751,7 +756,7 @@ bool CarPlayConnectivity::startWiredSubsystem() {
                      "wired iAP2 PowerSourceUpdate: %u mA available to the iPhone "
                      "(wired_available_current_ma); fast re-attach %s; bus drop-off retry %lld..%lld "
                      "ms, not counted toward the %u-attempt give-up",
-                     static_cast<unsigned>(config_.wired_available_current_ma),
+                     static_cast<unsigned>(wired_effective_current_ma_),
                      config_.wired_fast_reattach ? "on" : "off",
                      static_cast<long long>(config_.wired_bus_drop_retry_ms),
                      static_cast<long long>(config_.wired_bus_drop_retry_max_ms),
@@ -970,6 +975,7 @@ void CarPlayConnectivity::stop() {
     pending_wired_start_session_ = false;
     wired_start_sent_ms_ = -1;
     wired_link_opened_ms_ = -1;
+    wired_iap2_ready_ms_ = -1;
     wired_start_repeated_ = false;
     wired_bridge_busy_ = false;
     handleUsbTrustPromptChanged(false);
@@ -1556,7 +1562,8 @@ void CarPlayConnectivity::handleUsbIap2Ready(const usb::Iap2InterfaceSelection& 
 
     const iap2::IdentificationConfig ident = makeWiredIdent(iap2.interface_number);
     const iap2::SessionConfig scfg =
-        iap2::SessionConfig::wiredUsb(ident, config_.wired_available_current_ma);
+        iap2::SessionConfig::wiredUsb(ident, wired_effective_current_ma_);
+    wired_iap2_ready_ms_ = -1;
     wired_iap2_session_ = new iap2::Session(usb_adapter_,
                                             effectiveAuthProvider(),
                                             wired_iap2_listener_,
@@ -1643,7 +1650,47 @@ void CarPlayConnectivity::handleUsbTrustPromptChanged(bool required) {
 }
 
 void CarPlayConnectivity::handleWiredIap2Ready() {
-    CARPLAY_LOG_INFO(kTag, "wired iAP2 identified & authenticated; awaiting 0x4300");
+    wired_iap2_ready_ms_ = reactor_.now() / 1000000LL;
+    CARPLAY_LOG_INFO(kTag,
+                     "wired iAP2 identified & authenticated (PowerSourceUpdate %u mA); "
+                     "awaiting 0x4300",
+                     static_cast<unsigned>(wired_effective_current_ma_));
+}
+
+void CarPlayConnectivity::maybeStepDownWiredCurrent(const std::string& reason) {
+    static const int64_t kPowerSagWindowMs = 15000;
+    if (wired_iap2_ready_ms_ < 0 || wired_effective_current_ma_ <= 500U) {
+        return;
+    }
+    const bool is_usb_drop = (reason == "USB device removed") || isWiredBusDropReason(reason);
+    if (!is_usb_drop) {
+        return;
+    }
+    const int64_t now_ms = reactor_.now() / 1000000LL;
+    const int64_t elapsed_ms = now_ms - wired_iap2_ready_ms_;
+    if (elapsed_ms < 0 || elapsed_ms > kPowerSagWindowMs) {
+        return;
+    }
+    const uint16_t prev = wired_effective_current_ma_;
+    wired_effective_current_ma_ = (prev > 1000U) ? 1000U : 500U;
+    if (state_ == kConnActiveSession && wired_session_started_ms_ >= 0) {
+        const int64_t active_ms = now_ms - wired_session_started_ms_;
+        CARPLAY_LOG_WARN(kTag,
+                         "wired USB dropped %lld ms after PowerSourceUpdate(%u mA) "
+                         "(%lld ms into active AirPlay session); stepping down to %u mA "
+                         "for subsequent wired attempts",
+                         static_cast<long long>(elapsed_ms),
+                         static_cast<unsigned>(prev),
+                         static_cast<long long>(active_ms),
+                         static_cast<unsigned>(wired_effective_current_ma_));
+    } else {
+        CARPLAY_LOG_WARN(kTag,
+                         "wired USB dropped %lld ms after PowerSourceUpdate(%u mA) before AirPlay "
+                         "started; stepping down to %u mA for subsequent wired attempts",
+                         static_cast<long long>(elapsed_ms),
+                         static_cast<unsigned>(prev),
+                         static_cast<unsigned>(wired_effective_current_ma_));
+    }
 }
 
 void CarPlayConnectivity::handleWiredIap2Failure(const std::string& reason) {
@@ -1791,6 +1838,7 @@ void CarPlayConnectivity::teardownWiredSession(const std::string& reason,
     }
 
     if (!preserve_other_mode) {
+        maybeStepDownWiredCurrent(reason);
         if (server_ != NULL && server_->hasActiveSession()) {
             server_->closeActiveSession();
         }
@@ -1867,6 +1915,7 @@ void CarPlayConnectivity::teardownWiredSession(const std::string& reason,
     pending_wired_start_session_ = false;
     wired_start_sent_ms_ = -1;
     wired_link_opened_ms_ = -1;
+    wired_iap2_ready_ms_ = -1;
     wired_start_repeated_ = false;
     wired_bridge_busy_ = false;
     handleUsbTrustPromptChanged(false);
@@ -1894,6 +1943,12 @@ void CarPlayConnectivity::handleIap2StateChanged(bool wireless,
                       wireless ? "wireless" : "wired",
                       iap2SessionStateName(old_state),
                       iap2SessionStateName(new_state));
+}
+
+void CarPlayConnectivity::handleIap2UnhandledMessage(const iap2::Frame& frame) {
+    if (listener_ != NULL) {
+        listener_->onIap2Frame(frame);
+    }
 }
 
 void CarPlayConnectivity::handleTimer(uint32_t timer_id) {

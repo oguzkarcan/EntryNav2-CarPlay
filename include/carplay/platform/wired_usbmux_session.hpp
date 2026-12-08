@@ -96,6 +96,10 @@ public:
     WiredUsbmuxSession();
     virtual ~WiredUsbmuxSession();
 
+    /// Pre-loads or asynchronously pre-generates reusable Lockdown Root/Host RSA-2048 keys
+    /// at bridge startup so first-time iPhone pairing does not stall the reactor for seconds.
+    void prewarm(const std::string& data_dir);
+
     bool start(Reactor& reactor,
                const WiredUsbmuxConfig& config,
                WiredUsbmuxListener* listener);

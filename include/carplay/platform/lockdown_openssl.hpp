@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "carplay/lockdown_crypto.hpp"
+#include "carplay/platform/thread.hpp"
 
 namespace carplay {
 namespace platform {
@@ -72,8 +73,8 @@ private:
 
 class OpenSslLockdownCryptoProvider : public lockdown::LockdownCryptoProvider {
 public:
-    OpenSslLockdownCryptoProvider() {}
-    virtual ~OpenSslLockdownCryptoProvider() {}
+    OpenSslLockdownCryptoProvider();
+    virtual ~OpenSslLockdownCryptoProvider();
 
     virtual bool isAvailable(std::string* reason_out = NULL) const;
     virtual bool generatePairRecord(const std::vector<uint8_t>& device_public_key_pkcs1_pem,
@@ -84,6 +85,48 @@ public:
                                     int64_t now_epoch_sec,
                                     lockdown::LockdownPairRecord& out,
                                     std::string& error_out);
+
+    /// Seeds cached Root CA + Host RSA-2048 key/cert material from an already-persisted
+    /// LockdownPairRecord so pairing a new iPhone only needs one RSA-2048 signature (~5 ms)
+    /// instead of generating two fresh RSA-2048 keypairs (3-8 s on EntryNav2 ARMv7).
+    bool seedHostMaterial(const std::vector<uint8_t>& root_private_key_pem,
+                          const std::vector<uint8_t>& root_certificate_pem,
+                          const std::vector<uint8_t>& host_private_key_pem,
+                          const std::vector<uint8_t>& host_certificate_pem);
+
+    /// Pre-generates Root CA + Host RSA-2048 keypairs and certificates on a background thread
+    /// (no-op if host material is already cached or prewarm is already in progress).
+    void prewarmHostMaterialAsync(int64_t now_epoch_sec);
+
+    /// Joins any in-flight background prewarm thread (safe to call repeatedly).
+    void waitForPrewarm();
+
+    bool hasCachedHostMaterial() const;
+
+private:
+    OpenSslLockdownCryptoProvider(const OpenSslLockdownCryptoProvider&) = delete;
+    OpenSslLockdownCryptoProvider& operator=(const OpenSslLockdownCryptoProvider&) = delete;
+
+    static void prewarmThreadEntry(void* arg);
+    void runPrewarm();
+    static bool generateHostMaterial(int64_t now_epoch_sec,
+                                     std::vector<uint8_t>& root_priv_der_out,
+                                     std::vector<uint8_t>& root_priv_pem_out,
+                                     std::vector<uint8_t>& root_cert_pem_out,
+                                     std::vector<uint8_t>& host_priv_pem_out,
+                                     std::vector<uint8_t>& host_cert_pem_out,
+                                     std::string& error_out);
+
+    mutable Mutex cache_mu_;
+    bool host_cached_;
+    std::vector<uint8_t> cached_root_priv_der_;
+    std::vector<uint8_t> cached_root_priv_pem_;
+    std::vector<uint8_t> cached_root_cert_pem_;
+    std::vector<uint8_t> cached_host_priv_pem_;
+    std::vector<uint8_t> cached_host_cert_pem_;
+
+    Thread prewarm_thread_;
+    int64_t prewarm_epoch_sec_;
 };
 
 class OpenSslLockdownTlsSession : public lockdown::LockdownTlsSession {

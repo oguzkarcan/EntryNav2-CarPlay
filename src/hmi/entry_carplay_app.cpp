@@ -36,6 +36,7 @@
 #include "carplay/platform/evo_control.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/hold_machine.hpp"
+#include "carplay/platform/idrive_touch.hpp"
 #include "carplay/platform/kept_log.hpp"
 #include "carplay/platform/log_copy.hpp"
 #include "carplay/platform/net_compat.hpp"
@@ -78,6 +79,7 @@ const char* g_data_dir = contract::kDataDir;
 const char* g_control_name = contract::kControlName;
 const char* g_state_file = contract::kStateFile;
 const char* g_app_key_file = contract::kAppKeyFile;
+const char* g_hard_key_file = contract::kHardKeyFile;
 const char* g_day_night_file = contract::kDayNightFile;
 const char* g_media_recall_file = contract::kMediaRecallFile;
 const char* g_ddp_needs_reboot_file = contract::kDdpNeedsRebootFile;
@@ -91,6 +93,7 @@ char g_data_dir_buf[512] = "";
 char g_control_name_buf[128] = "";
 char g_state_file_buf[576] = "";
 char g_app_key_file_buf[576] = "";
+char g_hard_key_file_buf[576] = "";
 char g_day_night_file_buf[576] = "";
 char g_media_recall_file_buf[576] = "";
 char g_ddp_needs_reboot_file_buf[576] = "";
@@ -103,9 +106,53 @@ char g_service_log_buf[576] = "";
 void* g_app = NULL;
 void* g_run_app = NULL;
 void* g_vtbl[36];
+void* g_cp_entry_vtbl[62];
+bool g_home_bar_registered = false;
+void* g_cp_svc_vtbl[20];
+struct HomeCarPlayServiceStub {
+    void** vptr;
+    unsigned char conn_delegate[12];
+    unsigned char state_delegate[12];
+    unsigned char popup_delegate[12];
+    unsigned int empty_hmi_string[4];
+};
+HomeCarPlayServiceStub g_cp_svc_stub;
+typedef void* (*HmiStrCopyCtorFn)(void* dst, const void* src);
+HmiStrCopyCtorFn g_hmi_str_copy_ctor = NULL;
+bool g_home_svc_registered = false;
+volatile sig_atomic_t g_home_bar_clicked = 0;
+// 10 s after iDrive app onInit (reduced from 30 s per EntryNav2-AA 0.13.0-rc.18 #302).
+static const long kAutostartDelaySec = 10L;
+
 long g_init_time = 0;
+long g_autostart_at = 0;
 bool g_stable_marked = false;
+bool g_load_lived = false;
+bool g_autostart_lived = false;
 bool g_autostart_done = false;
+#ifndef _WIN32
+pthread_mutex_t g_touch_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
+class TouchLock {
+public:
+    TouchLock() {
+#ifndef _WIN32
+        pthread_mutex_lock(&g_touch_mu);
+#endif
+    }
+    ~TouchLock() {
+#ifndef _WIN32
+        pthread_mutex_unlock(&g_touch_mu);
+#endif
+    }
+
+private:
+    TouchLock(const TouchLock&);
+    TouchLock& operator=(const TouchLock&);
+};
+TouchSwitchHolder g_touch;
+bool g_page_visible = false;
+int g_touch_port_kept = -1;
 bool g_ddp_reboot_logged = false;
 unsigned g_shown_text = rhmi::kTextDefault;
 unsigned g_shown_row = rhmi::kTextStart;
@@ -129,6 +176,7 @@ long g_drive_mode_sub_at = -1;
 AppRunnable g_status_runnable;
 AppRunnable g_sub_runnable;
 AppRunnable g_spin_runnable;
+AppRunnable g_home_bar_runnable;
 
 #ifndef _WIN32
 pthread_mutex_t g_child_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -197,6 +245,7 @@ void resetPluginConfigToDefaults() {
     g_control_name = contract::kControlName;
     g_state_file = contract::kStateFile;
     g_app_key_file = contract::kAppKeyFile;
+    g_hard_key_file = contract::kHardKeyFile;
     g_day_night_file = contract::kDayNightFile;
     g_media_recall_file = contract::kMediaRecallFile;
     g_ddp_needs_reboot_file = contract::kDdpNeedsRebootFile;
@@ -227,8 +276,18 @@ void resetSessionRuntimeState() {
     g_restart_after_stop = false;
     g_last_launch_ms = -1;
     g_init_time = 0;
+    g_autostart_at = 0;
     g_stable_marked = false;
+    g_load_lived = false;
+    g_autostart_lived = false;
     g_autostart_done = false;
+    {
+        TouchLock lock;
+        g_touch.release();
+        g_touch = TouchSwitchHolder();
+        g_page_visible = false;
+        g_touch_port_kept = -1;
+    }
     g_ddp_reboot_logged = false;
     g_shown_text = rhmi::kTextDefault;
     g_shown_row = rhmi::kTextStart;
@@ -254,6 +313,7 @@ void resetSessionRuntimeState() {
     g_last_drive_mode[0] = -1000;
     g_last_drive_mode[1] = -1000;
     g_drive_mode_sub_at = -1;
+    g_home_bar_clicked = 0;
 }
 
 void runnableNoop(void*) {
@@ -944,10 +1004,10 @@ public:
     virtual ServiceState readService() {
         return readCurrentServiceState();
     }
-    virtual bool appKeyAge(long* seconds) {
+    static bool fileAgeSec(const char* path, long* seconds) {
 #ifndef _WIN32
         struct stat st;
-        if (stat(g_app_key_file, &st) != 0) {
+        if (path == NULL || stat(path, &st) != 0) {
             return false;
         }
         const time_t now = time(NULL);
@@ -956,12 +1016,19 @@ public:
         }
         return true;
 #else
+        (void)path;
         (void)seconds;
         return false;
 #endif
     }
+    virtual bool appKeyAge(long* seconds) {
+        return fileAgeSec(g_app_key_file, seconds);
+    }
     virtual void removeAppKey() {
         removeFile(g_app_key_file);
+    }
+    virtual bool hardKeyAge(long* seconds) {
+        return fileAgeSec(g_hard_key_file, seconds);
     }
 };
 
@@ -1155,6 +1222,171 @@ void pollUpdateHelper(long up_sec, const ServiceState& d) {
     }
 }
 
+#ifndef _WIN32
+// Runs 10 ms after the Home Screen red "Apple CarPlay" bar click on AppFramework's
+// runnable thread, outside HmiMain3D's synchronous CHmiMainMenuCommand::click() lock.
+void homeBarClickRun(void*) {
+    try {
+        if (!g_home_bar_clicked) {
+            return;
+        }
+        g_home_bar_clicked = 0;
+        appLog("home-carplay-bar: deferred click opening EntryCarPlay");
+        const ServiceState d = readCurrentServiceState();
+        if (readyToShow(d)) {
+            g_hold.showAndHold("home carplay bar", monoSeconds());
+        } else if (g_run_app != NULL) {
+            triggerFocusEvent(g_run_app, rhmi::kEvOpenMenu);
+        }
+    } catch (...) {
+        appLog("homeBarClickRun: caught unexpected exception");
+    }
+}
+
+// ID6L Home Screen red "Apple CarPlay" bar click path (proven from HmiMain3D core dump):
+// ID56SeeNowTablet -> eSignal_clickCarPlayPad -> ID_SIGNAL_CLICKAPPLECARPLAYTOUCHHOOK ->
+// CHmiHomeTouchHandling::catchWidgetSignals -> hmiplugin::get<IHmiCarPlayService>() ->
+// vtable+0x1c (IHmiCarPlayService::requestCarPlayUI). Without a registered IHmiCarPlayService,
+// catchWidgetSignals dereferences NULL and SIGSEGVs HmiMain3D.
+// We register a minimal benign IHmiCarPlayService stub (only when factory CarPlay is absent)
+// where requestCarPlayUI defers opening EntryCarPlay and all other slots report inactive/empty.
+void cpSvcNoop(void*) {}
+bool cpSvcReturnFalse(void*) { return false; }
+int cpSvcWhoControlsNative(void*, int) { return 0; }
+bool cpSvcProcessHardKey(void*, unsigned) { return false; }
+void* cpSvcGetPhoneString(void* out_sret, void* self) {
+    HomeCarPlayServiceStub* const stub = static_cast<HomeCarPlayServiceStub*>(self);
+    if (out_sret != NULL && stub != NULL && g_hmi_str_copy_ctor != NULL) {
+        g_hmi_str_copy_ctor(out_sret, stub->empty_hmi_string);
+    }
+    return out_sret;
+}
+void* cpSvcGetConnDelegate(void* self) {
+    return static_cast<HomeCarPlayServiceStub*>(self)->conn_delegate;
+}
+void* cpSvcGetStateDelegate(void* self) {
+    return static_cast<HomeCarPlayServiceStub*>(self)->state_delegate;
+}
+void* cpSvcGetPopupDelegate(void* self) {
+    return static_cast<HomeCarPlayServiceStub*>(self)->popup_delegate;
+}
+void cpSvcRequestCarPlayUI(void*, const void*) {
+    try {
+        appLog("home-carplay-bar: requestCarPlayUI called, deferring 10 ms");
+        g_home_bar_clicked = 1;
+        if (g_run_app != NULL && g_fw.post_runnable != NULL) {
+            g_fw.post_runnable(g_run_app, &g_home_bar_runnable, 10U);
+        }
+    } catch (...) {
+        appLog("home-carplay-bar: requestCarPlayUI caught unexpected exception");
+    }
+}
+
+bool registerHomeCarPlayServiceStub() {
+    if (g_home_svc_registered) {
+        return true;
+    }
+    typedef void* (*PmGetInstanceFn)();
+    typedef void* (*RegStaticCpFn)(void* plugin_mgr, void* svc_ref, void* empty_shared_ptr);
+    typedef void* (*HmiStrCharCtorFn)(void* dst, const char* s);
+
+    void* sym_pm_inst = dlsym(RTLD_DEFAULT, "_ZN9hmiplugin17CHmiPluginManager11getInstanceEv");
+    void* sym_reg_cp = dlsym(
+        RTLD_DEFAULT,
+        "_ZN9hmiplugin17CHmiPluginManager20registerStaticPluginI18IHmiCarPlayServiceS2_EEPN15PluginFramework16StaticClassProxyERT_N5boost10shared_ptrINS3_16PluginProxyScopeEEE");
+    void* sym_vtv_cp = dlsym(RTLD_DEFAULT, "_ZTV18CHmiCarPlayService");
+    void* sym_ti_icp = dlsym(RTLD_DEFAULT, "_ZTI18IHmiCarPlayService");
+    void* sym_is_conn = dlsym(RTLD_DEFAULT, "_ZNK18CHmiCarPlayService18isCarPlayConnectedEv");
+    void* sym_req_ui = dlsym(
+        RTLD_DEFAULT, "_ZN18CHmiCarPlayService16requestCarPlayUIERK10THmiStringItE");
+    void* sym_conn_del = dlsym(
+        RTLD_DEFAULT, "_ZN18CHmiCarPlayService28getConnectionChangedDelegateEv");
+    void* sym_notif_done = dlsym(RTLD_DEFAULT, "_ZN18CHmiCarPlayService19setNotificationDoneEv");
+    void* sym_str_char = dlsym(RTLD_DEFAULT, "_ZN10THmiStringItEC1ItvEEPKc");
+    void* sym_str_copy = dlsym(RTLD_DEFAULT, "_ZN10THmiStringItEC1ERKS0_");
+
+    if (sym_pm_inst == NULL || sym_reg_cp == NULL || sym_vtv_cp == NULL || sym_ti_icp == NULL ||
+        sym_is_conn == NULL || sym_req_ui == NULL || sym_conn_del == NULL ||
+        sym_notif_done == NULL || sym_str_char == NULL || sym_str_copy == NULL) {
+        appLog("home-carplay-svc: symbols missing (pm=%d reg=%d vtv=%d ti=%d req=%d str=%d/%d); skipped",
+               sym_pm_inst != NULL ? 1 : 0, sym_reg_cp != NULL ? 1 : 0,
+               sym_vtv_cp != NULL ? 1 : 0, sym_ti_icp != NULL ? 1 : 0,
+               sym_req_ui != NULL ? 1 : 0, sym_str_char != NULL ? 1 : 0,
+               sym_str_copy != NULL ? 1 : 0);
+        return false;
+    }
+
+    // Verify exact 18-slot IHmiCarPlayService vtable layout against HmiMain3D's CHmiCarPlayService.
+    void** const tv = static_cast<void**>(sym_vtv_cp);
+    const bool vt_ok = tv[2 + 2] == sym_is_conn && tv[2 + 7] == sym_req_ui &&
+                       tv[2 + 13] == sym_conn_del && tv[2 + 17] == sym_notif_done;
+    if (!vt_ok) {
+        appLog("home-carplay-svc: CHmiCarPlayService vtable layout mismatch; skipped");
+        return false;
+    }
+
+    PmGetInstanceFn pm_inst_fn = NULL;
+    RegStaticCpFn reg_cp_fn = NULL;
+    HmiStrCharCtorFn str_char_fn = NULL;
+    memcpy(&pm_inst_fn, &sym_pm_inst, sizeof(pm_inst_fn));
+    memcpy(&reg_cp_fn, &sym_reg_cp, sizeof(reg_cp_fn));
+    memcpy(&str_char_fn, &sym_str_char, sizeof(str_char_fn));
+    memcpy(&g_hmi_str_copy_ctor, &sym_str_copy, sizeof(g_hmi_str_copy_ctor));
+
+    void* const pm = pm_inst_fn();
+    if (pm == NULL) {
+        appLog("home-carplay-svc: CHmiPluginManager::getInstance() returned NULL; skipped");
+        return false;
+    }
+
+    memset(&g_cp_svc_stub, 0, sizeof(g_cp_svc_stub));
+    str_char_fn(g_cp_svc_stub.empty_hmi_string, "");
+
+    g_cp_svc_vtbl[0] = NULL;
+    g_cp_svc_vtbl[1] = sym_ti_icp;
+    g_cp_svc_vtbl[2 + 0] = reinterpret_cast<void*>(&cpSvcNoop);
+    g_cp_svc_vtbl[2 + 1] = reinterpret_cast<void*>(&cpSvcNoop);
+    g_cp_svc_vtbl[2 + 2] = reinterpret_cast<void*>(&cpSvcReturnFalse);
+    g_cp_svc_vtbl[2 + 3] = reinterpret_cast<void*>(&cpSvcReturnFalse);
+    g_cp_svc_vtbl[2 + 4] = reinterpret_cast<void*>(&cpSvcReturnFalse);
+    g_cp_svc_vtbl[2 + 5] = reinterpret_cast<void*>(&cpSvcReturnFalse);
+    g_cp_svc_vtbl[2 + 6] = reinterpret_cast<void*>(&cpSvcReturnFalse);
+    g_cp_svc_vtbl[2 + 7] = reinterpret_cast<void*>(&cpSvcRequestCarPlayUI);
+    g_cp_svc_vtbl[2 + 8] = reinterpret_cast<void*>(&cpSvcWhoControlsNative);
+    g_cp_svc_vtbl[2 + 9] = reinterpret_cast<void*>(&cpSvcNoop);
+    g_cp_svc_vtbl[2 + 10] = reinterpret_cast<void*>(&cpSvcProcessHardKey);
+    g_cp_svc_vtbl[2 + 11] = reinterpret_cast<void*>(&cpSvcGetPhoneString);
+    g_cp_svc_vtbl[2 + 12] = reinterpret_cast<void*>(&cpSvcGetPhoneString);
+    g_cp_svc_vtbl[2 + 13] = reinterpret_cast<void*>(&cpSvcGetConnDelegate);
+    g_cp_svc_vtbl[2 + 14] = reinterpret_cast<void*>(&cpSvcGetStateDelegate);
+    g_cp_svc_vtbl[2 + 15] = reinterpret_cast<void*>(&cpSvcGetPopupDelegate);
+    g_cp_svc_vtbl[2 + 16] = reinterpret_cast<void*>(&cpSvcNoop);
+    g_cp_svc_vtbl[2 + 17] = reinterpret_cast<void*>(&cpSvcNoop);
+    g_cp_svc_stub.vptr = &g_cp_svc_vtbl[2];
+
+    void* empty_scope[2] = {NULL, NULL};
+    void* const proxy = reg_cp_fn(pm, &g_cp_svc_stub, empty_scope);
+    g_home_svc_registered = (proxy != NULL);
+    appLog("home-carplay-svc: registered IHmiCarPlayService stub (proxy=%d)", proxy != NULL ? 1 : 0);
+    return g_home_svc_registered;
+}
+
+// Invoked synchronously by HmiMain3D CHmiMainMenuCommand::click() when the user taps the
+// ID6L Home Screen red "Apple CarPlay" bar (Main Menu focus ID 0x2535). Never call
+// triggerEvent() synchronously here (deadlocks HmiMain3D); defer 10 ms via post_runnable.
+void onHomeCarPlayExecute(void*, int reason) {
+    try {
+        appLog("home-carplay-bar: clicked (reason=%d), deferring 10 ms", reason);
+        g_home_bar_clicked = 1;
+        if (g_run_app != NULL && g_fw.post_runnable != NULL) {
+            g_fw.post_runnable(g_run_app, &g_home_bar_runnable, 10U);
+        }
+    } catch (...) {
+        appLog("home-carplay-bar: caught unexpected exception");
+    }
+}
+#endif
+
 void writeVehicleCodingFiles() {
 #ifndef _WIN32
     if (g_fw_injected) {
@@ -1244,7 +1476,250 @@ void writeVehicleCodingFiles() {
            cbuf, vehicleBrandName(brand),
            (lhd != rhd) ? driverSideLabel(rhd) : "unknown",
            matched_series ? matched_series : "unknown");
+
+    // 5. iDrive touchscreen switch (CHmiInputManager::enableTouchDevice) + speed-lock variant
+    //    0x5389 so software 202402191339 units that keep UDP 30567 do not react to touches
+    //    behind CarPlay (EntryNav2-Android-Auto PR #286).
+    IdriveTouchSwitch sw;
+    sw.speed_lock_coded = is_set(srv, kCodingVariantCidSpeedLock) ? 1 : 0;
+    void* sym_in_get = dlsym(
+        RTLD_DEFAULT, "_ZN9hmiplugin3getI16CHmiInputManagerEENS_25CPluginInstanceCacheUsageIT_EEv");
+    void* sym_in_use = dlsym(
+        RTLD_DEFAULT, "_ZNK9hmiplugin25CPluginInstanceCacheUsageI16CHmiInputManagerE3getEv");
+    if (sym_in_get != NULL && sym_in_use != NULL) {
+        GetUsageFn in_get = NULL;
+        UsageGetFn in_use = NULL;
+        memcpy(&in_get, &sym_in_get, sizeof(in_get));
+        memcpy(&in_use, &sym_in_use, sizeof(in_use));
+        const uintptr_t in_usage = in_get();
+        sw.manager = in_use(&in_usage);
+    }
+    void* sym_en = dlsym(RTLD_DEFAULT, "_ZN16CHmiInputManager17enableTouchDeviceEb12ETouchDevice");
+    void* sym_is = dlsym(RTLD_DEFAULT, "_ZN16CHmiInputManager20isTouchDeviceEnabledE12ETouchDevice");
+    if (sym_en != NULL) {
+        memcpy(&sw.enable, &sym_en, sizeof(sw.enable));
+    }
+    if (sym_is != NULL) {
+        memcpy(&sw.is_enabled, &sym_is, sizeof(sw.is_enabled));
+    }
+    {
+        TouchLock lock;
+        g_touch.set(sw);
+    }
+    appLog("iDrive touchscreen switch: %s, %s; speed lock coding (0x5389)=%d",
+           sw.manager ? "manager found" : "no manager",
+           (sw.enable && sw.is_enabled) ? "functions found" : "functions missing",
+           sw.speed_lock_coded);
+
+    // 6. ID6L Home Screen red "Apple CarPlay" bar (runs only on HmiMain3D main thread).
+    //    When ID6L (0x5383) is active and factory CarPlay (0x9c66) is NOT coded/running,
+    //    verifies exact concrete vtable overrides and ARMv7 ABI from HmiMain3D before
+    //    registering our own Main Menu entry 0x2535 (vtable-cloned CHmiCarPlayMainMenuEntry
+    //    redirecting execute() to EntryCarPlay) and enabling CarPlayVisible + UIObject(10).
+    {
+        const int coded_id6l = is_set(srv, 0x5383U) ? 1 : 0;
+        const int coded_cp = is_set(srv, 0x9c66U) ? 1 : 0;
+        int has_cp_svc = -1;
+        int has_ui10 = -1;
+        int has_ui12115 = -1;
+        int has_prov1 = -1;
+        int has_entry2535 = -1;
+        void* ui10 = NULL;
+
+        void* sym_cp_get = dlsym(
+            RTLD_DEFAULT, "_ZN9hmiplugin3getI18IHmiCarPlayServiceEENS_25CPluginInstanceCacheUsageIT_EEv");
+        void* sym_cp_use = dlsym(
+            RTLD_DEFAULT, "_ZNK9hmiplugin25CPluginInstanceCacheUsageI18IHmiCarPlayServiceE3getEv");
+        if (sym_cp_get != NULL && sym_cp_use != NULL) {
+            GetUsageFn cp_get = NULL;
+            UsageGetFn cp_use = NULL;
+            memcpy(&cp_get, &sym_cp_get, sizeof(cp_get));
+            memcpy(&cp_use, &sym_cp_use, sizeof(cp_use));
+            const uintptr_t cp_usage = cp_get();
+            has_cp_svc = (cp_usage != 0U && cp_use(&cp_usage) != NULL) ? 1 : 0;
+        }
+
+        void* sym_uif_get = dlsym(
+            RTLD_DEFAULT, "_ZN9hmiplugin3getI13IHmiUIFactoryEENS_25CPluginInstanceCacheUsageIT_EEv");
+        void* sym_uif_use = dlsym(
+            RTLD_DEFAULT, "_ZNK9hmiplugin25CPluginInstanceCacheUsageI13IHmiUIFactoryE3getEv");
+        void* sym_ui_get = dlsym(RTLD_DEFAULT, "_ZN13CHmiUIFactory3getEjb");
+        if (sym_uif_get != NULL && sym_uif_use != NULL && sym_ui_get != NULL) {
+            GetUsageFn uif_get = NULL;
+            UsageGetFn uif_use = NULL;
+            memcpy(&uif_get, &sym_uif_get, sizeof(uif_get));
+            memcpy(&uif_use, &sym_uif_use, sizeof(uif_use));
+            const uintptr_t uif_usage = uif_get();
+            void* const uif = (uif_usage != 0U) ? uif_use(&uif_usage) : NULL;
+            void** const uif_vtbl = uif ? *reinterpret_cast<void***>(uif) : NULL;
+            if (uif_vtbl != NULL && uif_vtbl[2] == sym_ui_get) {
+                typedef void* (*UiGetFn)(void* factory, unsigned id, bool load);
+                UiGetFn ui_get = NULL;
+                memcpy(&ui_get, &sym_ui_get, sizeof(ui_get));
+                ui10 = ui_get(uif, 10U, true);
+                has_ui10 = (ui10 != NULL) ? 1 : 0;
+                has_ui12115 = (ui_get(uif, 0x12115U, true) != NULL) ? 1 : 0;
+            }
+        }
+
+        void* sym_reg_get = dlsym(
+            RTLD_DEFAULT, "_ZN9hmiplugin3getI24CHmiMenuProviderRegistryEENS_25CPluginInstanceCacheUsageIT_EEv");
+        void* sym_reg_use = dlsym(
+            RTLD_DEFAULT, "_ZNK9hmiplugin25CPluginInstanceCacheUsageI24CHmiMenuProviderRegistryE3getEv");
+        void* sym_get_prov = dlsym(RTLD_DEFAULT, "_ZN24CHmiMenuProviderRegistry15getMenuProviderERKi");
+        void* sym_get_entry = dlsym(RTLD_DEFAULT, "_ZN20CHmiMenuProviderBase12getMenuEntryEj");
+        void* sym_dtor_prov = dlsym(RTLD_DEFAULT, "_ZN5boost13intrusive_ptrI16IHmiMenuProviderED1Ev");
+        void* sym_dtor_entry = dlsym(RTLD_DEFAULT, "_ZN5boost13intrusive_ptrI13IHmiMenuEntryED1Ev");
+        if (sym_reg_get != NULL && sym_reg_use != NULL && sym_get_prov != NULL &&
+            sym_get_entry != NULL && sym_dtor_prov != NULL && sym_dtor_entry != NULL) {
+            GetUsageFn reg_get = NULL;
+            UsageGetFn reg_use = NULL;
+            memcpy(&reg_get, &sym_reg_get, sizeof(reg_get));
+            memcpy(&reg_use, &sym_reg_use, sizeof(reg_use));
+            const uintptr_t reg_usage = reg_get();
+            void* const reg = (reg_usage != 0U) ? reg_use(&reg_usage) : NULL;
+            if (reg != NULL) {
+                typedef void (*GetProvSretFn)(void** out, void* self, const int* state_id);
+                typedef void (*GetEntrySretFn)(void** out, void* self, unsigned entry_id);
+                typedef void (*DtorPtrFn)(void** ptr);
+                GetProvSretFn get_prov = NULL;
+                GetEntrySretFn get_entry = NULL;
+                DtorPtrFn dtor_prov = NULL;
+                DtorPtrFn dtor_entry = NULL;
+                memcpy(&get_prov, &sym_get_prov, sizeof(get_prov));
+                memcpy(&get_entry, &sym_get_entry, sizeof(get_entry));
+                memcpy(&dtor_prov, &sym_dtor_prov, sizeof(dtor_prov));
+                memcpy(&dtor_entry, &sym_dtor_entry, sizeof(dtor_entry));
+
+                void* out_prov = NULL;
+                const int main_state_id = 1;
+                get_prov(&out_prov, reg, &main_state_id);
+                has_prov1 = (out_prov != NULL) ? 1 : 0;
+                if (out_prov != NULL) {
+                    void** const prov_vtbl = *reinterpret_cast<void***>(out_prov);
+                    if (prov_vtbl != NULL && prov_vtbl[6] == sym_get_entry) {
+                        void* out_entry = NULL;
+                        get_entry(&out_entry, out_prov, 0x2535U);
+                        has_entry2535 = (out_entry != NULL) ? 1 : 0;
+                        if (out_entry != NULL) {
+                            dtor_entry(&out_entry);
+                        }
+                    }
+
+                    // Safe activation: ONLY on ID6L without factory CarPlay and free entry 0x2535.
+                    if (!g_home_bar_registered && coded_id6l == 1 && coded_cp == 0 &&
+                        has_cp_svc == 0 && ui10 != NULL && has_entry2535 == 0 &&
+                        prov_vtbl != NULL) {
+                        void* sym_set_vis_mm = dlsym(
+                            RTLD_DEFAULT, "_ZN18CHmiCarPlayService25setCarPlayMainMenuVisibleEb");
+                        void* sym_entry_ctor = dlsym(
+                            RTLD_DEFAULT, "_ZN24CHmiCarPlayMainMenuEntryC1Eji18SHmiResourceHandle");
+                        void* sym_entry_exec = dlsym(
+                            RTLD_DEFAULT, "_ZN24CHmiCarPlayMainMenuEntry7executeE14EExecuteReason");
+                        void* sym_entry_avail = dlsym(
+                            RTLD_DEFAULT, "_ZN17CHmiMainMenuEntry15setAvailabilityE13EAvailability");
+                        void** const ui10_vtbl = *reinterpret_cast<void***>(ui10);
+                        Dl_info ui_vis_info;
+                        Dl_info add_info;
+                        memset(&ui_vis_info, 0, sizeof(ui_vis_info));
+                        memset(&add_info, 0, sizeof(add_info));
+                        const bool ui_vis_ok =
+                            (ui10_vtbl != NULL && ui10_vtbl[23] != NULL &&
+                             dladdr(ui10_vtbl[23], &ui_vis_info) != 0 &&
+                             ui_vis_info.dli_sname != NULL &&
+                             strstr(ui_vis_info.dli_sname, "setVisibleEb") != NULL);
+                        const bool add_ok =
+                            (prov_vtbl[2] != NULL &&
+                             dladdr(prov_vtbl[2], &add_info) != 0 &&
+                             add_info.dli_sname != NULL &&
+                             strstr(add_info.dli_sname, "addMenuEntry") != NULL);
+                        if (sym_set_vis_mm != NULL && sym_entry_ctor != NULL &&
+                            sym_entry_exec != NULL && sym_entry_avail != NULL &&
+                            ui_vis_ok && add_ok) {
+                            void* mem = ::operator new(0x9cU, std::nothrow);
+                            if (mem != NULL) {
+                                typedef void* (*EntryCtorFn)(void* self, unsigned focus_id, int target_state, const uint32_t* name_handle);
+                                typedef void (*SetAvailFn)(void* self, int availability);
+                                typedef void (*AddEntryFn)(void* prov, void** entry_ptr);
+                                typedef void (*SetVisMmFn)(void* unused_self, bool visible);
+                                typedef void (*UiSetVisFn)(void* ui_obj, bool visible);
+                                EntryCtorFn entry_ctor = NULL;
+                                SetAvailFn set_avail = NULL;
+                                AddEntryFn add_entry = NULL;
+                                SetVisMmFn set_vis_mm = NULL;
+                                UiSetVisFn ui_set_vis = NULL;
+                                memcpy(&entry_ctor, &sym_entry_ctor, sizeof(entry_ctor));
+                                memcpy(&set_avail, &sym_entry_avail, sizeof(set_avail));
+                                memcpy(&add_entry, &prov_vtbl[2], sizeof(add_entry));
+                                memcpy(&set_vis_mm, &sym_set_vis_mm, sizeof(set_vis_mm));
+                                memcpy(&ui_set_vis, &ui10_vtbl[23], sizeof(ui_set_vis));
+
+                                // Native BMW resource handle for localized "Apple CarPlay" (CHmiCarPlayApplication::getName).
+                                const uint32_t cp_name_handle = 0x200148d0U;
+                                entry_ctor(mem, 0x2535U, 0x8ef, &cp_name_handle);
+                                void** const orig_vptr = *reinterpret_cast<void***>(mem);
+                                if (orig_vptr != NULL && orig_vptr[2] == sym_entry_exec &&
+                                    orig_vptr[13] == sym_entry_avail) {
+                                    memcpy(g_cp_entry_vtbl, orig_vptr - 2, sizeof(g_cp_entry_vtbl));
+                                    g_cp_entry_vtbl[2 + 2] = reinterpret_cast<void*>(&onHomeCarPlayExecute);
+                                    *reinterpret_cast<void***>(mem) = &g_cp_entry_vtbl[2];
+
+                                    set_avail(mem, 2);  // visible + selectable
+
+                                    void* tmp_entry = mem;
+                                    uint32_t* const refc =
+                                        reinterpret_cast<uint32_t*>(static_cast<char*>(mem) + 4U);
+                                    *refc += 1U;
+                                    add_entry(out_prov, &tmp_entry);
+                                    dtor_entry(&tmp_entry);
+
+                                    // Only enable the visual bar if IHmiCarPlayService stub registered cleanly;
+                                    // otherwise clicking the bar would dereference NULL in HmiMain3D.
+                                    if (registerHomeCarPlayServiceStub()) {
+                                        set_vis_mm(NULL, true);
+                                        ui_set_vis(ui10, true);
+                                        g_home_bar_registered = true;
+                                        appLog("home-carplay-bar: registered 0x2535 (%s) + IHmiCarPlayService stub and enabled CarPlayVisible + UIObject(10) (%s)",
+                                               add_info.dli_sname, ui_vis_info.dli_sname);
+                                    } else {
+                                        appLog("home-carplay-bar: IHmiCarPlayService stub unavailable; leaving bar hidden");
+                                    }
+                                } else {
+                                    appLog("home-carplay-bar: vtable mismatch on CHmiCarPlayMainMenuEntry; skipped");
+                                }
+                            }
+                        } else {
+                            appLog("home-carplay-bar: skipped (vis_mm=%d ui_vis=%d[%s] ctor=%d add=%d[%s])",
+                                   sym_set_vis_mm != NULL ? 1 : 0,
+                                   ui_vis_ok ? 1 : 0,
+                                   ui_vis_info.dli_sname ? ui_vis_info.dli_sname : "null",
+                                   sym_entry_ctor != NULL ? 1 : 0,
+                                   add_ok ? 1 : 0,
+                                   add_info.dli_sname ? add_info.dli_sname : "null");
+                        }
+                    }
+
+                    dtor_prov(&out_prov);
+                }
+            }
+        }
+
+        appLog("carplay-tile-probe: id6l(0x5383)=%d cp_coded(0x9c66)=%d cp_svc=%d ui10=%d ui12115=%d prov1=%d entry2535=%d bar=%d",
+               coded_id6l, coded_cp, has_cp_svc, has_ui10, has_ui12115, has_prov1, has_entry2535,
+               g_home_bar_registered ? 1 : 0);
+    }
 #endif
+}
+
+bool touchPortKeptOnce() {
+    if (g_touch_port_kept < 0) {
+        g_touch_port_kept = touchPortKeptOnHost(30567U) ? 1 : 0;
+        appLog("iDrive touchscreen port %s",
+               g_touch_port_kept
+                   ? "kept by iDrive: disabling iDrive touch while CarPlay is on screen"
+                   : "shared with service: leaving iDrive touch as-is");
+    }
+    return g_touch_port_kept == 1;
 }
 
 // ---- RHMI Action & State Handlers ----
@@ -1497,7 +1972,13 @@ bool onCarPlayFocus(void*, const BmwParcelStorage& p) {
 
 bool onCarPlayVisible(void*, const BmwParcelStorage& p) {
     try {
-        g_hold.carPlayVisible(parcelBool(p), monoSeconds());
+        const bool visible = parcelBool(p);
+        g_hold.carPlayVisible(visible, monoSeconds());
+        {
+            TouchLock lock;
+            g_page_visible = visible;
+            g_touch.shown(visible, &touchPortKeptOnce);
+        }
         return true;
     } catch (...) {
         appLog("onCarPlayVisible: caught unexpected exception");
@@ -1634,6 +2115,7 @@ bool onScreenChanged(void*, const BmwBasicStringU16& value) {
         if (screen != g_last_screen) {
             g_last_screen = screen;
             appLog("CDS hmi.graphicalContext = '%s'", text);
+            g_hold.screenChanged(screen);
         }
         return true;
     } catch (...) {
@@ -1772,6 +2254,8 @@ void statusRun(void*) {
         // Only the persisted boot-guard timestamps need wall-clock seconds.
         const long now_sec = static_cast<long>(time(NULL));
         const long up_sec = monoSeconds();
+        markGuardsLivedInDir(g_data_dir, g_init_time, g_autostart_at, up_sec,
+                             g_load_lived, g_autostart_lived);
         resetGuardsWhenStableInDir(g_data_dir, g_init_time, up_sec, g_stable_marked);
 
         driveDaemonStop();
@@ -1787,12 +2271,13 @@ void statusRun(void*) {
             }
         }
 
-        if (!g_autostart_done && g_init_time > 0 && up_sec - g_init_time >= 30 &&
+        if (!g_autostart_done && g_init_time > 0 && up_sec - g_init_time >= kAutostartDelaySec &&
             !g_update_flow.blocksCarPlayStart()) {
             g_autostart_done = true;
             if (pathExists(std::string(g_data_dir) + "/autostart")) {
                 const ServiceState d0 = readCurrentServiceState();
                 if (d0.pid == 0 && bootGuardAllowsInDir(g_data_dir, now_sec)) {
+                    g_autostart_at = up_sec;
                     launchDaemonProcess();
                 }
             }
@@ -1865,6 +2350,10 @@ void statusRun(void*) {
         }
 
         g_hold.poll(d, monoSeconds());
+        {
+            TouchLock lock;
+            g_touch.poll(g_page_visible, d.onScreen(), &touchPortKeptOnce);
+        }
         if (g_fw.post_runnable != NULL) {
             g_fw.post_runnable(g_run_app, &g_status_runnable, kStatusPollMs);
         }
@@ -1919,6 +2408,9 @@ bool appOnInit(void* self) {
         syncSettingsModels(self);
         makeRunnable(g_spin_runnable, &spinRun);
         makeRunnable(g_sub_runnable, &subscribeRun);
+#ifndef _WIN32
+        makeRunnable(g_home_bar_runnable, &homeBarClickRun);
+#endif
         if (g_fw.post_runnable != NULL) {
             g_fw.post_runnable(self, &g_sub_runnable, 1500U);
         }
@@ -1943,6 +2435,11 @@ void appOnError(void*, unsigned code, const BmwBasicStringChar& text) {
 void appOnFinalize(void* self) {
     try {
         g_run_app = NULL;
+        {
+            TouchLock lock;
+            g_page_visible = false;
+            g_touch.release();
+        }
         if (g_fw.on_finalize != NULL) {
             g_fw.on_finalize(self);
         }
@@ -2079,6 +2576,8 @@ __attribute__((visibility("default"))) void entryCarPlaySetFrameworkApiForTest(
             g_service_log = g_service_log_buf;
             snprintf(g_app_key_file_buf, sizeof(g_app_key_file_buf), "%s/appkey", g_data_dir);
             g_app_key_file = g_app_key_file_buf;
+            snprintf(g_hard_key_file_buf, sizeof(g_hard_key_file_buf), "%s/hardkey", g_data_dir);
+            g_hard_key_file = g_hard_key_file_buf;
             snprintf(g_day_night_file_buf, sizeof(g_day_night_file_buf), "%s/daynight", g_data_dir);
             g_day_night_file = g_day_night_file_buf;
             snprintf(g_media_recall_file_buf, sizeof(g_media_recall_file_buf),

@@ -454,8 +454,8 @@ bool CarPlayDaemon::start() {
         EvoPillConfig pill_cfg;
         pill_cfg.surface_id = kDefaultOverlaySurfaceId;
         pill_cfg.layer_id = config_.video_config.layer_id;
-        pill_cfg.screen_w = display_width_;
-        pill_cfg.screen_h = display_height_;
+        pill_cfg.screen_w = panel_w;
+        pill_cfg.screen_h = panel_h;
         pill_cfg.ilm_ctl_path = config_.video_config.ilm_ctl_path;
         pill_cfg.compositor_conf_path = config_.video_config.compositor_conf_path;
         if (!pill_.start(pill_cfg)) {
@@ -1404,7 +1404,15 @@ void CarPlayDaemon::onIapMessage(const uint8_t* data, size_t len) {
     connectivity_.onAirPlayIapMessage(data, len);
     if (config_.kombi_config.enabled && data != NULL && len > 0U) {
         if (route_guidance_.feedCsmBytes(data, len)) {
-            kombi_hud_.updateGuidance(route_guidance_.snapshot());
+            const iap2::RouteGuidanceSnapshot& snap = route_guidance_.snapshot();
+            CARPLAY_LOG_INFO("kombi",
+                             "route guidance (airplay): active=%d dir=%d dist='%s' unit='%s' street='%s'",
+                             snap.active ? 1 : 0,
+                             static_cast<int>(snap.direction),
+                             snap.distance.c_str(),
+                             snap.unit.c_str(),
+                             snap.street.c_str());
+            kombi_hud_.updateGuidance(snap);
         }
     }
 }
@@ -1443,8 +1451,10 @@ void CarPlayDaemon::onUiKey(CcsKey key, bool pressed, const char* name) {
         (key == kCcsKeyMenu || key == kCcsKeyOption ||
          (key == kCcsKeyCom && in_call_));
     if (is_leave_key) {
+        writeAppKeyFile(contract::kHardKeyFile, name ? name : "KEY");
         if (peek_.hardKey()) {
             focus_ = false;
+            asking_ = false;
             media_press_.cancel();
             if (!config_.media_recall_file.empty()) {
                 removeFile(config_.media_recall_file);
@@ -1520,6 +1530,28 @@ void CarPlayDaemon::onConnectivityStateChanged(ConnectivityState /*old_state*/,
 void CarPlayDaemon::onConnectivityError(const std::string& /*reason*/) {
     if (started_ && !stopping_) {
         stepVisibility();
+    }
+}
+
+void CarPlayDaemon::onIap2Frame(const iap2::Frame& frame) {
+    if (!config_.kombi_config.enabled) {
+        return;
+    }
+    if (frame.message_id == iap2::msg::kRouteGuidanceUpdate ||
+        frame.message_id == iap2::msg::kRouteGuidanceManeuverUpdate ||
+        frame.message_id == iap2::msg::kStopRouteGuidanceUpdates) {
+        if (route_guidance_.feedFrame(frame)) {
+            const iap2::RouteGuidanceSnapshot& snap = route_guidance_.snapshot();
+            CARPLAY_LOG_INFO("kombi",
+                             "route guidance (iap2 0x%04x): active=%d dir=%d dist='%s' unit='%s' street='%s'",
+                             static_cast<unsigned>(frame.message_id),
+                             snap.active ? 1 : 0,
+                             static_cast<int>(snap.direction),
+                             snap.distance.c_str(),
+                             snap.unit.c_str(),
+                             snap.street.c_str());
+            kombi_hud_.updateGuidance(snap);
+        }
     }
 }
 

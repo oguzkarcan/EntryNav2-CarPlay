@@ -13,6 +13,7 @@
 
 #ifndef _WIN32
 #include <dlfcn.h>
+#include <poll.h>
 #endif
 
 namespace carplay {
@@ -61,6 +62,8 @@ EvoVideo::EvoVideo()
       started_(false),
       config_sent_(false),
       seen_first_frame_(false),
+      aborted_(false),
+      abort_reported_(false),
       frames_in_(0),
       frames_dropped_(0),
       idr_seen_(0),
@@ -173,12 +176,24 @@ bool EvoVideo::init(const EvoVideoConfig& cfg) {
     if (isStarted()) {
         return false;
     }
-    if (cfg.width == 0U || cfg.height == 0U || cfg.width > 1920U || cfg.height > 1080U ||
+    const bool inset = (cfg.dst_x > 0U);
+    const bool dims_invalid =
+        cfg.width == 0U || cfg.height == 0U || cfg.width > 1920U || cfg.height > 1080U ||
         cfg.display_width == 0U || cfg.display_height == 0U ||
-        cfg.display_width > cfg.width || cfg.display_height > cfg.height ||
+        cfg.display_width > 1920U || cfg.display_height > 1080U ||
+        (inset
+             ? (cfg.dst_x >= cfg.display_width ||
+                cfg.width > (cfg.display_width - cfg.dst_x) ||
+                cfg.height > cfg.display_height)
+             : (cfg.display_width > cfg.width || cfg.display_height > cfg.height));
+    if (dims_invalid ||
         cfg.pool_count == 0U || cfg.pool_count > 16U ||
         cfg.pool_buf_size < 65536U || cfg.pool_buf_size > (4U << 20)) {
-        CARPLAY_LOG_ERROR("video", "REFUSED: invalid EvoVideoConfig dimensions or pool bounds");
+        CARPLAY_LOG_ERROR("video",
+                          "REFUSED: invalid EvoVideoConfig dimensions or pool bounds "
+                          "(canvas=%ux%u display=%ux%u dst_x=%u pool=%ux%u)",
+                          cfg.width, cfg.height, cfg.display_width, cfg.display_height,
+                          cfg.dst_x, cfg.pool_count, cfg.pool_buf_size);
         return false;
     }
 
@@ -201,9 +216,9 @@ bool EvoVideo::init(const EvoVideoConfig& cfg) {
     cfg_ = cfg;
     ilm_ = ilm;
     initialized_ = true;
-    CARPLAY_LOG_INFO("video", "init %ux%u (display %ux%u) surface=0x%x layer=0x%x pool=%ux%u",
+    CARPLAY_LOG_INFO("video", "init %ux%u (display %ux%u dst_x=%u) surface=0x%x layer=0x%x pool=%ux%u",
                      cfg_.width, cfg_.height, cfg_.display_width, cfg_.display_height,
-                     cfg_.surface_id, cfg_.layer_id, cfg_.pool_count, cfg_.pool_buf_size);
+                     cfg_.dst_x, cfg_.surface_id, cfg_.layer_id, cfg_.pool_count, cfg_.pool_buf_size);
     return true;
 }
 
@@ -252,6 +267,8 @@ bool EvoVideo::start() {
         started_ = true;
         config_sent_ = false;
         seen_first_frame_ = false;
+        aborted_ = false;
+        abort_reported_ = false;
         frames_at_start_ = frames_in_;
         opacity_ = 1.0f;
         visible_ = false;
@@ -266,6 +283,8 @@ bool EvoVideo::start() {
     started_ = true;
     config_sent_ = false;
     seen_first_frame_ = false;
+    aborted_ = false;
+    abort_reported_ = false;
     frames_at_start_ = frames_in_;
     opacity_ = 1.0f;
     visible_ = false;
@@ -282,10 +301,11 @@ bool EvoVideo::start() {
         return false;
     }
 
-    const bool attached =
-        (cfg_.dst_x > 0U || cfg_.width != cfg_.display_width || cfg_.height != cfg_.display_height)
-            ? ilm_.attachOverlay(cfg_.surface_id, cfg_.layer_id, cfg_.dst_x, 0U, cfg_.width, cfg_.height)
-            : ilm_.attachSurface(cfg_.surface_id, cfg_.layer_id, cfg_.display_width, cfg_.display_height);
+    const bool inset_overlay =
+        (cfg_.dst_x > 0U || cfg_.width < cfg_.display_width || cfg_.height < cfg_.display_height);
+    const bool attached = inset_overlay
+        ? ilm_.attachOverlay(cfg_.surface_id, cfg_.layer_id, cfg_.dst_x, 0U, cfg_.width, cfg_.height)
+        : ilm_.attachSurface(cfg_.surface_id, cfg_.layer_id, cfg_.display_width, cfg_.display_height);
     if (!attached || !ilm_.setSurfaceVisibility(cfg_.surface_id, false)) {
         stop();
         return false;
@@ -642,6 +662,19 @@ VideoFrameFate EvoVideo::postVideoFrameDetailed(const uint8_t* data, size_t len,
         pthread_mutex_unlock(&mu_);
         return kFrameNoStream;
     }
+    if (aborted_) {
+        // libxsvideo gave up its stream (XSV_EVENT_ABORTED, e.g. started while the reversing
+        // camera held the shared hardware decoder). Stop feeding it; while hidden drop frames,
+        // and once visible report kFrameStalled once so CarPlayDaemon restarts the decoder
+        // cleanly (EntryNav2-AA 0.13.0-rc.20 #324).
+        ++frames_dropped_;
+        const bool report = visible_ && !abort_reported_;
+        if (report) {
+            abort_reported_ = true;
+        }
+        pthread_mutex_unlock(&mu_);
+        return report ? kFrameStalled : kFrameLost;
+    }
 
     const uint32_t now_ms = static_cast<uint32_t>(monotonicMillis());
     const bool idr = isIdr(data, len);
@@ -747,9 +780,41 @@ void EvoVideo::eventStub(void* self) {
 
 void EvoVideo::eventLoop() {
     int evt[5];
+#ifndef _WIN32
+    const int queue_fd =
+        (xsv_.xsv_get_event_queue_fd != NULL) ? xsv_.xsv_get_event_queue_fd(h_) : -1;
+#endif
     while (isRunning()) {
+#ifndef _WIN32
+        if (queue_fd >= 0) {
+            struct pollfd p;
+            p.fd = queue_fd;
+            p.events = POLLIN;
+            p.revents = 0;
+            const int ready = poll(&p, 1, 100);
+            if (ready < 0 && errno != EINTR) {
+                CARPLAY_LOG_ERROR("video", "libxsvideo event queue poll error (%d); stopping event thread", errno);
+                return;
+            }
+            if (ready <= 0) {
+                continue;
+            }
+            if ((p.revents & POLLIN) == 0) {
+                CARPLAY_LOG_ERROR("video", "libxsvideo event queue closed (poll 0x%x); stopping event thread",
+                                  static_cast<unsigned>(p.revents));
+                return;
+            }
+        }
+        std::memset(evt, 0, sizeof(evt));
+        const int rrc = xsv_.xsv_receive_event(h_, evt, queue_fd >= 0 ? 0 : 100);
+        if (queue_fd >= 0 && rrc < 0 && errno != EINTR) {
+            CARPLAY_LOG_ERROR("video", "libxsvideo event queue read error (%d); stopping event thread", errno);
+            return;
+        }
+#else
         std::memset(evt, 0, sizeof(evt));
         xsv_.xsv_receive_event(h_, evt, 100);
+#endif
         switch (evt[0]) {
             case 0:
                 break;
@@ -802,6 +867,17 @@ void EvoVideo::eventLoop() {
                 CARPLAY_LOG_ERROR("video", "libxsvideo watchdog error");
                 break;
             case XSV_EVENT_ABORTED:
+#ifdef _WIN32
+                {
+                    LockGuard lock(mu_);
+                    aborted_ = true;
+                }
+#else
+                pthread_mutex_lock(&mu_);
+                aborted_ = true;
+                pthread_cond_broadcast(&cv_);
+                pthread_mutex_unlock(&mu_);
+#endif
                 CARPLAY_LOG_ERROR("video", "libxsvideo stream aborted");
                 break;
             default:
@@ -812,8 +888,15 @@ void EvoVideo::eventLoop() {
 }
 
 bool EvoVideo::reconfigureStream(uint32_t new_width, uint32_t new_height) {
-    if (new_width == 0U || new_height == 0U || new_width > 1920U || new_height > 1080U ||
-        new_width < cfg_.display_width || new_height < cfg_.display_height) {
+    const bool inset = (cfg_.dst_x > 0U);
+    const bool dims_invalid =
+        new_width == 0U || new_height == 0U || new_width > 1920U || new_height > 1080U ||
+        (inset
+             ? (cfg_.dst_x >= cfg_.display_width ||
+                new_width > (cfg_.display_width - cfg_.dst_x) ||
+                new_height > cfg_.display_height)
+             : (new_width < cfg_.display_width || new_height < cfg_.display_height));
+    if (dims_invalid) {
         return false;
     }
     if (new_width == cfg_.width && new_height == cfg_.height) {
@@ -849,7 +932,7 @@ bool EvoVideo::reconfigureStream(uint32_t new_width, uint32_t new_height) {
 
     CARPLAY_LOG_INFO("video", "reconfiguring stream resolution %ux%u -> %ux%u",
                      cfg_.width, cfg_.height, new_width, new_height);
-    if (!grow_pool && h_ != NULL &&
+    if (!grow_pool && !inset && h_ != NULL &&
         xsvCommand("xsv_configure_stream",
                    xsv_.xsv_configure_stream(h_, new_width, new_height, cfg_.fps)) &&
         xsvCommand("xsv_set_output_dimension",

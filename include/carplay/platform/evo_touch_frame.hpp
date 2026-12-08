@@ -92,6 +92,14 @@ inline bool isIdent(const uint8_t* p) {
 }
 }  // namespace touchpdu
 
+/// Whether a joined message carries touch data, matching HmiMain3D's decoder
+/// (CTouchDataClient::decodeTouchScreenPduData). On software 202402191339 (e.g. F45),
+/// the screen emits non-touch messages 1..5 ms after a press with non-zero byte 2 of
+/// record 1 or byte 0 of record 2; iDrive ignores them and keeps active fingers intact.
+inline bool carriesTouchData(const TouchMsg& m) {
+    return m.recs < 3 || (m.d[1 * 4 + 2] == 0U && m.d[2 * 4 + 0] == 0U);
+}
+
 /// Parses contacts from a joined TouchMsg. Returns parsed contact count, or -1 if too short.
 inline int parseTouchStream(const TouchMsg& m, RawTouchContact* out, int max, int* declared) {
     if (declared != NULL) {

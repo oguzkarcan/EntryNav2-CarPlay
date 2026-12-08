@@ -145,6 +145,40 @@ const char* WiredUsbmuxSession::stateName(State st) {
     return "UNKNOWN";
 }
 
+void WiredUsbmuxSession::prewarm(const std::string& data_dir) {
+    if (crypto_override_ != NULL) {
+        return;
+    }
+    if (!data_dir.empty() && !store_.isOpen()) {
+        const StorageStatus st = store_.open(data_dir, randomSource());
+        if (st != kStorageLoaded && st != kStorageCreated) {
+            CARPLAY_LOG_WARN(kTag, "prewarm: failed to open Lockdown pairing store in %s",
+                             data_dir.c_str());
+        }
+    }
+    if (store_.isOpen()) {
+        lockdown::LockdownPairRecord existing;
+        if (store_.anyCompleteRecord(existing) &&
+            default_crypto_.seedHostMaterial(existing.root_private_key_pem,
+                                             existing.root_certificate_pem,
+                                             existing.host_private_key_pem,
+                                             existing.host_certificate_pem)) {
+            existing.wipe();
+            CARPLAY_LOG_INFO(kTag,
+                             "Lockdown RSA-2048 host pairing keys seeded from stored record "
+                             "(%llu paired device(s))",
+                             static_cast<unsigned long long>(store_.size()));
+            return;
+        }
+        existing.wipe();
+    }
+    // Empty store (brand-new vehicle): pre-generate Root/Host RSA-2048 keys in the background
+    // while waiting for a phone so first-time Pair does not stall the reactor for 3-8 seconds.
+    if (default_crypto_.isAvailable()) {
+        default_crypto_.prewarmHostMaterialAsync(static_cast<int64_t>(std::time(NULL)));
+    }
+}
+
 bool WiredUsbmuxSession::start(Reactor& reactor,
                                const WiredUsbmuxConfig& config,
                                WiredUsbmuxListener* listener) {
@@ -179,6 +213,15 @@ bool WiredUsbmuxSession::start(Reactor& reactor,
         if (st != kStorageLoaded && st != kStorageCreated) {
             CARPLAY_LOG_WARN(kTag, "failed to open Lockdown pairing store in %s; using ephemeral identity",
                              config_.data_dir.c_str());
+        } else if (crypto_override_ == NULL && !default_crypto_.hasCachedHostMaterial()) {
+            lockdown::LockdownPairRecord existing;
+            if (store_.anyCompleteRecord(existing)) {
+                default_crypto_.seedHostMaterial(existing.root_private_key_pem,
+                                                 existing.root_certificate_pem,
+                                                 existing.host_private_key_pem,
+                                                 existing.host_certificate_pem);
+                existing.wipe();
+            }
         }
     }
     if (!store_.isOpen()) {
@@ -795,6 +838,7 @@ void WiredUsbmuxSession::sendPair() {
         const std::string& host_id = store_.isOpen() ? store_.hostId() : fallback_host_id_;
         const std::string& buid = store_.isOpen() ? store_.systemBuid() : fallback_system_buid_;
         const int64_t now_epoch = static_cast<int64_t>(std::time(NULL));
+        const int64_t t0_ms = monotonicMillis();
         std::string err;
         if (!cryptoProvider().generatePairRecord(device_pub_pem_,
                                                  wifi_mac_,
@@ -807,6 +851,9 @@ void WiredUsbmuxSession::sendPair() {
             failSession("failed to generate Lockdown pairing certificates: " + err);
             return;
         }
+        const int64_t elapsed_ms = monotonicMillis() - t0_ms;
+        CARPLAY_LOG_INFO(kTag, "prepared Lockdown PairRecord for %s in %lld ms",
+                         device_id_.c_str(), static_cast<long long>(elapsed_ms));
         have_pending_pair_record_ = true;
     }
 
@@ -852,6 +899,9 @@ void WiredUsbmuxSession::beginLockdownTlsOrStartService() {
     if (!lockdown_tls_enabled_) {
         sendStartService();
         return;
+    }
+    if (crypto_override_ == NULL) {
+        default_crypto_.waitForPrewarm();
     }
     lockdown_tls_.reset(createTlsSession());
     std::string err;

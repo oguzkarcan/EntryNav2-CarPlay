@@ -487,6 +487,22 @@ void KombiMostHud::onMessage(const VmostMsgView& m) {
         consecutive_timeouts_ = 0U;
 
         if (m.op == kMostOpErrorAck || m.op == kMostOpError) {
+            char hex[64];
+            size_t pos = 0U;
+            const size_t n = (m.data != NULL) ? (m.len < 16U ? m.len : 16U) : 0U;
+            for (size_t i = 0U; i < n && pos + 3U < sizeof(hex); ++i) {
+                pos += static_cast<size_t>(snprintf(hex + pos, sizeof(hex) - pos,
+                                                    "%s%02x", i == 0U ? "" : " ",
+                                                    static_cast<unsigned>(m.data[i])));
+            }
+            hex[pos] = '\0';
+            CARPLAY_LOG_WARN("kombi",
+                             "HUD_Terminal error: addr=0x%04x fkt=0x%03x op=0x%x len=%u data=[%s]",
+                             static_cast<unsigned>(m.addr),
+                             static_cast<unsigned>(m.fkt),
+                             static_cast<unsigned>(m.op),
+                             static_cast<unsigned>(m.len),
+                             hex);
             stopWithReason("cluster refused HUD_Terminal call");
             return;
         }
@@ -494,6 +510,10 @@ void KombiMostHud::onMessage(const VmostMsgView& m) {
             uint16_t field = 0U;
             MostHudFieldSize sz;
             if (parseMostHudFieldSize(m.data, m.len, field, sz) && field >= 1U && field <= 6U) {
+                CARPLAY_LOG_INFO("kombi", "HUD_Terminal field %u size %ux%u",
+                                 static_cast<unsigned>(field),
+                                 static_cast<unsigned>(sz.w),
+                                 static_cast<unsigned>(sz.h));
                 sizes_[field - 1U] = sz;
                 sizes_received_[field - 1U] = true;
                 bool all_in = true;

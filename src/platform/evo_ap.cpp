@@ -14,6 +14,7 @@
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/hostapd_ctrl.hpp"
 #include "carplay/platform/log.hpp"
+#include "carplay/platform/service_contract.hpp"
 #include "carplay/platform/vmost_client.hpp"
 #include "carplay/platform/wifi_ap.hpp"
 #include "carplay/platform/wifi_link.hpp"
@@ -378,8 +379,17 @@ bool EvoAccessPointReader::readAccessPoint(const NativeWlanPaths& paths,
         }
     }
 
-    const UapsdWithdrawResult uapsd = withdrawNativeApUapsd(paths, uapsd_reloaded_sock_);
-    CARPLAY_LOG_INFO("wlan", "native AP U-APSD check: %s", uapsdWithdrawResultName(uapsd));
+    const int ht_stations = countNativeApHtStations(paths.interface_name);
+    const bool force_ht_rebuild = (ht_stations > 0);
+    if (force_ht_rebuild) {
+        CARPLAY_LOG_WARN("wlan",
+                         "native AP has %d station(s) on 802.11n; forcing beacon rebuild",
+                         ht_stations);
+    }
+    const UapsdWithdrawResult uapsd =
+        withdrawNativeApUapsd(paths, uapsd_reloaded_sock_, force_ht_rebuild);
+    CARPLAY_LOG_INFO("wlan", "native AP U-APSD/802.11n check: %s (ht_stations=%d)",
+                     uapsdWithdrawResultName(uapsd), ht_stations);
 
     out = ap;
     return true;
@@ -425,16 +435,33 @@ HostapdSocketId statHostapdCtrlSocket(const NativeWlanPaths& paths) {
 }  // namespace
 
 UapsdWithdrawResult withdrawNativeApUapsd(const NativeWlanPaths& paths,
-                                          HostapdSocketId& reloaded_sock_in_out) {
+                                          HostapdSocketId& reloaded_sock_in_out,
+                                          bool force_rebuild) {
     const HostapdSocketId cur = statHostapdCtrlSocket(paths);
-    const bool already_done = cur.equals(reloaded_sock_in_out);
+    if (!reloaded_sock_in_out.valid) {
+        std::vector<uint8_t> raw;
+        if (readFileBounded(contract::kApRebuiltFile, 128U, raw) == kFileReadOk) {
+            HostapdSocketId persisted;
+            if (parseHostapdSocketId(std::string(raw.begin(), raw.end()), persisted)) {
+                reloaded_sock_in_out = persisted;
+            }
+        }
+    }
+    const bool already_done = !force_rebuild && cur.equals(reloaded_sock_in_out);
     HostapdCliInvoker invoker;
     invoker.paths = &paths;
-    const UapsdWithdrawResult res = withdrawHostapdUapsd(invoker, already_done);
-    if (res == kUapsdWithdrawnAndReloaded && cur.valid) {
+    const UapsdWithdrawResult res = withdrawHostapdUapsd(invoker, already_done, cur.valid);
+    if (cur.valid && (res == kUapsdWithdrawnAndReloaded || res == kUapsdRejoined)) {
         reloaded_sock_in_out = cur;
+        const std::string txt = formatHostapdSocketId(cur);
+        writeFileAtomic(contract::kApRebuiltFile,
+                        reinterpret_cast<const uint8_t*>(txt.data()), txt.size());
     }
     return res;
+}
+
+int countNativeApHtStations(const std::string& interface_name) {
+    return countHtStations("/sys/kernel/debug/ieee80211", interface_name);
 }
 
 bool EvoAccessPointReader::readFrequencyMhz(const std::string& interface_name,

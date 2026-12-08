@@ -442,7 +442,7 @@ struct SessionConfig {
     SessionConfig()
         : control_mode(kTransportControlManual),
           retry_identification_on_unsupported_messages(true),
-          wired_available_current_ma(2400U),
+          wired_available_current_ma(1000U),
           has_wifi_config(false),
           has_start_session(false),
           detect_timeout_ms(5000U),
@@ -451,7 +451,7 @@ struct SessionConfig {
           authentication_timeout_ms(10000U) {}
 
     static SessionConfig wiredUsb(const IdentificationConfig& ident,
-                                  uint16_t available_current_ma = 2400U,
+                                  uint16_t available_current_ma = 1000U,
                                   const StartSessionConfig* start_session_cfg = NULL);
 
     static SessionConfig wirelessBluetooth(const IdentificationConfig& ident,

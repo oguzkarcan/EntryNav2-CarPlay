@@ -139,6 +139,9 @@ bool UsbCarPlayBridge::start(Reactor& reactor, UsbCarPlayBridgeListener* listene
         setState(kBridgeStopped);
         return false;
     }
+    if (!config_.lockdown_data_dir.empty()) {
+        usbmux_session_.prewarm(config_.lockdown_data_dir);
+    }
     return true;
 }
 

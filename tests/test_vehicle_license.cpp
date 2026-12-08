@@ -357,6 +357,38 @@ TEST_CASE(readFileBoundedHandlesLinuxSysfsPseudoFiles) {
 #endif
 }
 
+TEST_CASE(readVehicleHardwareFingerprintFallsBackToIcec0AndVbr0) {
+#ifndef _WIN32
+    const std::string tmp = makeTempDir("lic_icec0_");
+    REQUIRE(!tmp.empty());
+    const std::string sysfs = tmp + "/sysfs_icec0";
+    mkdirP(sysfs + "/sys/block/mmcblk0/device");
+    mkdirP(sysfs + "/sys/class/net/lo");
+    mkdirP(sysfs + "/sys/class/net/icec0");
+    mkdirP(sysfs + "/sys/class/net/vbr0");
+    const std::string cid = "11010030303847333004fb9c18a6c563\n";
+    const std::string lo_mac = "00:00:00:00:00:00\n";
+    const std::string icec_mac = "b8:24:10:2e:f9:c6\n";
+    REQUIRE(plat::writeFileAtomic(sysfs + "/sys/block/mmcblk0/device/cid",
+                                  reinterpret_cast<const uint8_t*>(cid.data()), cid.size()));
+    REQUIRE(plat::writeFileAtomic(sysfs + "/sys/class/net/lo/address",
+                                  reinterpret_cast<const uint8_t*>(lo_mac.data()), lo_mac.size()));
+    REQUIRE(plat::writeFileAtomic(sysfs + "/sys/class/net/icec0/address",
+                                  reinterpret_cast<const uint8_t*>(icec_mac.data()), icec_mac.size()));
+    REQUIRE(plat::writeFileAtomic(sysfs + "/sys/class/net/vbr0/address",
+                                  reinterpret_cast<const uint8_t*>(icec_mac.data()), icec_mac.size()));
+
+    plat::VehicleHardwareFingerprint fp;
+    std::string err;
+    REQUIRE(plat::readVehicleHardwareFingerprint(sysfs, fp, err));
+    CHECK_EQ(fp.mmc_id, "11010030303847333004fb9c18a6c563");
+    CHECK_EQ(fp.eth_mac, "b8:24:10:2e:f9:c6");
+    CHECK_EQ(fp.hwid_hex.size(), static_cast<size_t>(64U));
+
+    removeTempDir(tmp);
+#endif
+}
+
 int main() {
     return test_support::runAll("test_vehicle_license");
 }

@@ -30,7 +30,7 @@ def read_project_version():
         v = vfile.read_text(encoding="utf-8").strip()
         if v:
             return v
-    return "0.1.0-beta.1"
+    return "0.2.5"
 
 
 VERSION = read_project_version()

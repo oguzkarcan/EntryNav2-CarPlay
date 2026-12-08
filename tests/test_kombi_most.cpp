@@ -219,6 +219,80 @@ TEST_CASE(kombiMostStateMachineDrawsAndYieldsToBmwNav) {
     CHECK(!port.unshadowed.empty());
 }
 
+TEST_CASE(kombiMostPausesOnClusterErrorAck) {
+    plat::KombiMostConfig cfg;
+    cfg.enabled = true;
+    cfg.off_file = "/tmp/nonexistent-kombi-off-test-file";
+    cfg.marker_file = "/tmp/test-kombi-most-err-marker";
+    cfg.ethernet_kombi_ip = "";
+    plat::KombiMostHud hud(cfg);
+    MockVmostPort port;
+
+    // Also verify wired iAP2 direct Frame path (0x5202 + 0x5201 -> 0x5203).
+    iap2::RouteGuidanceTracker tracker;
+    iap2::ParameterList mp;
+    mp.addU16(1U, 1U);
+    mp.addU8(3U, 2U);  // RightTurn
+    mp.addString(4U, "Bagdat Cd");
+    iap2::Frame mf;
+    REQUIRE(iap2::Frame::build(iap2::msg::kRouteGuidanceManeuverUpdate, mp, mf));
+    CHECK(tracker.feedFrame(mf));
+
+    iap2::ParameterList gp;
+    gp.addU8(1U, 1U);  // Route guidance active
+    gp.addString(8U, "200");
+    gp.addU8(9U, 2U);  // meters
+    gp.addU16(15U, 1U);
+    iap2::Frame gf;
+    REQUIRE(iap2::Frame::build(iap2::msg::kRouteGuidanceUpdate, gp, gf));
+    CHECK(tracker.feedFrame(gf));
+    CHECK(tracker.active());
+    CHECK_EQ(static_cast<int>(iap2::kKombiDirRight), static_cast<int>(tracker.snapshot().direction));
+    CHECK_EQ(std::string("200"), tracker.snapshot().distance);
+    CHECK_EQ(std::string("m"), tracker.snapshot().unit);
+    CHECK_EQ(std::string("Bagdat Cd"), tracker.snapshot().street);
+
+    hud.updateGuidance(tracker.snapshot());
+
+    hud.tick(1000U, port);
+    CHECK_EQ(static_cast<int>(plat::KombiMostHud::kPhaseLookup), static_cast<int>(hud.phase()));
+
+    const uint8_t reg_payload[] = {0x01U, 0x01U, 0x82U, 0x00U};
+    plat::VmostMsgView reg_msg;
+    reg_msg.fblock = plat::kMostRegistryFblock;
+    reg_msg.inst = plat::kMostRegistryInst;
+    reg_msg.fkt = plat::kMostRegistryFkt;
+    reg_msg.op = plat::kMostOpStatus;
+    reg_msg.data = reg_payload;
+    reg_msg.len = sizeof(reg_payload);
+    hud.onMessage(reg_msg);
+    CHECK_EQ(static_cast<int>(plat::KombiMostHud::kPhaseSizing), static_cast<int>(hud.phase()));
+
+    // Flush the first size query, then return an ErrorAck from 0x0101.
+    hud.tick(1050U, port);
+    const uint8_t err_payload[] = {0x00U, 0x01U, 0x07U};
+    plat::VmostMsgView err_msg;
+    err_msg.addr = 0x0101U;
+    err_msg.fblock = plat::kMostHudFblock;
+    err_msg.inst = plat::kMostHudInst;
+    err_msg.fkt = plat::kMostHudSize;
+    err_msg.op = plat::kMostOpErrorAck;
+    err_msg.data = err_payload;
+    err_msg.len = sizeof(err_payload);
+    hud.onMessage(err_msg);
+    CHECK_EQ(static_cast<int>(plat::KombiMostHud::kPhaseStopped), static_cast<int>(hud.phase()));
+
+    // StopRouteGuidanceUpdates (0x5203) clears tracker; session end resets HUD to idle.
+    iap2::Frame sf;
+    sf.message_id = iap2::msg::kStopRouteGuidanceUpdates;
+    CHECK(tracker.feedFrame(sf));
+    CHECK(!tracker.active());
+
+    hud.onSessionEnded();
+    hud.tick(1100U, port);
+    CHECK_EQ(static_cast<int>(plat::KombiMostHud::kPhaseIdle), static_cast<int>(hud.phase()));
+}
+
 int main() {
     return test_support::runAll("test_kombi_most");
 }
