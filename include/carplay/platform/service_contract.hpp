@@ -17,7 +17,7 @@ namespace platform {
 namespace contract {
 
 // ---- Project version (kept in sync with VERSION and hmiapp/make_db.py) ----
-static const char* const kVersion = "0.2.8";
+static const char* const kVersion = "0.2.9";
 
 // ---- System partition binaries & plugin directory (/opt) ----
 static const char* const kSupervisor = "/opt/carplay/carplay-supervisor";

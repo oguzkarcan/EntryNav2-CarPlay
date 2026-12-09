@@ -30,7 +30,7 @@ def read_project_version():
         v = vfile.read_text(encoding="utf-8").strip()
         if v:
             return v
-    return "0.2.8"
+    return "0.2.9"
 
 
 VERSION = read_project_version()
@@ -73,6 +73,7 @@ TEXTS = {
     23: "MENU: iDrive  OPTION: this menu",
     24: "USB: plug iPhone data cable in",
     25: "EntryNav2-CarPlay " + VERSION,
+    26: "github.com/oguzkarcan",
     28: "Tap Trust on your iPhone",
     29: "Help - " + VERSION,
     30: " ",

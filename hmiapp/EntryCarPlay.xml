@@ -75,6 +75,9 @@
       <textIdModel id="85" textId="25">
         <synonyms/>
       </textIdModel>
+      <textIdModel id="86" textId="26">
+        <synonyms/>
+      </textIdModel>
       <raIntModel id="40" modelType="NativeStateID" value="1"/>
     </models>
     <events>
@@ -98,8 +101,9 @@
           <button action="25" id="65" model="36" text="Help"/>
         </components>
       </hmiState>
-      <hmiState id="12" parentId="10" text="Help - 0.2.8" textModel="30">
+      <hmiState id="12" parentId="10" text="Help - 0.2.9" textModel="30">
         <components>
+          <label id="98" model="86"/>
           <label id="90" model="80"/>
           <label id="91" model="81"/>
           <label id="92" model="82"/>
