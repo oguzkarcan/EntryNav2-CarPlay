@@ -17,7 +17,7 @@ namespace platform {
 namespace contract {
 
 // ---- Project version (kept in sync with VERSION and hmiapp/make_db.py) ----
-static const char* const kVersion = "0.2.9";
+static const char* const kVersion = "0.2.10";
 
 // ---- System partition binaries & plugin directory (/opt) ----
 static const char* const kSupervisor = "/opt/carplay/carplay-supervisor";
@@ -38,6 +38,7 @@ static const char* const kEntryDirect = "/var/local/data/CarPlay/entry-direct";
 static const char* const kMaintenance = "/var/local/data/CarPlay/maintenance";
 static const char* const kKeepLogs = "/var/local/data/CarPlay/keep_logs";
 static const char* const kKombiOff = "/var/local/data/CarPlay/kombi-off";
+static const char* const kHomeBarEnable = "/var/local/data/CarPlay/enable-home-bar";
 static const char* const kUsb = "/var/local/data/CarPlay/usb";
 static const char* const kVehicle = "/var/local/data/CarPlay/vehicle";
 static const char* const kAppLog = "/var/local/data/CarPlay/app.log";

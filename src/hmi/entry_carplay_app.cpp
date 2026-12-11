@@ -1568,11 +1568,14 @@ void writeVehicleCodingFiles() {
            sw.speed_lock_coded);
 
     // 6. ID6L Home Screen red "Apple CarPlay" bar (runs only on HmiMain3D main thread).
-    //    When ID6L (0x5383) is active and factory CarPlay (0x9c66) is NOT coded/running,
-    //    verifies exact concrete vtable overrides and ARMv7 ABI from HmiMain3D before
-    //    registering our own Main Menu entry 0x2535 (vtable-cloned CHmiCarPlayMainMenuEntry
-    //    redirecting execute() to EntryCarPlay) and enabling CarPlayVisible + UIObject(10).
-    {
+    //    Experimental — disabled by default due to a known HmiMain3D crash; opt in via
+    //    /var/local/data/CarPlay/enable-home-bar. When enabled on ID6L (0x5383) without
+    //    factory CarPlay (0x9c66), verifies exact concrete vtable overrides and ARMv7 ABI
+    //    before registering Main Menu entry 0x2535 and enabling CarPlayVisible + UIObject(10).
+    if (!pathExists(std::string(g_data_dir) + "/enable-home-bar")) {
+        appLog("home-carplay-bar: disabled by default (create %s/enable-home-bar to opt in)",
+               g_data_dir);
+    } else {
         const int coded_id6l = is_set(srv, 0x5383U) ? 1 : 0;
         const int coded_cp = is_set(srv, 0x9c66U) ? 1 : 0;
         int has_cp_svc = -1;

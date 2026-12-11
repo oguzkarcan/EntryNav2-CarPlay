@@ -1,12 +1,11 @@
 # EntryNav2-CarPlay
 
-C++11 (`-std=gnu++0x`, GCC 4.7 compatible) Apple CarPlay receiver core and platform daemon targeting BMW `HU_ENTRYNAV2` (EntryEVO / OMAP5 / Linux 3.12), supporting **both Wired USB (iAP2 over USB + CDC-NCM TAP IPv6)** and **Wireless (Bluetooth ALPS SPP iAP2 + Wi-Fi AP/mDNS)** transports.
+**Apple CarPlay, over USB or wireless, for BMW iDrive on the EntryNav2 (`HU_ENTRYNAV2` / EntryEvo) head unit.**
+
+Runs natively on the head unit as an iDrive Media menu app — no external MMI box, no extra screen, and clean side-by-side coexistence with OEM BMW Bluetooth audio and [`EntryNav2-Android-Auto`](https://github.com/Jiraiya43/EntryNav2-Android-Auto).
 
 > [!NOTE]
-> **Noncommercial Use Only:** This project is licensed under the **PolyForm Noncommercial License 1.0.0** ([LICENSE](LICENSE)) — free for personal and noncommercial use; commercial use and resale are prohibited.
-
-> [!NOTE]
-> **Current Version (`v0.2.9`):** Live wired CarPlay video, iDrive ZBE3 controller & hard keys (including short-press steering wheel voice key for Siri), shared MFi I2C coprocessor auth (with `DDPServer` and BMW Bluetooth audio uninterrupted), Volume Pill overlay, reverse/PDC exit & recovery, OEM BMW return icon, ID6L Home Screen CarPlay bar while iPhone is connected, vehicle coding auto-detection, persistent logs & USB export, signed USB updates, and clean `EntryNav2-Android-Auto` coexistence are verified on a real `2017 BMW F20 HU_ENTRYNAV2` head unit (`/etc/version` `202402191339`) with zero resets and zero CoreDumps.
+> **Noncommercial Use Only:** Licensed under the **PolyForm Noncommercial License 1.0.0** ([LICENSE](LICENSE)) — free for personal and noncommercial use; commercial use and resale are prohibited.
 
 ## Screenshots
 
@@ -16,17 +15,16 @@ C++11 (`-std=gnu++0x`, GCC 4.7 compatible) Apple CarPlay receiver core and platf
 | :---: | :---: |
 | ![iDrive Media Menu with Android Auto and Apple CarPlay](docs/images/idrive-media-coexistence.jpg) | ![EntryCarPlay iDrive Menu](docs/images/idrive-carplay-menu.jpg) |
 
-## Status
+## Features & Status
 
-- **Latest Stable Release:** [`v0.1.0-beta.2`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.1.0-beta.2) *(recommended)*
-- **Latest Pre-release:** [`v0.2.9`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.2.9) *(experimental — includes ID6L Home Screen CarPlay bar, which has a known crash issue)*
+- **Latest Stable Release:** [`v0.2.10`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.2.10) *(recommended — includes all `v0.2.x` improvements with the experimental ID6L Home Screen CarPlay bar disabled by default; opt in via `/var/local/data/CarPlay/enable-home-bar`)*
+- **Previous Releases:** Experimental pre-releases [`v0.2.5`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.2.5) – [`v0.2.9`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.2.9) (ID6L Home Screen CarPlay bar enabled by default; known `HmiMain3D` crash issue) and [`v0.1.0-beta.2`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.1.0-beta.2).
 - **Verified on real hardware (`2017 BMW F20 HU_ENTRYNAV2`, `/etc/version` `202402191339`):**
-  - End-to-end wired USB CarPlay sessions (`usbfs` + `carplay0` CDC-NCM TAP IPv6 + shared `/dev/i2c-0` MFi auth, `ddp_handoff=0`, `audio_output=bluetooth` keeping `DDPServer` and BMW Bluetooth speaker audio uninterrupted, 0 resets, 0 CoreDumps).
-  - Full `HmiMain3D` `EntryCarPlay` plugin (`entryButtonFocusID="32753"`): CarPlay C+Play icon, animated circular arc connecting spinner, active Stop menu, Keep logs / Copy logs to USB stick / Update from USB stick, 6-line Help screen, USB mode checkbox, and side-by-side coexistence with `EntryAad` (`32752`).
-  - Automatic vehicle coding detection (`IHmiVariantServer`, never reads VIN): F-series 5-key ZBE3 vs G-series controller mapping, BMW/MINI brand + MINI round-bezel margin, LHD/RHD, and `BAUREIHE` vehicle series.
-  - Hardware H.264 video (`libxsvideo.so.4` + `omapdrm` dma-buf + LayerManager), Wayland/IVI Volume Pill overlay (`0x7ec00002`), reverse/PDC exit & recovery, and driving-mode popup detection.
-- **Additional features (host + ARMv7 QEMU verified; vehicle verification ongoing):**
-  - Wireless CarPlay (ALPS SPP + `wland` AP U-APSD withdrawal + 25 ms wireless video frame pacing) and F-series 6WA/KOMBI MOST `HUD_Terminal` turn-by-turn navigation arrows. See [docs/CAR_VISIT.md](docs/CAR_VISIT.md) and [docs/VEHICLE_FACTS.md](docs/VEHICLE_FACTS.md).
+  - **Wired USB CarPlay:** Full live video (`libxsvideo.so.4` + `omapdrm` dma-buf + LayerManager), iDrive ZBE3 controller & hard keys (short-press steering wheel voice key for Siri), iDrive touchscreen switch, shared `/dev/i2c-0` MFi auth keeping `DDPServer` and BMW Bluetooth audio uninterrupted, zero resets and zero CoreDumps.
+  - **Native iDrive Integration:** `HmiMain3D` `EntryCarPlay` plugin (`entryButtonFocusID="32753"`) with CarPlay C+Play icon, animated circular arc connecting spinner, active Stop menu, Wayland/IVI Volume Pill overlay, reverse/PDC exit & recovery, OEM BMW return icon, Keep logs / Copy logs to USB stick / Update from USB stick, and side-by-side coexistence with `EntryAad` (`32752`).
+  - **Automatic Vehicle Detection (never reads VIN):** Detects F-series 5-key ZBE3 vs G-series controller mapping, BMW/MINI brand (+ MINI round-bezel margin), LHD/RHD, and `BAUREIHE` vehicle series via `IHmiVariantServer`.
+- **Additional features (host + ARMv7 verified; ongoing vehicle testing):**
+  - **Wireless CarPlay** (Bluetooth ALPS SPP + `wland` AP U-APSD withdrawal + 25 ms wireless video frame pacing) and **F-series 6WA/KOMBI MOST** `HUD_Terminal` turn-by-turn navigation arrows. See [docs/CAR_VISIT.md](docs/CAR_VISIT.md) and [docs/VEHICLE_FACTS.md](docs/VEHICLE_FACTS.md).
 
 ## Requirements
 

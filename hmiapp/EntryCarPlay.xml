@@ -101,7 +101,7 @@
           <button action="25" id="65" model="36" text="Help"/>
         </components>
       </hmiState>
-      <hmiState id="12" parentId="10" text="Help - 0.2.9" textModel="30">
+      <hmiState id="12" parentId="10" text="Help - 0.2.10" textModel="30">
         <components>
           <label id="98" model="86"/>
           <label id="90" model="80"/>
