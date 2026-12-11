@@ -2,7 +2,7 @@
 
 How to build and test EntryNav2-CarPlay on a PC, how CI checks the real target compiler generation, and how to build for the car (`HU_ENTRYNAV2`, Linux 3.12 ARMv7 Cortex-A15 `neon`/`vfpv4` hard-float, eglibc 2.15, `libstdc++.so.6.0.17` = GCC 4.7 ABI).
 
-All code must stay **GCC 4.7.2 `-std=gnu++0x`** compatible and warning-clean with `-Wall -Wextra -Werror` (see `CLAUDE.md` §3).
+All code must stay **GCC 4.7.2 `-std=gnu++0x`** compatible and warning-clean with `-Wall -Wextra -Werror`.
 
 ## 1. Windows host tests (w64devkit)
 
@@ -11,7 +11,7 @@ No system-wide compiler is needed; the portable toolchain lives in `..\EntryNav2
 ```powershell
 .\scripts\test_host.cmd                      # clean, build, run every test binary, clean
 # or by hand:
-$tools = "C:\Users\Acer\Documents\EntryNav2-CarPlay-Assets\tools"
+$tools = "..\EntryNav2-CarPlay-Assets\tools"
 $env:PATH = "$tools\w64devkit\bin;$tools\mingit\cmd;" + $env:PATH
 make clean; make test-host BIN_EXT=.exe
 ```
@@ -72,18 +72,14 @@ The CI `DT_NEEDED` check enforces this for every ARM binary.
 
 ## 5. Building for the car (local, needs Linux)
 
-The car's system libraries (the "sysroot") are proprietary BMW / supplier software. A copy exists only on the development PC:
-
-```text
-C:\Users\Acer\Documents\EntryNav2-CarPlay-Assets\sysroot\entrynav2-sysroot-202402191339.tar.gz
-```
+The car's system libraries (the "sysroot") are proprietary BMW / supplier software and must stay local outside the repository (for example, `../EntryNav2-CarPlay-Assets/sysroot/entrynav2-sysroot.tar.gz`).
 
 Thanks to the dlopen policy, the sysroot is **not needed to build**. It is only useful to run binaries against the car's real libc / libstdc++ (and later the vehicle libraries) under QEMU before going to the car.
 
 1. Extract the tarball **on a Linux filesystem** (WSL ext4 home, a Linux box), **never on NTFS** (`/mnt/c/...`): the sysroot is full of symlinks that NTFS / Windows tools break silently. Keep it outside the repository:
    ```sh
    mkdir -p ~/entrynav2/sysroot
-   tar -xzf /mnt/c/Users/Acer/Documents/EntryNav2-CarPlay-Assets/sysroot/entrynav2-sysroot-202402191339.tar.gz -C ~/entrynav2/sysroot
+   tar -xzf /path/to/entrynav2-sysroot.tar.gz -C ~/entrynav2/sysroot
    ```
 2. Build with GCC 4.7 exactly as CI does, mounting the sysroot **read-only** if a step needs it:
    ```sh

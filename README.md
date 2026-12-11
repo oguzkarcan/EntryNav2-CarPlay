@@ -1,13 +1,16 @@
 # EntryNav2-CarPlay
 
-Open-source C++11 (`-std=gnu++0x`, GCC 4.7 compatible) Apple CarPlay receiver core and platform daemon targeting BMW `HU_ENTRYNAV2` (EntryEVO / OMAP5 / Linux 3.12), supporting **both Wired USB (iAP2 over USB + CDC-NCM TAP IPv6)** and **Wireless (Bluetooth ALPS SPP iAP2 + Wi-Fi AP/mDNS)** transports.
+C++11 (`-std=gnu++0x`, GCC 4.7 compatible) Apple CarPlay receiver core and platform daemon targeting BMW `HU_ENTRYNAV2` (EntryEVO / OMAP5 / Linux 3.12), supporting **both Wired USB (iAP2 over USB + CDC-NCM TAP IPv6)** and **Wireless (Bluetooth ALPS SPP iAP2 + Wi-Fi AP/mDNS)** transports.
 
 > [!NOTE]
-> **Beta Release (`v0.1.0-beta.1`):** Live wired CarPlay video, iDrive ZBE3 controller & hard keys, shared MFi I2C coprocessor auth (with `DDPServer` and BMW Bluetooth audio uninterrupted), Volume Pill overlay, reverse/PDC exit & recovery, OEM BMW return icon, vehicle coding auto-detection, persistent logs & USB export, signed USB updates, and clean `EntryNav2-Android-Auto` coexistence are verified on a real `2017 BMW F20 HU_ENTRYNAV2` head unit (`/etc/version` `202402191339`) with zero resets and zero CoreDumps.
+> **Noncommercial Use Only:** This project is licensed under the **PolyForm Noncommercial License 1.0.0** ([LICENSE](LICENSE)) — free for personal and noncommercial use; commercial use and resale are prohibited.
+
+> [!NOTE]
+> **Current Version (`v0.2.9`):** Live wired CarPlay video, iDrive ZBE3 controller & hard keys (including short-press steering wheel voice key for Siri), shared MFi I2C coprocessor auth (with `DDPServer` and BMW Bluetooth audio uninterrupted), Volume Pill overlay, reverse/PDC exit & recovery, OEM BMW return icon, ID6L Home Screen CarPlay bar while iPhone is connected, vehicle coding auto-detection, persistent logs & USB export, signed USB updates, and clean `EntryNav2-Android-Auto` coexistence are verified on a real `2017 BMW F20 HU_ENTRYNAV2` head unit (`/etc/version` `202402191339`) with zero resets and zero CoreDumps.
 
 ## Status
 
-- **Current Release:** [`v0.1.0-beta.1`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.1.0-beta.1) (Beta)
+- **Current Version:** `v0.2.9` (latest tagged GitHub release: [`v0.1.0-beta.1`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.1.0-beta.1))
 - **Verified on real hardware (`2017 BMW F20 HU_ENTRYNAV2`, `/etc/version` `202402191339`):**
   - End-to-end wired USB CarPlay sessions (`usbfs` + `carplay0` CDC-NCM TAP IPv6 + shared `/dev/i2c-0` MFi auth, `ddp_handoff=0`, `audio_output=bluetooth` keeping `DDPServer` and BMW Bluetooth speaker audio uninterrupted, 0 resets, 0 CoreDumps).
   - Full `HmiMain3D` `EntryCarPlay` plugin (`entryButtonFocusID="32753"`): CarPlay C+Play icon, animated circular arc connecting spinner, active Stop menu, Keep logs / Copy logs to USB stick / Update from USB stick, 6-line Help screen, USB mode checkbox, and side-by-side coexistence with `EntryAad` (`32752`).
@@ -223,11 +226,15 @@ make BUILD_DIR=build/arm-entrynav2 hmiapp-res install-layout
 
 ## Licensing & Third-Party Attributions
 
-- Repository source code is under the GNU General Public License v3.0 ([LICENSE](LICENSE)), with upstream-derived platform modules documented in [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md). Note the `PolyForm-Noncommercial-1.0.0` notice in [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) for the `EntryNav2-Android-Auto`-derived platform files.
-- **Monocypher 4.0.3** (`third_party/monocypher/`): Copyright (c) 2017–2020 Loup Vaillant, dual-licensed under **BSD-2-Clause OR CC0-1.0** ([third_party/monocypher/LICENCE.md](third_party/monocypher/LICENCE.md)).
+- This project is licensed under the **PolyForm Noncommercial License 1.0.0** ([LICENSE](LICENSE)) — personal and noncommercial use is permitted; commercial use, resale, or commercial distribution is prohibited.
+  > Required Notice: Copyright (c) 2026 Oğuz Karcan - EntryNav2-CarPlay
+- Upstream attributions, required notices, and third-party license details are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Monocypher 4.0.3** (`third_party/monocypher/`): Copyright (c) 2017–2023 Loup Vaillant, Michael Savage, Fabio Scotoni, dual-licensed under **BSD-2-Clause OR CC0-1.0** ([third_party/monocypher/LICENCE.md](third_party/monocypher/LICENCE.md)).
 - Vehicle constants and coexistence findings are tracked in [docs/VEHICLE_FACTS.md](docs/VEHICLE_FACTS.md) and [docs/COEXISTENCE.md](docs/COEXISTENCE.md).
 
 ## Acknowledgements
 
-- **DiPlay** (GPL-3.0) — protocol reference for iOS wired USBMUX v2, Apple Lockdown pairing/`StartService("com.apple.carkit.service")`, iAP2 link/control sessions, and AirPlay CarPlay bring-up.
-- **EntryNav2-Android-Auto** — reference for `HU_ENTRYNAV2` RHMI HMI integration, safe-mode deployment guards, and VMOST/ALPS/OMAP platform bindings.
+- **[EntryNav2-Android-Auto](https://github.com/Jiraiya43/EntryNav2-Android-Auto)** by **Jiraiya43** (`PolyForm-Noncommercial-1.0.0`) — huge thanks for the foundational `HU_ENTRYNAV2` research and platform integration reference: RHMI HMI plugin ABI, Wayland/IVI Volume Pill overlay, vehicle coding auto-detection, safe-mode deployment guards, 6WA/KOMBI MOST navigation integration, and VMOST/ALPS/OMAP platform bindings.
+  > Required Notice: Copyright (c) 2026 Jiraiya43 - EntryNav2 (EntryEvo) Android Auto
+- **[DiPlay](https://github.com/shihabal3amri/DiPlay)** (`GPL-3.0`) — protocol reference for iOS wired USBMUX v2, Apple Lockdown pairing/`StartService("com.apple.carkit.service")`, iAP2 link/control sessions, and AirPlay CarPlay bring-up.
+- **[Monocypher](https://monocypher.org/)** (`BSD-2-Clause OR CC0-1.0`) — Loup Vaillant, Michael Savage, and Fabio Scotoni for the clean, compact C cryptographic primitives used in the AirPlay/HAP stack.
