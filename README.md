@@ -10,7 +10,8 @@ C++11 (`-std=gnu++0x`, GCC 4.7 compatible) Apple CarPlay receiver core and platf
 
 ## Status
 
-- **Current Version:** `v0.2.9` (latest tagged GitHub release: [`v0.1.0-beta.1`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.1.0-beta.1))
+- **Latest Stable Release:** [`v0.1.0-beta.2`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.1.0-beta.2) *(recommended)*
+- **Latest Pre-release:** [`v0.2.9`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.2.9) *(experimental — includes ID6L Home Screen CarPlay bar, which has a known crash issue)*
 - **Verified on real hardware (`2017 BMW F20 HU_ENTRYNAV2`, `/etc/version` `202402191339`):**
   - End-to-end wired USB CarPlay sessions (`usbfs` + `carplay0` CDC-NCM TAP IPv6 + shared `/dev/i2c-0` MFi auth, `ddp_handoff=0`, `audio_output=bluetooth` keeping `DDPServer` and BMW Bluetooth speaker audio uninterrupted, 0 resets, 0 CoreDumps).
   - Full `HmiMain3D` `EntryCarPlay` plugin (`entryButtonFocusID="32753"`): CarPlay C+Play icon, animated circular arc connecting spinner, active Stop menu, Keep logs / Copy logs to USB stick / Update from USB stick, 6-line Help screen, USB mode checkbox, and side-by-side coexistence with `EntryAad` (`32752`).
