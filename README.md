@@ -1,246 +1,186 @@
-# EntryNav2-CarPlay
+<div align="center">
 
-**Apple CarPlay, over USB or wireless, for BMW iDrive on the EntryNav2 (`HU_ENTRYNAV2` / EntryEvo) head unit.**
+<img src="docs/images/carplay-live.jpg" alt="Apple CarPlay running natively on a BMW F20 EntryNav2 iDrive screen" width="90%">
 
-Runs natively on the head unit as an iDrive Media menu app — no external MMI box, no extra screen, and clean side-by-side coexistence with OEM BMW Bluetooth audio and [`EntryNav2-Android-Auto`](https://github.com/Jiraiya43/EntryNav2-Android-Auto).
+# EntryNav2 (EntryEvo) Apple CarPlay
 
-> [!NOTE]
-> **Noncommercial Use Only:** Licensed under the **PolyForm Noncommercial License 1.0.0** ([LICENSE](LICENSE)) — free for personal and noncommercial use; commercial use and resale are prohibited.
+**Apple CarPlay in BMW iDrive on the EntryNav2 (`HU_ENTRYNAV2`) head unit, over USB or wireless.**<br>
+No MMI box, no extra screen, and runs cleanly alongside OEM BMW Bluetooth audio and [`EntryNav2-Android-Auto`](https://github.com/Jiraiya43/EntryNav2-Android-Auto).
+
+[![CI](https://github.com/oguzkarcan/EntryNav2-CarPlay/actions/workflows/ci.yml/badge.svg)](https://github.com/oguzkarcan/EntryNav2-CarPlay/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/oguzkarcan/EntryNav2-CarPlay?sort=semver)](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases)
+[![Downloads](https://img.shields.io/github/downloads/oguzkarcan/EntryNav2-CarPlay/total?color=success)](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases)
+[![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)](LICENSE)
+
+[Quick start](#quick-start) · [Screenshots](#screenshots) · [Status](#status) · [Installation](#installation) · [Building](#building-from-source) · [Acknowledgements](#acknowledgements)
+
+</div>
+
+> [!WARNING]
+> This is experimental software that installs files on your car's head unit. It has been developed and verified on **one car** (`2017 BMW F20 HU_ENTRYNAV2`, software `202402191339`). Keep the car parked during installation and **never turn off ignition while `/` is mounted read-write**. Not affiliated with Apple Inc. or BMW AG.
+
+## Features
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**🔌 USB & Wireless CarPlay**<br>
+Wired USB CarPlay (iAP2 over USB + CDC-NCM TAP IPv6 + shared `/dev/i2c-0` MFi auth) is verified live with zero resets and zero CoreDumps. Wireless CarPlay (Bluetooth ALPS SPP + `wland` AP) is implemented and under vehicle testing.
+
+</td>
+<td width="50%" valign="top">
+
+**🎛️ Native BMW controls**<br>
+F-series 5-key ZBE3 and G-series controller mapping (auto-detected without reading VIN), hard keys, touchscreen switch, and steering wheel voice button (short press starts Siri while keeping long-press vehicle voice).
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**🚗 Lives alongside iDrive & Android Auto**<br>
+Launched from **Media → Apple CarPlay** (`HmiMain3D` plugin) with OEM BMW Bluetooth audio uninterrupted, Wayland/IVI Volume Pill overlay, reverse/PDC exit & recovery, OEM BMW return icon, and side-by-side coexistence with `EntryAad`.
+
+</td>
+<td valign="top">
+
+**🧭 6WA cluster guidance**<br>
+Decodes CarPlay iAP2 turn-by-turn navigation onto F-series 6WA/KOMBI MOST `HUD_Terminal` (host + ARMv7 verified; live driving verification ongoing).
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**🔄 USB logs & updates**<br>
+Bounded rotating logs (`Keep logs`), one-click `Copy logs to USB stick`, and Ed25519-signed `Update from USB stick` right from the iDrive menu.
+
+</td>
+<td valign="top">
+
+**↩️ Always reversible**<br>
+`install.sh` backs up touched files byte-for-byte into `/var/local/data/CarPlay/.install-backup/` with a persistent `uninstall.sh`, safe-mode defaults, kill switch, and crash-loop guard.
+
+</td>
+</tr>
+</table>
 
 ## Screenshots
 
-![Live Apple CarPlay on BMW F20 HU_ENTRYNAV2](docs/images/carplay-live.jpg)
-
-| iDrive Media Menu (`EntryAad` + `EntryCarPlay` Coexistence) | `EntryCarPlay` Plugin Menu |
+| iDrive Media Menu (`EntryAad` + `EntryCarPlay` Coexistence) | `EntryCarPlay` Menu |
 | :---: | :---: |
 | ![iDrive Media Menu with Android Auto and Apple CarPlay](docs/images/idrive-media-coexistence.jpg) | ![EntryCarPlay iDrive Menu](docs/images/idrive-carplay-menu.jpg) |
 
-## Features & Status
+## Quick start
 
-- **Latest Stable Release:** [`v0.2.10`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.2.10) *(recommended — includes all `v0.2.x` improvements with the experimental ID6L Home Screen CarPlay bar disabled by default; opt in via `/var/local/data/CarPlay/enable-home-bar`)*
-- **Previous Releases:** Experimental pre-releases [`v0.2.5`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.2.5) – [`v0.2.9`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.2.9) (ID6L Home Screen CarPlay bar enabled by default; known `HmiMain3D` crash issue) and [`v0.1.0-beta.2`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.1.0-beta.2).
-- **Verified on real hardware (`2017 BMW F20 HU_ENTRYNAV2`, `/etc/version` `202402191339`):**
-  - **Wired USB CarPlay:** Full live video (`libxsvideo.so.4` + `omapdrm` dma-buf + LayerManager), iDrive ZBE3 controller & hard keys (short-press steering wheel voice key for Siri), iDrive touchscreen switch, shared `/dev/i2c-0` MFi auth keeping `DDPServer` and BMW Bluetooth audio uninterrupted, zero resets and zero CoreDumps.
-  - **Native iDrive Integration:** `HmiMain3D` `EntryCarPlay` plugin (`entryButtonFocusID="32753"`) with CarPlay C+Play icon, animated circular arc connecting spinner, active Stop menu, Wayland/IVI Volume Pill overlay, reverse/PDC exit & recovery, OEM BMW return icon, Keep logs / Copy logs to USB stick / Update from USB stick, and side-by-side coexistence with `EntryAad` (`32752`).
-  - **Automatic Vehicle Detection (never reads VIN):** Detects F-series 5-key ZBE3 vs G-series controller mapping, BMW/MINI brand (+ MINI round-bezel margin), LHD/RHD, and `BAUREIHE` vehicle series via `IHmiVariantServer`.
-- **Additional features (host + ARMv7 verified; ongoing vehicle testing):**
-  - **Wireless CarPlay** (Bluetooth ALPS SPP + `wland` AP U-APSD withdrawal + 25 ms wireless video frame pacing) and **F-series 6WA/KOMBI MOST** `HUD_Terminal` turn-by-turn navigation arrows. See [docs/CAR_VISIT.md](docs/CAR_VISIT.md) and [docs/VEHICLE_FACTS.md](docs/VEHICLE_FACTS.md).
+1. **Requirements:** BMW `HU_ENTRYNAV2` (EntryEvo), ENET cable (`root@169.254.1.0` SSH access), and a certified Lightning or USB-C **data** cable for wired CarPlay.
+2. **Download** the latest release archive (`entrynav2-carplay-v0.2.10-armhf.tar.gz`) from [Releases](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/latest).
+3. **Check & install once over SSH** (`--compat` → `--dry-run` → `--mode safe` → `systemctl reboot`); see [Installation](#installation) below and [docs/CAR_VISIT.md](docs/CAR_VISIT.md).
+4. **Enable wired or wireless** in `/var/local/data/CarPlay/carplay.conf` (or toggle *USB cable instead of wireless* in the iDrive menu).
+5. **Start:** In iDrive, open **Media → Apple CarPlay → Start Apple CarPlay**.
 
-## Requirements
+## Status
 
-- **Head Unit:** BMW `HU_ENTRYNAV2` (EntryEVO, ARMv7 hard-float, Linux 3.12, eglibc 2.15).
-- **Connection:** ENET (OBD-to-Ethernet) cable connected to a laptop; head unit default IP is `169.254.1.0` with `root` SSH/SCP access.
-- **For Wired USB Testing:** Certified Lightning or USB-C **data** cable (not charge-only) and iPhone plugged into the center-console/armrest USB port.
-- **Vehicle Safety:** Keep the vehicle parked with ignition ON (or engine idling / battery charger attached). **Never turn off ignition while `/` is mounted read-write (`rw`).**
+| | |
+|---|---|
+| **Latest stable release** | [`v0.2.10`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.2.10) — includes all `v0.2.x` improvements with the experimental ID6L Home Screen CarPlay bar disabled by default |
+| **Experimental pre-releases** | [`v0.2.5`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.2.5) – [`v0.2.9`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.2.9) — ID6L Home Screen CarPlay bar enabled by default (known `HmiMain3D` crash; in `v0.2.10` opt-in via `/var/local/data/CarPlay/enable-home-bar`) |
+| **Reference car** | `2017 BMW F20 HU_ENTRYNAV2` (`/etc/version` `202402191339`) — wired CarPlay, ZBE3, Volume Pill, PDC recovery, coding auto-detect, and `EntryAad` coexistence verified with 0 resets / 0 CoreDumps |
+| **Known limitation** | If `ddp_handoff=1` is used, a full `systemctl reboot` (~3 min) is required to restore native `DDPServer` / BMW Bluetooth audio ([docs/COEXISTENCE.md](docs/COEXISTENCE.md)). Default `ddp_handoff=0` keeps Bluetooth audio uninterrupted |
+| **Development log** | [PROGRESS.md](PROGRESS.md) |
 
 ## Installation
 
-Follow this order on the head unit: read-only check -> `--compat` -> `--dry-run` -> safe-mode install -> `systemctl reboot`. See [docs/CAR_VISIT.md](docs/CAR_VISIT.md) for the full vehicle checklist.
+<details>
+<summary><strong>SSH install, uninstall, kill switch &amp; bug-report logs</strong></summary>
 
-1. **Copy the staged build and deploy scripts to `/tmp/carplay-stage` (RAM):**
-   ```sh
-   scp -r build/arm-entrynav2/install-root scripts/deploy root@169.254.1.0:/tmp/carplay-stage
-   ```
-   *(If using a release archive, unpack it first so `install-root/opt/carplay/carplayd` and `deploy/install.sh` are under `/tmp/carplay-stage`.)*
+### Install (from a release archive)
 
-2. **(Recommended) Run the dry-run compatibility self-check from `/tmp` first:**
-   ```sh
-   ssh root@169.254.1.0 '
-     LD_LIBRARY_PATH=/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib \
-     XDG_RUNTIME_DIR=/run/system/0 WAYLAND_DISPLAY=wayland-0 \
-     /tmp/carplay-stage/install-root/opt/carplay/carplayd --compat
-   '
-   ```
-   Do **not** install if any core requirement (`libxsvideo`, `libasound`, `libvmostclient`, `libdrm`, `hmi_abi`, `tap`, `usbfs`, `data_dir`) prints `@block`.
-
-3. **Preview the installation with `--dry-run` (makes zero changes):**
-   ```sh
-   ssh root@169.254.1.0 '
-     sh /tmp/carplay-stage/deploy/install.sh \
-       --stage /tmp/carplay-stage/install-root --mode safe --dry-run
-   '
-   ```
-
-4. **Install in safe mode (`wireless=0`, `wired=0`, `detach_usbfs_driver=0`, `ddp_handoff=0`, `mfi_i2c` off) and reboot:**
-   ```sh
-   ssh root@169.254.1.0 '
-     sh /tmp/carplay-stage/deploy/install.sh \
-       --stage /tmp/carplay-stage/install-root --mode safe &&
-     systemctl reboot
-   '
-   ```
-   `install.sh` temporarily remounts `/` as `rw`, backs up any overwritten files byte-for-byte into `/var/local/data/CarPlay/.install-backup/`, `sync`s, and remounts `/` back to `ro`.
-
-   > [!IMPORTANT]
-   > **`systemctl reboot` is required** (~3 minutes) so `HmiMain3D` loads the new `EntryCarPlay` plugin. A normal ignition off/on cycle does **not** reboot `HU_ENTRYNAV2` or reload HMI plugins.
-
-5. **Verify after reboot:** Open **Media -> Apple CarPlay** in iDrive and confirm the menu entry appears and starts/stops cleanly without affecting iDrive stability.
-
-## Configuration (`/var/local/data/CarPlay/carplay.conf`)
-
-`/var/local` is persistent and mounted `rw,noexec`, so you can edit `/var/local/data/CarPlay/carplay.conf` over SSH without remounting `/`. Safe-mode defaults keep all active transports disabled until you opt in.
-
-| Key | Default | Description |
-| --- | --- | --- |
-| `enabled` | `1` | Master config enable (`0` refuses daemon start with exit code `78`). |
-| `wireless` | `0` | `1` enables Wireless CarPlay (ALPS SPP + `wland` AP + mDNS). |
-| `wired` | `0` | `1` enables Wired USB CarPlay (`usbfs` + `carplay0` CDC-NCM TAP IPv6). |
-| `mfi_i2c` | *(commented out)* | MFi I2C coprocessor path & 7-bit address, e.g. `mfi_i2c=/dev/i2c-0:0x10`. Leave off unless `/dev/i2c-0` ownership is handled via `ddp_handoff=1`. |
-| `ddp_handoff` | `0` | `1` stops BMW's `DDPServer` cleanly (`systemctl stop DistributedDeviceProtocol.service` + `SIGTERM` to `DDPServer`) before opening `/dev/i2c-0` (see Known Limitation below). |
-| `ddp_restore` | `reboot_prompt` | `reboot_prompt` writes `/tmp/entry-carplayd-ddp-needs-reboot` and shows `"Apple CarPlay (Reboot for BT audio)"` in the idle iDrive menu when `DDPServer` was stopped; `none` skips the prompt. |
-| `detach_usbfs_driver` | `0` | `1` allows detaching an active kernel USB driver on unclaimed interfaces (`0` is safest and recommended). |
-| `usb_port` | *(empty)* | Optional sysfs USB port filter (e.g. `3-1` for the center-console port). |
-| `crash_guard_max` / `window_sec` / `stable_sec` | `3` / `120` / `120` | Disables `carplayd` until reboot after more than `crash_guard_max` rapid restarts within `window_sec` seconds. |
-
-### Kill Switch & Immediate Stop
-
-You can disable or stop `EntryNav2-CarPlay` at any time without remounting `/`:
+Unpack the release archive so `install-root/` and `deploy/` are staged on the head unit:
 
 ```sh
-# Prevent carplayd from starting (exits immediately with code 78):
-touch /var/local/data/CarPlay/killswitch
+tar -xzf entrynav2-carplay-v0.2.10-armhf.tar.gz -C /tmp/carplay-stage-local
+scp -r /tmp/carplay-stage-local/* root@169.254.1.0:/tmp/carplay-stage
 
-# Stop a running carplayd session cleanly:
-touch /tmp/entry-carplay-service/STOP
+# 1. Read-only compatibility self-check (abort if any core item prints @block)
+ssh root@169.254.1.0 '
+  LD_LIBRARY_PATH=/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib \
+  XDG_RUNTIME_DIR=/run/system/0 WAYLAND_DISPLAY=wayland-0 \
+  /tmp/carplay-stage/install-root/opt/carplay/carplayd --compat
+'
 
-# Re-enable startup when ready:
-rm -f /var/local/data/CarPlay/killswitch
+# 2. Dry-run preview (makes zero changes)
+ssh root@169.254.1.0 'sh /tmp/carplay-stage/deploy/install.sh --stage /tmp/carplay-stage/install-root --mode safe --dry-run'
+
+# 3. Safe-mode install + reboot (~3 min; ignition cycle alone does not reload HMI plugins)
+ssh root@169.254.1.0 'sh /tmp/carplay-stage/deploy/install.sh --stage /tmp/carplay-stage/install-root --mode safe && systemctl reboot'
 ```
 
-*(If the crash-loop guard trips, remove `/tmp/entry-carplay-crash-guard /tmp/entry-carplay-disabled-until-reboot /var/local/data/CarPlay/app-guard /var/local/data/CarPlay/bootguard` or run `systemctl reboot`.)*
-
-## Known Limitation
-
-- **Bluetooth music stays off until reboot when `ddp_handoff=1`:** On `HU_ENTRYNAV2`, BMW's `DDPServer` (`DistributedDeviceProtocol.service`, `KillMode=none`) permanently holds `/dev/i2c-0` open. When `ddp_handoff=1` stops `DDPServer` so `carplayd` can access the MFi coprocessor, restarting `DistributedDeviceProtocol.service` or cycling ignition does **not** reopen `/dev/i2c-0` or restore Bluetooth audio. A full **`systemctl reboot`** (~3 minutes) is required to restore native `DDPServer` and Bluetooth music after ending a session that used `ddp_handoff=1`. See [docs/COEXISTENCE.md](docs/COEXISTENCE.md).
-
-## Uninstall / Rollback
-
-`install.sh` stores a persistent copy of `uninstall.sh` and `manifest.txt` in `/var/local/data/CarPlay/.install-backup/` (so uninstall keeps working even after `systemctl reboot` wipes `/tmp/carplay-stage`).
+### Kill switch &amp; uninstall
 
 ```sh
+# Disable carplayd immediately without remounting /:
+touch /var/local/data/CarPlay/killswitch
+touch /tmp/entry-carplay-service/STOP
+
+# Full byte-for-byte rollback (add --keep-data to keep /var/local/data/CarPlay/):
 sh /var/local/data/CarPlay/.install-backup/uninstall.sh --dry-run
 sh /var/local/data/CarPlay/.install-backup/uninstall.sh
 systemctl reboot
 ```
 
-Pass `--keep-data` to `uninstall.sh` if you want to preserve `/var/local/data/CarPlay/` files after restoring system binaries.
+### Collecting logs for bug reports
 
-## Collecting Logs for a Bug Report
-
-Connect to the head unit over ENET (`root@169.254.1.0`) and collect the files below from your laptop:
-
-1. **Pull the HMI plugin and daemon logs:**
-   ```sh
-   scp root@169.254.1.0:/var/local/data/CarPlay/app.log .
-   scp root@169.254.1.0:/tmp/entry-carplay-service.log .
-   ```
-
-2. **Capture `carplayd --compat` output:**
-   ```sh
-   ssh root@169.254.1.0 '
-     LD_LIBRARY_PATH=/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib \
-     XDG_RUNTIME_DIR=/run/system/0 WAYLAND_DISPLAY=wayland-0 \
-     /opt/carplay/carplayd --compat
-   ' > compat.txt
-   ```
-   *(If `carplayd` is not installed yet, substitute `/tmp/carplayd` or `/tmp/carplay-stage/install-root/opt/carplay/carplayd`. Add `--wired` or `--mfi-i2c=/dev/i2c-0` if diagnosing wired USB or I2C access.)*
-
-3. **Run the read-only `car_visit.sh` hardware probe and pull the archive:**
-   ```sh
-   scp scripts/probe/*.sh root@169.254.1.0:/tmp/
-   ssh root@169.254.1.0 '
-     chmod +x /tmp/car_visit.sh /tmp/bt_probe.sh /tmp/usb_probe.sh /tmp/native_carplay_probe.sh &&
-     sh /tmp/car_visit.sh --daemon /opt/carplay/carplayd --out-dir /tmp/visit_out
-   '
-   scp root@169.254.1.0:/tmp/visit_out/carplay-visit-*.tar.gz .
-   ```
-   *(Pass `--native` for native `CARPLAY`/`DDPServer` inspection, or `--daemon /tmp/carplayd` if running before installation. Default `car_visit.sh` makes zero writes outside `/tmp/visit_out` and performs zero I2C transactions.)*
-
-4. **(If relevant) Capture recent system journal / kernel logs:**
-   ```sh
-   ssh root@169.254.1.0 'journalctl -b --no-pager -n 200' > journal_tail.txt
-   ssh root@169.254.1.0 'dmesg | tail -n 100' > dmesg_tail.txt
-   ```
+```sh
+scp root@169.254.1.0:/var/local/data/CarPlay/app.log .
+scp root@169.254.1.0:/tmp/entry-carplay-service.log .
+```
 
 > [!CAUTION]
-> **Privacy — redact before posting logs or archives publicly:**
-> Before uploading logs, `compat.txt`, or `carplay-visit-*.tar.gz` to a GitHub issue, inspect and redact:
-> - **VIN** (Vehicle Identification Number)
-> - **Bluetooth and Wi-Fi MAC addresses**
-> - **Phone name / device name**
-> - **Serial numbers** (head unit, iPhone, USB serial strings)
-> - **UDID / IMEI**
-> - **Accessory identity UUID** (and any keys, pairing tokens, or passphrases)
-> - **IP addresses other than `169.254.x.x`**
+> Before posting logs publicly, redact VINs, Bluetooth/Wi-Fi MACs, device names, serial numbers, UDIDs, keys, and non-`169.254.x.x` IPs. Full guide: [docs/CAR_VISIT.md](docs/CAR_VISIT.md).
 
-## Architecture Overview
+</details>
 
-`EntryNav2-CarPlay` combines a portable C++11 protocol core with a BMW `HU_ENTRYNAV2` platform layer:
+## How it works
 
-- **CarPlay & iAP2 Protocol Core** (`src/core/`, `include/carplay/`, informed by [shihabal3amri/DiPlay](https://github.com/shihabal3amri/DiPlay)):
-  - `airplay_crypto`: X25519 key exchange, Ed25519 signing/verification, SHA-512, HKDF-SHA512, HAP counter/label nonces, and ChaCha20-Poly1305 (RFC 8439 IETF AEAD) backed by vendored [Monocypher 4.0.3](https://monocypher.org/).
-  - `tlv8_codec` & `bplist_codec`: HAP TLV8 fragmentation/reassembly and bounds-hardened Apple `bplist00` encoder/decoder.
-  - `iap2_wire`, `iap2_link`, `iap2_session`: Stateful `0x4040` CSM framer, iAP2 link/session state machines, `0x4301` `CarPlayStartSession` for Wired IPv6 and Wireless Wi-Fi, plus `0x4300`/`0x4e0d`/`0x4e0e`/`0x5701`/`0x5703`.
-  - `pairing`, `srp6a`, `control_cipher`, `airplay_session`, `event_channel`: HAP Pair-Setup (SRP-6a) & Pair-Verify, encrypted RTSP/HTTP control & event channels, `/info` & `SETUP`/`RECORD`/`TEARDOWN` routing, and `/auth-setup` MFiSAP (`mfi_sap`).
-  - `airplay_hid`, `screen_stream`, `audio_rtp`, `mic_uplink`, `ntp_timing`, `usb_descriptors`, `cdc_ncm`: HID descriptors & BMW `ZBE3` mapping, 128-byte AirPlay screen frame decryption + Annex B conversion, LPCM/RTP audio + mic uplink, NTP 32.32 clock sync, and USB/CDC-NCM NTB-16 framing.
-- **BMW `HU_ENTRYNAV2` Platform & HMI Layer** (`src/platform/`, `src/hmi/`, `src/daemon/`, `hmiapp/`, aligned with [Jiraiya43/EntryNav2-Android-Auto](https://github.com/Jiraiya43/EntryNav2-Android-Auto)):
-  - Runtime `dlopen()`-only HAL (`EvoVideo`/`omap_dmabuf`, `EvoIlm`, `EvoKnob` vMOST `ZBE3`, `EvoTouch`, `EvoAudio`/`EvoMic`), `SessionServer`, `CarPlayDaemon`, `CarPlayConnectivity`.
-  - Wired `usbfs` + `carplay0` TAP bridge (`usb_host`, `usb_carplay_bridge`, `tap_iface`), Wireless ALPS SPP + `wland`/`hostapd` + `mdnsd` (`alps_spp`, `evo_ap`, `evo_wlan`, `mdns_advertiser`, `wifi_link`), I2C MFi coprocessor (`mfi_i2c`), opt-in `DdpHandoff`, safe-mode guards (`safe_mode`), and `libEntryCarPlay.so` RHMI plugin.
-
-## Project Layout
-
-```text
-EntryNav2-CarPlay/
-├── include/carplay/          # Public C++11 protocol & platform headers
-├── src/
-│   ├── core/                 # OS-agnostic CarPlay / AirPlay / iAP2 protocol core
-│   ├── platform/             # Reactor, sockets, USB, BT/Wi-Fi, MFi I2C, EVO HAL
-│   ├── hmi/                  # HmiMain3D RHMI plugin (libEntryCarPlay.so)
-│   └── daemon/               # carplayd entry point & --compat self-check
-├── hmiapp/                   # EntryCarPlay.xml, manifest & resource packer
-├── scripts/
-│   ├── ci/                   # Host/ARMv7 build, symbol, probe & repo content checks
-│   ├── deploy/               # install.sh, uninstall.sh & systemd unit
-│   └── probe/                # Read-only car_visit.sh, bt_probe.sh, usb_probe.sh, native_carplay_probe.sh
-├── docs/                     # BUILD.md, CAR_VISIT.md, COEXISTENCE.md, VEHICLE_FACTS.md, etc.
-├── third_party/monocypher/   # Vendored Monocypher 4.0.3 (BSD-2-Clause OR CC0-1.0)
-├── tests/                    # Host & ARMv7 unit, e2e & fuzz test suites
-├── Makefile                  # Host tests, daemon/plugin builds & ARMv7 targets
-└── PROGRESS.md               # Development status & verification log
+```mermaid
+flowchart LR
+    P[iPhone]
+    subgraph HU[BMW HU_ENTRYNAV2]
+        A[iDrive Plugin<br/>libEntryCarPlay.so] --> D[Daemon<br/>carplayd]
+        D --> V[Hardware H.264<br/>libxsvideo + omapdrm + LayerManager]
+        I[ZBE3, Touch, Steering Wheel] --> D
+    end
+    P -- USB iAP2 + CDC-NCM / BT + Wi-Fi --> D
+    D -- MOST HUD_Terminal --> K[6WA Cluster]
 ```
 
-## Building & Running Tests
+- **Protocol core** (`src/core/`, `include/carplay/`): C++11 (`-std=gnu++0x`, GCC 4.7 compatible) iAP2, USBMUX/Lockdown, HAP/AirPlay crypto (vendored Monocypher 4.0.3), RTSP/bplist/TLV8, HID, H.264 screen stream, and audio/NTP.
+- **Platform & HMI layer** (`src/platform/`, `src/hmi/`, `src/daemon/`, `hmiapp/`): `dlopen()`-only bindings for `libxsvideo`, `omapdrm`, `LayerManager`, `libvmostclient`, `libasound`, `usbfs`/TAP, ALPS SPP, `wland`, `/dev/i2c-0` MFi coprocessor, and the `HmiMain3D` RHMI plugin.
 
-Requires `g++`, `gcc`, `ar`, and GNU `make` (see [docs/BUILD.md](docs/BUILD.md) for Windows `w64devkit`, Linux/Clang, and Docker Debian 7 `wheezy` GCC 4.7.2 ARMv7 details):
+## Building from source
 
-```sh
-make test-host
-```
-
-On Windows PowerShell/CMD when `.exe` suffix is needed:
+No BMW headers or car sysroot are required to build (all vehicle libraries are loaded via `dlopen()`). See [docs/BUILD.md](docs/BUILD.md) for Linux, Windows, Docker Debian 7 `wheezy` (GCC 4.7.2 ARMv7), and fuzzing details.
 
 ```sh
-make test-host BIN_EXT=.exe
-```
-
-Cross-compile the ARMv7 binaries (`carplayd`, `libEntryCarPlay.so`) and stage the head-unit rootfs layout:
-
-```sh
-make arm-daemon
-make arm-hmiapp
+make test-host                                           # build & run all 55 host test suites + RHMI ID check
+make arm-daemon arm-hmiapp                               # cross-compile ARMv7 binaries (GCC 4.7.2 armhf)
 make BUILD_DIR=build/arm-entrynav2 hmiapp-res install-layout
 ```
-
-## Licensing & Third-Party Attributions
-
-- This project is licensed under the **PolyForm Noncommercial License 1.0.0** ([LICENSE](LICENSE)) — personal and noncommercial use is permitted; commercial use, resale, or commercial distribution is prohibited.
-  > Required Notice: Copyright (c) 2026 Oğuz Karcan - EntryNav2-CarPlay
-- Upstream attributions, required notices, and third-party license details are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-- **Monocypher 4.0.3** (`third_party/monocypher/`): Copyright (c) 2017–2023 Loup Vaillant, Michael Savage, Fabio Scotoni, dual-licensed under **BSD-2-Clause OR CC0-1.0** ([third_party/monocypher/LICENCE.md](third_party/monocypher/LICENCE.md)).
-- Vehicle constants and coexistence findings are tracked in [docs/VEHICLE_FACTS.md](docs/VEHICLE_FACTS.md) and [docs/COEXISTENCE.md](docs/COEXISTENCE.md).
 
 ## Acknowledgements
 
 - **[EntryNav2-Android-Auto](https://github.com/Jiraiya43/EntryNav2-Android-Auto)** by **Jiraiya43** (`PolyForm-Noncommercial-1.0.0`) — huge thanks for the foundational `HU_ENTRYNAV2` research and platform integration reference: RHMI HMI plugin ABI, Wayland/IVI Volume Pill overlay, vehicle coding auto-detection, safe-mode deployment guards, 6WA/KOMBI MOST navigation integration, and VMOST/ALPS/OMAP platform bindings.
   > Required Notice: Copyright (c) 2026 Jiraiya43 - EntryNav2 (EntryEvo) Android Auto
 - **[DiPlay](https://github.com/shihabal3amri/DiPlay)** (`GPL-3.0`) — protocol reference for iOS wired USBMUX v2, Apple Lockdown pairing/`StartService("com.apple.carkit.service")`, iAP2 link/control sessions, and AirPlay CarPlay bring-up.
+
+## License & Disclaimer
+
+© 2026 Oğuz Karcan, under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**: personal and noncommercial use, modification, and sharing are permitted as long as the license and required notices are kept with every copy. Commercial use, resale, or commercial distribution is prohibited.
+
+> Required Notice: Copyright (c) 2026 Oğuz Karcan - EntryNav2-CarPlay
+
+Third-party attributions and notices (including vendored **Monocypher 4.0.3**, `BSD-2-Clause OR CC0-1.0`) are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Apple, CarPlay, and iPhone are registered trademarks of Apple Inc. BMW, MINI, and iDrive are registered trademarks of BMW AG. This software comes as is, without warranty; use it only on a vehicle you own or have permission to modify.
