@@ -8,6 +8,14 @@ C++11 (`-std=gnu++0x`, GCC 4.7 compatible) Apple CarPlay receiver core and platf
 > [!NOTE]
 > **Current Version (`v0.2.9`):** Live wired CarPlay video, iDrive ZBE3 controller & hard keys (including short-press steering wheel voice key for Siri), shared MFi I2C coprocessor auth (with `DDPServer` and BMW Bluetooth audio uninterrupted), Volume Pill overlay, reverse/PDC exit & recovery, OEM BMW return icon, ID6L Home Screen CarPlay bar while iPhone is connected, vehicle coding auto-detection, persistent logs & USB export, signed USB updates, and clean `EntryNav2-Android-Auto` coexistence are verified on a real `2017 BMW F20 HU_ENTRYNAV2` head unit (`/etc/version` `202402191339`) with zero resets and zero CoreDumps.
 
+## Screenshots
+
+![Live Apple CarPlay on BMW F20 HU_ENTRYNAV2](docs/images/carplay-live.jpg)
+
+| iDrive Media Menu (`EntryAad` + `EntryCarPlay` Coexistence) | `EntryCarPlay` Plugin Menu |
+| :---: | :---: |
+| ![iDrive Media Menu with Android Auto and Apple CarPlay](docs/images/idrive-media-coexistence.jpg) | ![EntryCarPlay iDrive Menu](docs/images/idrive-carplay-menu.jpg) |
+
 ## Status
 
 - **Latest Stable Release:** [`v0.1.0-beta.2`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.1.0-beta.2) *(recommended)*
