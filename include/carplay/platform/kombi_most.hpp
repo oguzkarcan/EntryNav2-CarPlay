@@ -8,7 +8,12 @@
 // Safety guarantees:
 //   - Never touches G-series Ethernet KOMBI (checks /proc/net/arp for 160.48.199.98).
 //   - Respects `/var/local/data/CarPlay/kombi-off` opt-out file.
-//   - Never creates cluster fields; verifies all 6 existing field sizes via 0xC04 first.
+//   - On cars coded WITH BMW navigation (or unknown coding), never creates fields; verifies all 6
+//     existing field sizes via 0xC04 first.
+//   - On cars coded WITHOUT BMW navigation (coding/NAVIGATION) and with no 0x52 entry in the MOST
+//     registry, creates the 6 cluster guidance fields (or adopts fields left on the cluster by a
+//     previous run), keeps FBlock 52/00 registered while drawing, and releases/deregisters cleanly
+//     on stop (N1 bounded stop: 52/00 given back first, max 2 s answer wait).
 //   - Yields immediately without clearing if BMW OEM navigation draws on HUD_Terminal.
 //   - Handles cold-boot slow cluster latency (10 s answer wait, 20 ms pacing, max 8 in flight).
 //   - Monitors FBlock 0x52 Inst 0x00 Fkt 0xCFF to re-read picture sizes on cluster/HUD switch.
@@ -42,6 +47,8 @@ static const uint8_t kMostNavInst = 0x00U;
 static const uint16_t kMostNavMovedFkt = 0xCFFU;
 
 enum MostHudFkt {
+    kMostHudCreate = 0x200U,
+    kMostHudRelease = 0x203U,
     kMostHudShow = 0x204U,
     kMostHudSwap = 0x20EU,
     kMostHudText = 0x210U,
@@ -49,7 +56,20 @@ enum MostHudFkt {
     kMostHudColor = 0x21BU,
     kMostHudPolygon = 0x21DU,
     kMostHudEmpty = 0x220U,
+    kMostHudFrameAdd = 0x22BU,
     kMostHudSize = 0xC04U
+};
+
+struct MostHudLayout {
+    uint16_t frame;
+    uint16_t street;
+    uint16_t distance;
+    uint16_t unit;
+    uint16_t pic_a;
+    uint16_t pic_b;
+
+    MostHudLayout()
+        : frame(1U), street(2U), distance(3U), unit(4U), pic_a(5U), pic_b(6U) {}
 };
 
 static const uint8_t kMostHudColorGrey = 3U;
@@ -128,19 +148,23 @@ void buildHudViewCalls(const MostHudView& view,
                        const MostHudView* prev_shown,
                        MostHudFieldSize pic_size,
                        uint16_t& visible_pic_in_out,
-                       std::vector<MostHudCall>& out);
-void buildHudClearCalls(std::vector<MostHudCall>& out);
+                       std::vector<MostHudCall>& out,
+                       const MostHudLayout& layout = MostHudLayout());
+void buildHudClearCalls(std::vector<MostHudCall>& out,
+                        const MostHudLayout& layout = MostHudLayout());
 
 struct KombiMostConfig {
     bool enabled;
     std::string off_file;
     std::string marker_file;
+    std::string navigation_file;
     std::string ethernet_kombi_ip;
 
     KombiMostConfig()
         : enabled(true),
           off_file(contract::kKombiOff),
           marker_file(contract::kKombiMarker),
+          navigation_file(contract::kNavigationFile),
           ethernet_kombi_ip("160.48.199.98") {}
 };
 
@@ -152,7 +176,8 @@ public:
         kPhaseSizing = 2,
         kPhaseReady = 3,
         kPhaseAbsent = 4,
-        kPhaseStopped = 5
+        kPhaseStopped = 5,
+        kPhaseCreating = 6
     };
 
     explicit KombiMostHud(const KombiMostConfig& cfg = KombiMostConfig());
@@ -171,8 +196,17 @@ public:
 
     Phase phase() const { return phase_; }
     bool isShowing() const { return showing_; }
+    bool fieldsCreated() const { return fields_created_; }
+    bool navRegistered() const { return nav_registered_; }
 
 private:
+    enum CreatedObjState {
+        kObjNone = 0,
+        kObjSent = 1,
+        kObjCreated = 2,
+        kObjRefused = 3
+    };
+
     struct PendingCall {
         MostHudCall call;
         uint32_t sent_ms;
@@ -183,10 +217,37 @@ private:
     void expireTimeouts(uint32_t now_ms);
     void setMarker(bool up);
     bool isAllowedNow(uint32_t now_ms);
+    bool withoutNavigation() const;
+    void loadNavigationVariant();
     void startLookup(uint32_t now_ms, VmostPort& port);
     void askAllSizes();
+    void onSizesComplete(uint32_t now_ms);
     void stopWithReason(const char* why);
     void deregisterShadows(VmostPort& port);
+
+    // Automatic 6WA field creation/adoption for cars coded without BMW navigation (PR #381).
+    bool mayCreate() const;
+    bool mayAdopt() const;
+    void startCreate(uint32_t now_ms, bool adopt);
+    void stepCreate(uint32_t now_ms, VmostPort& port);
+    void failCreate(uint32_t now_ms, const std::string& why);
+    void undoCreate(const std::string& why);
+    void stepTeardown(uint32_t now_ms, VmostPort& port);
+    void teardownNow(VmostPort& port);
+    void releaseCreated(VmostPort& port);
+    void closePacket(VmostPort& port);
+    void giveGuidanceBack(VmostPort& port);
+    bool creationAnswersDue() const;
+    bool sendTo(VmostPort& port,
+                uint16_t addr,
+                uint8_t fblock,
+                uint8_t inst,
+                uint16_t fkt,
+                uint32_t op,
+                const std::vector<uint8_t>& data,
+                uint32_t channel);
+    void noteSendFailure(const char* what);
+    int fieldIndexForId(uint16_t field_id) const;
 
     KombiMostConfig cfg_;
 
@@ -201,7 +262,12 @@ private:
     bool reg_shadowed_;
     bool hud_shadowed_;
     bool nav_shadowed_;
+    bool nav_variant_loaded_;
+    int nav_variant_;
+    bool registry_has_nav_;
+    MostHudLayout layout_;
     bool sizes_received_[6];
+    unsigned sizes_refused_;
     MostHudFieldSize sizes_[6];
     uint32_t phase_since_ms_;
     uint32_t last_tick_ms_;
@@ -215,6 +281,37 @@ private:
     MostHudView shown_view_;
     uint16_t visible_pic_;
     std::vector<uint8_t> last_moved_payload_;
+
+    // Creation / adoption / undo state
+    int create_step_;
+    uint32_t create_at_ms_;
+    uint32_t create_sent_at_ms_;
+    bool create_tried_;
+    bool create_undone_;
+    bool nav_registered_;
+    bool packet_copies_;
+    bool packet_open_;
+    bool cff_pending_;
+    bool cff_answered_;
+    bool fields_created_;
+    bool adopting_;
+    bool tearing_;
+    int tear_step_;
+    uint32_t tear_at_ms_;
+    std::string tear_why_;
+    unsigned released_count_;
+    unsigned releases_ok_;
+    unsigned releases_refused_;
+    bool retry_after_undo_;
+    bool create_sent_;
+    bool adds_sent_;
+    uint32_t channel_;
+    uint16_t created_id_[6];
+    uint8_t created_state_[6];
+    uint8_t add_state_[6];
+    unsigned creates_logged_;
+    unsigned send_failures_;
+    unsigned flush_failures_;
 
     std::deque<MostHudCall> send_queue_;
     std::deque<PendingCall> in_flight_;

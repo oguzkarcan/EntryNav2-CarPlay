@@ -487,6 +487,90 @@ TEST_CASE(holdMachineFmRadioAfWinBackAndOwnPopupCleanup) {
     }
 }
 
+TEST_CASE(touchGivenBackUnderReverseAndPopupAndTakenBackBeforePictureReturns) {
+    struct FakeMgr {
+        bool enabled;
+        int off_calls;
+        int on_calls;
+        static void enableFn(void* self, bool on, int /*dev*/) {
+            FakeMgr* m = static_cast<FakeMgr*>(self);
+            m->enabled = on;
+            if (on) {
+                ++m->on_calls;
+            } else {
+                ++m->off_calls;
+            }
+        }
+        static bool isEnabledFn(void* self, int /*dev*/) {
+            return static_cast<FakeMgr*>(self)->enabled;
+        }
+        static bool portKept() { return true; }
+    };
+
+    FakeMgr mgr;
+    mgr.enabled = true;
+    mgr.off_calls = 0;
+    mgr.on_calls = 0;
+
+    IdriveTouchSwitch sw;
+    sw.manager = &mgr;
+    sw.enable = &FakeMgr::enableFn;
+    sw.is_enabled = &FakeMgr::isEnabledFn;
+    sw.speed_lock_coded = 0;
+
+    TouchSwitchHolder touch;
+    touch.set(sw);
+
+    struct WiredHoldIo : public RecordingHoldIo {
+        TouchSwitchHolder* touch_ptr;
+        bool page_visible;
+        int picture_back_calls;
+        WiredHoldIo() : touch_ptr(NULL), page_visible(false), picture_back_calls(0) {}
+        virtual void pictureBack() {
+            ++picture_back_calls;
+            if (touch_ptr != NULL) {
+                touch_ptr->back(page_visible, &FakeMgr::portKept);
+            }
+        }
+    };
+
+    WiredHoldIo io;
+    io.touch_ptr = &touch;
+    HoldMachine hm(io);
+
+    // 1. CarPlay opens on blank page -> iDrive touch turned off.
+    hm.showAndHold("open", 10L);
+    io.page_visible = true;
+    hm.carPlayVisible(true, 10L);
+    hm.carPlayFocus(true);
+    CHECK_EQ(static_cast<int>(TouchSwitchHolder::kTurnedOff),
+             static_cast<int>(touch.shown(true, hm.pictureKeptAside(), &FakeMgr::portKept)));
+    CHECK(!mgr.enabled);
+    hm.poll(io.svc, 11L);
+    CHECK(hm.pictureOnTop(io.svc));
+
+    // 2. Shift into reverse -> camera covers blank page (page still visible, focus lost).
+    hm.gearChanged(kReverseGear, 20L);
+    hm.carPlayFocus(false);
+    CHECK(!hm.pictureOnTop(io.svc));
+    // First poll: waits for service to remove picture.
+    CHECK_EQ(static_cast<int>(TouchSwitchHolder::kNothing),
+             static_cast<int>(touch.poll(true, hm.pictureOnTop(io.svc), &FakeMgr::portKept)));
+    CHECK(!mgr.enabled);
+    // Second poll: hands touch back to iDrive so driver can tap camera buttons.
+    CHECK_EQ(static_cast<int>(TouchSwitchHolder::kHandedBack),
+             static_cast<int>(touch.poll(true, hm.pictureOnTop(io.svc), &FakeMgr::portKept)));
+    CHECK(mgr.enabled);
+    CHECK(touch.handedBack());
+
+    // 3. Leave reverse -> focus returns -> pictureBack turns iDrive touch OFF before picture returns.
+    hm.carPlayFocus(true);
+    hm.gearChanged(1, 25L);
+    CHECK(io.picture_back_calls > 0);
+    CHECK(!mgr.enabled);
+    CHECK(!touch.handedBack());
+}
+
 int main() {
     return test_support::runAll("test_idrive_touch");
 }

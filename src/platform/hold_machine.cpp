@@ -9,6 +9,8 @@ namespace platform {
 
 HoldMachine::HoldMachine(HoldIo& io)
     : io_(io),
+      popup_since_(0),
+      popup_lapsed_(false),
       menu_focused_(false),
       cp_visible_(false),
       cp_focused_(false),
@@ -91,6 +93,9 @@ bool HoldMachine::gearChanged(int gear, long now) {
     }
     reverse_held_ = false;
     gear_pending_ = false;
+    if (was_reverse) {
+        letPictureBack();
+    }
     return true;
 }
 
@@ -102,6 +107,9 @@ void HoldMachine::pdcChanged(int status) {
     pdc_ = status;
     park_dismissed_ = false;
     if (parkAssistOwns() != owned) {
+        if (owned) {
+            letPictureBack();
+        }
         io_.send(owned ? "pdc 0" : "pdc 1");
         say("park assist %s: CarPlay picture %s",
             owned ? "ended" : "on",
@@ -114,6 +122,7 @@ void HoldMachine::flushGear(const char* why) {
         return;
     }
     gear_pending_ = false;
+    letPictureBack();
     char msg[32];
     snprintf(msg, sizeof(msg), "gear %d", gear_);
     io_.send(msg);
@@ -125,6 +134,7 @@ void HoldMachine::leaveParkAssist(const char* why) {
         return;
     }
     park_dismissed_ = true;
+    letPictureBack();
     io_.send("pdc 0");
     say("park assist: %s: CarPlay kept until park assist changes", why);
 }
@@ -186,6 +196,7 @@ void HoldMachine::showAndHold(const char* why, long now) {
     waiting_ = false;
     unheld_ = false;
     closeOwnPopup();
+    letPictureBack();
     io_.send("show");
     prev_overlay_ = false;
     holding_ = true;
@@ -199,6 +210,7 @@ void HoldMachine::requestShow() {
     waiting_ = false;
     unheld_ = false;
     closeOwnPopup();
+    letPictureBack();
     io_.send("show");
     prev_overlay_ = false;
 }
@@ -368,15 +380,32 @@ void HoldMachine::tellService(const ServiceState& service) {
     prev_state_[n] = '\0';
 }
 
-void HoldMachine::updatePopupPeek(bool covered, long now) {
+void HoldMachine::updatePopupPeek(bool covered, bool overlay, long now) {
     const PopupPeek::Action a = popup_.step(covered, now, drive_mode_at_);
     if (a == PopupPeek::kStart) {
+        popup_since_ = now;
+        popup_lapsed_ = false;
         io_.send("popup 1");
         say("popup: iDrive took the focus over state %u (gear %d): CarPlay picture removed",
             rhmi::kCarPlayState, gear_);
     } else if (a == PopupPeek::kEnd) {
+        popup_lapsed_ = false;
+        if (overlay) {
+            letPictureBack();
+        }
         io_.send("popup 0");
         say("popup: focus given back: CarPlay picture back");
+    } else if (popup_.active() && !popup_lapsed_ && now - popup_since_ >= kPopupAsideS) {
+        popup_lapsed_ = true;
+        letPictureBack();
+        say("popup: still open after %ld s: CarPlay picture returning soon",
+            now - popup_since_);
+    }
+}
+
+void HoldMachine::letPictureBack() {
+    if (!pictureKeptAside()) {
+        io_.pictureBack();
     }
 }
 
@@ -424,6 +453,7 @@ void HoldMachine::bringIdrive(const ServiceState& service, long now) {
         hide_sent_ = false;
         hold_gave_up_ = false;
         prev_overlay_ = false;
+        letPictureBack();
         io_.send("show");
         say("hold: event %u -> state %u asked under our popup, popup closed: CarPlay comes up after %ld s",
             rhmi::kEvHoldCarPlay, rhmi::kCarPlayState, now - wait_since_);
@@ -469,6 +499,7 @@ void HoldMachine::poll(const ServiceState& service, long now) {
     }
     updatePopupPeek(!rose && !fell && overlay && holding_ && blank &&
                         !cp_focused_ && !in_call_ && !cameraWins() && !under_popup_ && !popup_open_,
+                    overlay,
                     now);
     if (rose) {
         waiting_ = false;

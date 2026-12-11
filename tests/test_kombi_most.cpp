@@ -3,6 +3,7 @@
 
 #include "carplay/iap2_route_guidance.hpp"
 #include "carplay/iap2_wire.hpp"
+#include "carplay/platform/file_util.hpp"
 #include "carplay/platform/kombi_most.hpp"
 #include "test_support.hpp"
 
@@ -20,7 +21,14 @@ struct SentVmostMsg {
     uint8_t inst;
     uint16_t fkt;
     uint8_t op;
+    uint32_t channel;
     std::vector<uint8_t> data;
+};
+
+struct FblockEvent {
+    uint8_t fblock;
+    uint8_t inst;
+    bool on;
 };
 
 class MockVmostPort : public plat::VmostPort {
@@ -28,13 +36,20 @@ public:
     std::vector<uint16_t> shadowed;
     std::vector<uint16_t> unshadowed;
     std::vector<SentVmostMsg> sent;
+    std::vector<FblockEvent> fblocks;
+    unsigned flushes;
+    int pumped_ms;
+    bool deregistered_before_first_pump;
 
-    virtual bool shadowRegister(uint8_t fblock, uint8_t inst) {
-        shadowed.push_back(static_cast<uint16_t>((static_cast<uint16_t>(fblock) << 8) | inst));
+    MockVmostPort()
+        : flushes(0U), pumped_ms(0), deregistered_before_first_pump(false) {}
+
+    virtual bool shadowRegister(uint8_t fblock_id, uint8_t inst) {
+        shadowed.push_back(static_cast<uint16_t>((static_cast<uint16_t>(fblock_id) << 8) | inst));
         return true;
     }
-    virtual void shadowDeregister(uint8_t fblock, uint8_t inst) {
-        unshadowed.push_back(static_cast<uint16_t>((static_cast<uint16_t>(fblock) << 8) | inst));
+    virtual void shadowDeregister(uint8_t fblock_id, uint8_t inst) {
+        unshadowed.push_back(static_cast<uint16_t>((static_cast<uint16_t>(fblock_id) << 8) | inst));
     }
     virtual bool send(plat::VmostMsgOut& msg) {
         SentVmostMsg m;
@@ -42,12 +57,31 @@ public:
         m.fblock = msg.fblock;
         m.inst = msg.inst;
         m.fkt = msg.fkt;
-        m.op = msg.op;
+        m.op = static_cast<uint8_t>(msg.op);
+        m.channel = msg.channel;
         if (msg.data != NULL && msg.len > 0U) {
             m.data.assign(msg.data, msg.data + msg.len);
         }
         sent.push_back(m);
         return true;
+    }
+    virtual int fblock(uint8_t fblock_id, uint8_t inst, bool on) {
+        FblockEvent ev;
+        ev.fblock = fblock_id;
+        ev.inst = inst;
+        ev.on = on;
+        fblocks.push_back(ev);
+        if (!on && fblock_id == plat::kMostNavFblock && pumped_ms == 0) {
+            deregistered_before_first_pump = true;
+        }
+        return 0;
+    }
+    virtual int flush(uint16_t /*addr*/, uint8_t /*fblock_id*/, uint8_t /*inst*/) {
+        ++flushes;
+        return 0;
+    }
+    virtual void pump(int ms) {
+        pumped_ms += ms;
     }
 };
 
@@ -295,19 +329,22 @@ TEST_CASE(kombiMostPausesOnClusterErrorAck) {
     hud.onMessage(reg_msg);
     CHECK_EQ(static_cast<int>(plat::KombiMostHud::kPhaseSizing), static_cast<int>(hud.phase()));
 
-    // Flush the first size query, then return an ErrorAck from 0x0101.
-    hud.tick(1050U, port);
-    const uint8_t err_payload[] = {0x00U, 0x01U, 0x07U};
-    plat::VmostMsgView err_msg;
-    err_msg.addr = 0x0101U;
-    err_msg.fblock = plat::kMostHudFblock;
-    err_msg.inst = plat::kMostHudInst;
-    err_msg.fkt = plat::kMostHudSize;
-    err_msg.op = plat::kMostOpErrorAck;
-    err_msg.data = err_payload;
-    err_msg.len = sizeof(err_payload);
-    hud.onMessage(err_msg);
+    // Flush the 6 size queries and return ErrorAck for each (navigation file absent -> no create).
+    for (uint16_t f = 1U; f <= 6U; ++f) {
+        hud.tick(1020U + f * 30U, port);
+        const uint8_t err_payload[] = {0x00U, static_cast<uint8_t>(f), 0x07U};
+        plat::VmostMsgView err_msg;
+        err_msg.addr = 0x0101U;
+        err_msg.fblock = plat::kMostHudFblock;
+        err_msg.inst = plat::kMostHudInst;
+        err_msg.fkt = plat::kMostHudSize;
+        err_msg.op = plat::kMostOpErrorAck;
+        err_msg.data = err_payload;
+        err_msg.len = sizeof(err_payload);
+        hud.onMessage(err_msg);
+    }
     CHECK_EQ(static_cast<int>(plat::KombiMostHud::kPhaseStopped), static_cast<int>(hud.phase()));
+    CHECK(port.fblocks.empty());
 
     // StopRouteGuidanceUpdates (0x5203) clears tracker; session end resets HUD to idle.
     iap2::Frame sf;
@@ -316,8 +353,305 @@ TEST_CASE(kombiMostPausesOnClusterErrorAck) {
     CHECK(!tracker.active());
 
     hud.onSessionEnded();
-    hud.tick(1100U, port);
+    hud.tick(1500U, port);
     CHECK_EQ(static_cast<int>(plat::KombiMostHud::kPhaseIdle), static_cast<int>(hud.phase()));
+}
+
+TEST_CASE(kombiMostCreatesAndAdoptsFieldsWithoutNavigation) {
+    const std::string nav_file = "/tmp/test-kombi-most-nav-0";
+    const uint8_t zero_line[] = {'0', '\n'};
+    REQUIRE(plat::writeFileAtomic(nav_file, zero_line, sizeof(zero_line)));
+
+    // --- Run 1: sizes refused -> creates 6 objects, adds 5 children, keeps 52/00, draws on ch2 ---
+    {
+        plat::KombiMostConfig cfg;
+        cfg.enabled = true;
+        cfg.off_file = "/tmp/nonexistent-kombi-off-test-file";
+        cfg.marker_file = "/tmp/test-kombi-most-create-marker";
+        cfg.navigation_file = nav_file;
+        cfg.ethernet_kombi_ip = "";
+        plat::KombiMostHud hud(cfg);
+        MockVmostPort port;
+
+        iap2::RouteGuidanceSnapshot snap;
+        snap.active = true;
+        snap.direction = iap2::kKombiDirLeft;
+        snap.distance = "150";
+        snap.unit = "m";
+        snap.street = "Istiklal Cd";
+        hud.updateGuidance(snap);
+
+        hud.tick(1000U, port);
+        CHECK_EQ(static_cast<int>(plat::KombiMostHud::kPhaseLookup), static_cast<int>(hud.phase()));
+
+        // Registry with HUD_Terminal 82/00 at 0x0101 and NO 0x52 entry.
+        const uint8_t reg_payload[] = {0x01U, 0x01U, 0x82U, 0x00U};
+        plat::VmostMsgView reg_msg;
+        reg_msg.fblock = plat::kMostRegistryFblock;
+        reg_msg.inst = plat::kMostRegistryInst;
+        reg_msg.fkt = plat::kMostRegistryFkt;
+        reg_msg.op = plat::kMostOpStatus;
+        reg_msg.data = reg_payload;
+        reg_msg.len = sizeof(reg_payload);
+        hud.onMessage(reg_msg);
+        CHECK_EQ(static_cast<int>(plat::KombiMostHud::kPhaseSizing), static_cast<int>(hud.phase()));
+
+        // Cluster refuses all 6 size reads -> enters kPhaseCreating.
+        for (uint16_t f = 1U; f <= 6U; ++f) {
+            hud.tick(1020U + f * 30U, port);
+            const uint8_t err_payload[] = {0x00U, static_cast<uint8_t>(f), 0x07U};
+            plat::VmostMsgView err_msg;
+            err_msg.addr = 0x0101U;
+            err_msg.fblock = plat::kMostHudFblock;
+            err_msg.inst = plat::kMostHudInst;
+            err_msg.fkt = plat::kMostHudSize;
+            err_msg.op = plat::kMostOpErrorAck;
+            err_msg.data = err_payload;
+            err_msg.len = sizeof(err_payload);
+            hud.onMessage(err_msg);
+        }
+        CHECK_EQ(static_cast<int>(plat::KombiMostHud::kPhaseCreating), static_cast<int>(hud.phase()));
+
+        // Step 0: registers FBlock 52/00.
+        hud.tick(1300U, port);
+        REQUIRE(port.fblocks.size() == 1U);
+        CHECK_EQ(plat::kMostNavFblock, port.fblocks[0].fblock);
+        CHECK(port.fblocks[0].on);
+        CHECK(hud.navRegistered());
+
+        // Foreign 0xCFF offer (wrong addr) is ignored; cluster's 0xCFF offer is answered [0x00].
+        plat::VmostMsgView bad_cff;
+        bad_cff.addr = 0x0140U;
+        bad_cff.fblock = plat::kMostNavFblock;
+        bad_cff.inst = plat::kMostNavInst;
+        bad_cff.fkt = plat::kMostNavMovedFkt;
+        bad_cff.op = plat::kMostOpStartResult;
+        hud.onMessage(bad_cff);
+        hud.tick(1350U, port);
+
+        plat::VmostMsgView cff;
+        cff.addr = 0x0101U;
+        cff.fblock = plat::kMostNavFblock;
+        cff.inst = plat::kMostNavInst;
+        cff.fkt = plat::kMostNavMovedFkt;
+        cff.op = plat::kMostOpStartResult;
+        hud.onMessage(cff);
+        hud.tick(1400U, port);  // replies to 0xCFF and advances to step 2
+        hud.tick(1450U, port);  // step 2: opens F1/05 packet connection
+        hud.tick(2300U, port);  // step 3 (after 800 ms): sends 6 CreateInstance (0x200) + flush
+
+        // Answer all 6 CreateInstance calls with assigned IDs 1..6.
+        const uint16_t handles[6] = {0x0100U, 0x0102U, 0x0103U, 0x0104U, 0x0105U, 0x0106U};
+        for (size_t i = 0U; i < 6U; ++i) {
+            const uint8_t ans[4] = {
+                static_cast<uint8_t>(handles[i] >> 8),
+                static_cast<uint8_t>(handles[i] & 0xFFU),
+                0x00U,
+                static_cast<uint8_t>(i + 1U)
+            };
+            plat::VmostMsgView m;
+            m.addr = 0x0101U;
+            m.fblock = plat::kMostHudFblock;
+            m.inst = plat::kMostHudInst;
+            m.fkt = plat::kMostHudCreate;
+            m.op = plat::kMostOpResultAck;
+            m.data = ans;
+            m.len = sizeof(ans);
+            hud.onMessage(m);
+        }
+        hud.tick(2350U, port);  // step 4 -> sends 5 FrameAddItem (0x22B) + flush
+
+        // Answer all 5 FrameAddItem calls echoing [frame=1][child=2..6].
+        for (uint8_t ch = 2U; ch <= 6U; ++ch) {
+            const uint8_t ans[4] = {0x00U, 0x01U, 0x00U, ch};
+            plat::VmostMsgView m;
+            m.addr = 0x0101U;
+            m.fblock = plat::kMostHudFblock;
+            m.inst = plat::kMostHudInst;
+            m.fkt = plat::kMostHudFrameAdd;
+            m.op = plat::kMostOpResultAck;
+            m.data = ans;
+            m.len = sizeof(ans);
+            hud.onMessage(m);
+        }
+        hud.tick(2400U, port);  // step 5 -> fieldsCreated_=true, 52/00 KEPT, transitions to Sizing
+        CHECK(hud.fieldsCreated());
+        CHECK(hud.navRegistered());
+        CHECK_EQ(static_cast<int>(plat::KombiMostHud::kPhaseSizing), static_cast<int>(hud.phase()));
+
+        // Answer the 6 size queries -> Ready!
+        const uint16_t dims[6][2] = {
+            {272U, 200U}, {272U, 30U}, {80U, 30U}, {80U, 30U}, {176U, 126U}, {176U, 126U}
+        };
+        for (size_t i = 0U; i < 6U; ++i) {
+            hud.tick(2450U + static_cast<uint32_t>(i) * 30U, port);
+            const uint8_t sz[6] = {
+                0x00U, static_cast<uint8_t>(i + 1U),
+                static_cast<uint8_t>(dims[i][0] >> 8), static_cast<uint8_t>(dims[i][0] & 0xFFU),
+                static_cast<uint8_t>(dims[i][1] >> 8), static_cast<uint8_t>(dims[i][1] & 0xFFU)
+            };
+            plat::VmostMsgView m;
+            m.addr = 0x0101U;
+            m.fblock = plat::kMostHudFblock;
+            m.inst = plat::kMostHudInst;
+            m.fkt = plat::kMostHudSize;
+            m.op = plat::kMostOpResultAck;
+            m.data = sz;
+            m.len = sizeof(sz);
+            hud.onMessage(m);
+        }
+        CHECK_EQ(static_cast<int>(plat::KombiMostHud::kPhaseReady), static_cast<int>(hud.phase()));
+
+        // Draw arrow and verify channel 2 + flush used.
+        const unsigned flushes_before = port.flushes;
+        hud.tick(2700U, port);
+        CHECK(hud.isShowing());
+        CHECK(port.flushes > flushes_before);
+
+        // finish() releases objects and gives 52/00 back first.
+        hud.finish(port);
+        CHECK(!hud.navRegistered());
+        CHECK(port.deregistered_before_first_pump);
+        CHECK(port.pumped_ms <= 2500);
+    }
+
+    // --- Run 2: leftover fields on cluster -> adopted without sending 0x200 ---
+    {
+        plat::KombiMostConfig cfg;
+        cfg.enabled = true;
+        cfg.off_file = "/tmp/nonexistent-kombi-off-test-file";
+        cfg.marker_file = "/tmp/test-kombi-most-adopt-marker";
+        cfg.navigation_file = nav_file;
+        cfg.ethernet_kombi_ip = "";
+        plat::KombiMostHud hud(cfg);
+        MockVmostPort port;
+
+        iap2::RouteGuidanceSnapshot snap;
+        snap.active = true;
+        snap.direction = iap2::kKombiDirStraight;
+        snap.distance = "500";
+        snap.unit = "m";
+        snap.street = "Moda Cd";
+        hud.updateGuidance(snap);
+
+        hud.tick(1000U, port);
+        const uint8_t reg_payload[] = {0x01U, 0x01U, 0x82U, 0x00U};
+        plat::VmostMsgView reg_msg;
+        reg_msg.fblock = plat::kMostRegistryFblock;
+        reg_msg.inst = plat::kMostRegistryInst;
+        reg_msg.fkt = plat::kMostRegistryFkt;
+        reg_msg.op = plat::kMostOpStatus;
+        reg_msg.data = reg_payload;
+        reg_msg.len = sizeof(reg_payload);
+        hud.onMessage(reg_msg);
+
+        // All 6 sizes read fine on a car without BMW nav -> adopt!
+        const uint16_t dims[6][2] = {
+            {272U, 200U}, {272U, 30U}, {80U, 30U}, {80U, 30U}, {176U, 126U}, {176U, 126U}
+        };
+        for (size_t i = 0U; i < 6U; ++i) {
+            hud.tick(1030U + static_cast<uint32_t>(i) * 30U, port);
+            const uint8_t sz[6] = {
+                0x00U, static_cast<uint8_t>(i + 1U),
+                static_cast<uint8_t>(dims[i][0] >> 8), static_cast<uint8_t>(dims[i][0] & 0xFFU),
+                static_cast<uint8_t>(dims[i][1] >> 8), static_cast<uint8_t>(dims[i][1] & 0xFFU)
+            };
+            plat::VmostMsgView m;
+            m.addr = 0x0101U;
+            m.fblock = plat::kMostHudFblock;
+            m.inst = plat::kMostHudInst;
+            m.fkt = plat::kMostHudSize;
+            m.op = plat::kMostOpResultAck;
+            m.data = sz;
+            m.len = sizeof(sz);
+            hud.onMessage(m);
+        }
+        CHECK_EQ(static_cast<int>(plat::KombiMostHud::kPhaseCreating), static_cast<int>(hud.phase()));
+
+        hud.tick(1300U, port);  // registers 52/00
+        plat::VmostMsgView cff;
+        cff.addr = 0x0101U;
+        cff.fblock = plat::kMostNavFblock;
+        cff.inst = plat::kMostNavInst;
+        cff.fkt = plat::kMostNavMovedFkt;
+        cff.op = plat::kMostOpStartResult;
+        hud.onMessage(cff);
+        hud.tick(1350U, port);
+        hud.tick(1400U, port);
+        hud.tick(2300U, port);  // adopts without sending 0x200!
+        CHECK(hud.fieldsCreated());
+        CHECK(hud.navRegistered());
+        bool sent_create = false;
+        for (size_t i = 0U; i < port.sent.size(); ++i) {
+            if (port.sent[i].fkt == plat::kMostHudCreate) {
+                sent_create = true;
+            }
+        }
+        CHECK(!sent_create);
+        hud.finish(port);
+        CHECK(!hud.navRegistered());
+    }
+
+    // --- Run 3: bounded stop N1 on silent cluster after 6 CreateInstance ---
+    {
+        plat::KombiMostConfig cfg;
+        cfg.enabled = true;
+        cfg.off_file = "/tmp/nonexistent-kombi-off-test-file";
+        cfg.marker_file = "/tmp/test-kombi-most-n1-marker";
+        cfg.navigation_file = nav_file;
+        cfg.ethernet_kombi_ip = "";
+        plat::KombiMostHud hud(cfg);
+        MockVmostPort port;
+
+        iap2::RouteGuidanceSnapshot snap;
+        snap.active = true;
+        snap.direction = iap2::kKombiDirRight;
+        snap.distance = "100";
+        snap.unit = "m";
+        hud.updateGuidance(snap);
+
+        hud.tick(1000U, port);
+        const uint8_t reg_payload[] = {0x01U, 0x01U, 0x82U, 0x00U};
+        plat::VmostMsgView reg_msg;
+        reg_msg.fblock = plat::kMostRegistryFblock;
+        reg_msg.inst = plat::kMostRegistryInst;
+        reg_msg.fkt = plat::kMostRegistryFkt;
+        reg_msg.op = plat::kMostOpStatus;
+        reg_msg.data = reg_payload;
+        reg_msg.len = sizeof(reg_payload);
+        hud.onMessage(reg_msg);
+        for (uint16_t f = 1U; f <= 6U; ++f) {
+            hud.tick(1020U + f * 30U, port);
+            const uint8_t err_payload[] = {0x00U, static_cast<uint8_t>(f), 0x07U};
+            plat::VmostMsgView m;
+            m.addr = 0x0101U;
+            m.fblock = plat::kMostHudFblock;
+            m.inst = plat::kMostHudInst;
+            m.fkt = plat::kMostHudSize;
+            m.op = plat::kMostOpErrorAck;
+            m.data = err_payload;
+            m.len = sizeof(err_payload);
+            hud.onMessage(m);
+        }
+        hud.tick(1300U, port);
+        plat::VmostMsgView cff;
+        cff.addr = 0x0101U;
+        cff.fblock = plat::kMostNavFblock;
+        cff.inst = plat::kMostNavInst;
+        cff.fkt = plat::kMostNavMovedFkt;
+        cff.op = plat::kMostOpStartResult;
+        hud.onMessage(cff);
+        hud.tick(1350U, port);
+        hud.tick(1400U, port);
+        hud.tick(2300U, port);  // 6 x 0x200 sent, cluster stays silent
+
+        hud.finish(port);
+        CHECK(!hud.navRegistered());
+        CHECK(port.deregistered_before_first_pump);
+        CHECK(port.pumped_ms <= 2500);
+    }
+
+    plat::removeFile(nav_file);
 }
 
 int main() {

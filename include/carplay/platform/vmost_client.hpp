@@ -27,6 +27,7 @@ namespace carplay {
 namespace platform {
 
 static const uint32_t kMostOpGet = 0x1U;
+static const uint32_t kMostOpStartResult = 0x2U;
 static const uint32_t kMostOpStartResultAck = 0x6U;
 // MOST OpType names (MOST spec): 0x9 is ErrorAck, the error reply to the *Ack operations
 // (StartResultAck, AbortAck, StartAck); 0xF is Error, the reply to Set/Get/Start without Ack.
@@ -106,6 +107,10 @@ struct VmostApi {
     int (*processMessages)();
     int (*disconnect)();
     int (*send)(void* msg);
+    // Optional symbols (resolved when present, not required for load()):
+    int (*fblockRegister)(uint8_t fblock, uint8_t inst);
+    int (*fblockDeregister)(uint8_t fblock, uint8_t inst);
+    int (*packetizerFlush)(uint16_t addr, uint8_t fblock, uint8_t inst, uint16_t fkt, int flags);
 
     VmostApi()
         : connect(NULL),
@@ -114,7 +119,10 @@ struct VmostApi {
           fileDescriptorGet(NULL),
           processMessages(NULL),
           disconnect(NULL),
-          send(NULL) {}
+          send(NULL),
+          fblockRegister(NULL),
+          fblockDeregister(NULL),
+          packetizerFlush(NULL) {}
 
     bool complete() const {
         return connect != NULL && shadowRegister != NULL && shadowDeregister != NULL &&
@@ -146,6 +154,10 @@ public:
     int (*processMessages)();
     int (*disconnect)();
     int (*send)(void*);
+    // Optional symbols for registering an owned FBlock (52/00) and flushing channel-2 batches.
+    int (*fblockRegister)(uint8_t, uint8_t);
+    int (*fblockDeregister)(uint8_t, uint8_t);
+    int (*packetizerFlush)(uint16_t, uint8_t, uint8_t, uint16_t, int);
 
 private:
     VmostClient(const VmostClient&) = delete;

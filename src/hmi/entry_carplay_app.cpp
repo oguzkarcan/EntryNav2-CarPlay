@@ -167,6 +167,8 @@ private:
 TouchSwitchHolder g_touch;
 bool g_page_visible = false;
 int g_touch_port_kept = -1;
+unsigned g_touch_logs = 0U;
+void touchPictureBack();
 bool g_ddp_reboot_logged = false;
 unsigned g_shown_text = rhmi::kTextDefault;
 unsigned g_shown_row = rhmi::kTextStart;
@@ -301,6 +303,7 @@ void resetSessionRuntimeState() {
         g_touch = TouchSwitchHolder();
         g_page_visible = false;
         g_touch_port_kept = -1;
+        g_touch_logs = 0U;
     }
     g_ddp_reboot_logged = false;
     g_shown_text = rhmi::kTextDefault;
@@ -1010,6 +1013,9 @@ public:
     virtual bool hardKeyAge(long* seconds) {
         return fileAgeSec(g_hard_key_file, seconds);
     }
+    virtual void pictureBack() {
+        touchPictureBack();
+    }
 };
 
 AppHoldIo g_hold_io;
@@ -1498,6 +1504,44 @@ void writeVehicleCodingFiles() {
            (lhd != rhd) ? driverSideLabel(rhd) : "unknown",
            matched_series ? matched_series : "unknown");
 
+    // 4b. Factory navigation coding (coding/NAVIGATION via pclKeyReadData; never reads VIN).
+    {
+        typedef int (*PclKeyReadDataFn)(unsigned int ldbid,
+                                        const char* resource,
+                                        unsigned int user,
+                                        unsigned int seat,
+                                        unsigned char* buffer,
+                                        int size);
+        void* sym_pcl = dlsym(RTLD_DEFAULT, "pclKeyReadData");
+        PclKeyReadDataFn key_read = NULL;
+        if (sym_pcl != NULL) {
+            memcpy(&key_read, &sym_pcl, sizeof(key_read));
+        }
+        unsigned char nav_block[kNavigationCodingRead];
+        memset(nav_block, 0, sizeof(nav_block));
+        const int nav_sz = (key_read != NULL)
+                               ? key_read(0U, kNavigationCodingKey, 0U, 0U,
+                                          nav_block, static_cast<int>(sizeof(nav_block)))
+                               : -1;
+        const int nav_var = navigationVariant(nav_block, nav_sz);
+        memset(nav_block, 0, sizeof(nav_block));
+        if (nav_var >= 0) {
+            char nav_line[8];
+            const int nlen = snprintf(nav_line, sizeof(nav_line), "%d\n", nav_var);
+            if (nlen > 0) {
+                writeFileAtomic(contract::kNavigationFile,
+                                reinterpret_cast<const uint8_t*>(nav_line),
+                                static_cast<size_t>(nlen));
+            }
+            appLog("navigation coding: variant=%d (%s)", nav_var,
+                   factoryNavigation(nav_var) ? "BMW factory nav" : "no BMW factory nav");
+        } else {
+            removeFile(contract::kNavigationFile);
+            appLog("navigation coding: unread (%s, rc=%d)",
+                   key_read != NULL ? "pclKeyReadData" : "no pcl symbol", nav_sz);
+        }
+    }
+
     // 5. iDrive touchscreen switch (CHmiInputManager::enableTouchDevice) + speed-lock variant
     //    0x5389 so software 202402191339 units that keep UDP 30567 do not react to touches
     //    behind CarPlay (EntryNav2-Android-Auto PR #286).
@@ -1755,10 +1799,32 @@ bool touchPortKeptOnce() {
         g_touch_port_kept = touchPortKeptOnHost(30567U) ? 1 : 0;
         appLog("iDrive touchscreen port %s",
                g_touch_port_kept
-                   ? "kept by iDrive: disabling iDrive touch while CarPlay is on screen"
+                   ? "kept by iDrive: disabling iDrive touch while CarPlay's picture is on top"
                    : "shared with service: leaving iDrive touch as-is");
     }
     return g_touch_port_kept == 1;
+}
+
+void logTouchAction(TouchSwitchHolder::Action a) {
+    if ((a != TouchSwitchHolder::kHandedBack && a != TouchSwitchHolder::kTakenAgain) ||
+        ++g_touch_logs > 40U) {
+        return;
+    }
+    if (a == TouchSwitchHolder::kTakenAgain) {
+        appLog("iDrive touchscreen: off again for iDrive, CarPlay back on top");
+        return;
+    }
+    appLog("iDrive touchscreen: given back to iDrive, %s",
+           g_hold.cameraWins()
+               ? "the camera or park assist covers CarPlay"
+               : (g_hold.popupAside()
+                      ? "an iDrive pop-up covers CarPlay"
+                      : "CarPlay's picture is not shown over its page"));
+}
+
+void touchPictureBack() {
+    TouchLock lock;
+    logTouchAction(g_touch.back(g_page_visible, &touchPortKeptOnce));
 }
 
 // ---- RHMI Action & State Handlers ----
@@ -2016,7 +2082,7 @@ bool onCarPlayVisible(void*, const BmwParcelStorage& p) {
         {
             TouchLock lock;
             g_page_visible = visible;
-            g_touch.shown(visible, &touchPortKeptOnce);
+            logTouchAction(g_touch.shown(visible, g_hold.pictureKeptAside(), &touchPortKeptOnce));
         }
         return true;
     } catch (...) {
@@ -2392,7 +2458,7 @@ void statusRun(void*) {
         g_hold.poll(d, monoSeconds());
         {
             TouchLock lock;
-            g_touch.poll(g_page_visible, d.onScreen(), &touchPortKeptOnce);
+            logTouchAction(g_touch.poll(g_page_visible, g_hold.pictureOnTop(d), &touchPortKeptOnce));
         }
         if (g_fw.post_runnable != NULL) {
             g_fw.post_runnable(g_run_app, &g_status_runnable, kStatusPollMs);

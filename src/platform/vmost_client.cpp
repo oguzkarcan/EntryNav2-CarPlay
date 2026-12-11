@@ -155,6 +155,9 @@ VmostClient::VmostClient()
       processMessages(NULL),
       disconnect(NULL),
       send(NULL),
+      fblockRegister(NULL),
+      fblockDeregister(NULL),
+      packetizerFlush(NULL),
       lib_(NULL),
       has_override_(false) {}
 
@@ -171,6 +174,9 @@ void VmostClient::clearFunctions() {
     processMessages = NULL;
     disconnect = NULL;
     send = NULL;
+    fblockRegister = NULL;
+    fblockDeregister = NULL;
+    packetizerFlush = NULL;
 }
 
 void VmostClient::setApiOverride(const VmostApi* api) {
@@ -199,6 +205,9 @@ VmostClient::Load VmostClient::load() {
         processMessages = override_api_.processMessages;
         disconnect = override_api_.disconnect;
         send = override_api_.send;
+        fblockRegister = override_api_.fblockRegister;
+        fblockDeregister = override_api_.fblockDeregister;
+        packetizerFlush = override_api_.packetizerFlush;
         return kLoaded;
     }
 
@@ -244,6 +253,9 @@ VmostClient::Load VmostClient::load() {
         unload();
         return kNoSymbols;
     }
+    resolveSymbol(lib_, "vmostFblockRegister", fblockRegister);
+    resolveSymbol(lib_, "vmostFblockDeregister", fblockDeregister);
+    resolveSymbol(lib_, "vmostMostPacketizerFlush", packetizerFlush);
     return kLoaded;
 #endif
 }

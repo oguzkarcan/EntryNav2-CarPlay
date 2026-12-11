@@ -305,6 +305,48 @@ inline std::string formatVehicleDisplayModel(VehicleBrand brand, const std::stri
     return std::string(vehicleBrandName(brand)) + " " + series;
 }
 
+// ---- Factory navigation coding (coding/NAVIGATION via pclKeyReadData) ----
+// Matches EntryNav2-Android-Auto nav_coding.hpp: variants 1, 2, 4, 6, 7, 9 (bitmask 0x2D6)
+// represent BMW factory navigation. Variant 0 (or any non-bitmask 0..15 value) = no BMW nav.
+
+static const char kNavigationCodingKey[] = "coding/NAVIGATION";
+static const int kNavigationCodingRead = 100;
+static const int kNavigationVariantByte = 9;
+static const unsigned kFactoryNavigationMask = 0x2D6U;
+
+inline int navigationVariant(const uint8_t* block, int size) {
+    if (block == NULL || size <= kNavigationVariantByte) {
+        return -1;
+    }
+    return static_cast<int>(block[kNavigationVariantByte] & 0x0FU);
+}
+
+inline bool factoryNavigation(int variant) {
+    return variant >= 0 && variant <= 15 && ((kFactoryNavigationMask >> variant) & 1U) != 0U;
+}
+
+inline bool parseNavigationVariant(const char* text, int& out) {
+    if (text == NULL) {
+        return false;
+    }
+    const size_t len = strcspn(text, "\r\n");
+    if (len < 1U || len > 2U) {
+        return false;
+    }
+    int v = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (text[i] < '0' || text[i] > '9') {
+            return false;
+        }
+        v = v * 10 + (text[i] - '0');
+    }
+    if (v < 0 || v > 15) {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
 }  // namespace platform
 }  // namespace carplay
 

@@ -263,6 +263,9 @@ public:
         (void)seconds;
         return false;
     }
+    /// Called right before a control message that may let CarPlay's picture back on screen
+    /// so iDrive's touchscreen can be turned off before the picture appears.
+    virtual void pictureBack() {}
 
 protected:
     ~HoldIo() {}
@@ -280,6 +283,8 @@ public:
     static const int kHardKeyS = 6;
     static const int kRadioBacksMax = 4;
     static const int kRadioWindowS = 10;
+    // Slightly before the daemon's 120 s popup safety limit returns CarPlay over an open popup.
+    static const int kPopupAsideS = 115;
 
     explicit HoldMachine(HoldIo& io);
 
@@ -312,6 +317,11 @@ public:
     bool waiting() const { return waiting_; }
     bool parkAssistOwns() const { return pdc_ == kParkAssistOn && !park_dismissed_; }
     bool cameraWins() const { return gear_ == kReverseGear || gear_pending_ || parkAssistOwns(); }
+    bool popupAside() const { return popup_.active() && !popup_lapsed_; }
+    bool pictureKeptAside() const { return cameraWins() || popupAside(); }
+    bool pictureOnTop(const ServiceState& service) const {
+        return service.onScreen() && !pictureKeptAside();
+    }
 
 private:
     void fireHold(const char* why, long now);
@@ -323,7 +333,8 @@ private:
     bool winBackRadioPage(long now);
     void flushGear(const char* why);
     void leaveParkAssist(const char* why);
-    void updatePopupPeek(bool covered, long now);
+    void updatePopupPeek(bool covered, bool overlay, long now);
+    void letPictureBack();
     void beginWait(long now);
     void askWithoutHold(long now);
     void bringIdrive(const ServiceState& service, long now);
@@ -331,6 +342,8 @@ private:
 
     HoldIo& io_;
     PopupPeek popup_;
+    long popup_since_;
+    bool popup_lapsed_;
 
     bool menu_focused_;
     bool cp_visible_;

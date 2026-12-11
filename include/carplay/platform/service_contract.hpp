@@ -17,7 +17,7 @@ namespace platform {
 namespace contract {
 
 // ---- Project version (kept in sync with VERSION and hmiapp/make_db.py) ----
-static const char* const kVersion = "0.2.10";
+static const char* const kVersion = "0.3.0";
 
 // ---- System partition binaries & plugin directory (/opt) ----
 static const char* const kSupervisor = "/opt/carplay/carplay-supervisor";
@@ -71,6 +71,7 @@ static const char* const kControllerFile = "/tmp/entry-carplayd-controller";
 static const char* const kBrandFile = "/tmp/entry-carplayd-brand";
 static const char* const kDriverSideFile = "/tmp/entry-carplayd-driver-side";
 static const char* const kSeriesFile = "/tmp/entry-carplayd-series";
+static const char* const kNavigationFile = "/tmp/entry-carplayd-navigation";
 
 // ---- Runtime file in /run (root-only tmpfs, cleared across reboot) ----
 // USB configuration hold flag tested by the installed udev override rule

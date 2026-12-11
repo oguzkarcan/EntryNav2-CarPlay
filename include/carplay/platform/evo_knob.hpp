@@ -259,6 +259,22 @@ public:
     virtual bool shadowRegister(uint8_t fblock, uint8_t inst) = 0;
     virtual void shadowDeregister(uint8_t fblock, uint8_t inst) = 0;
     virtual bool send(VmostMsgOut& msg) = 0;
+    // Register/deregister an owned FBlock (e.g. 52/00); returns 0 on success, -1 if unavailable.
+    virtual int fblock(uint8_t fblock_id, uint8_t inst, bool on) {
+        (void)fblock_id;
+        (void)inst;
+        (void)on;
+        return -1;
+    }
+    // Flush queued channel-2 packetizer calls as one 0x300 Start to addr's fblock/inst.
+    virtual int flush(uint16_t addr, uint8_t fblock_id, uint8_t inst) {
+        (void)addr;
+        (void)fblock_id;
+        (void)inst;
+        return -1;
+    }
+    // Pump incoming vMOST messages for up to `ms` milliseconds (only during finish()).
+    virtual void pump(int ms) { (void)ms; }
 };
 
 class VmostPeer {

@@ -995,20 +995,76 @@ void EvoKnob::run() {
 #ifndef _WIN32
         class KnobVmostPort : public VmostPort {
         public:
-            explicit KnobVmostPort(VmostClient& client) : client_(client) {}
-            virtual bool shadowRegister(uint8_t fblock, uint8_t inst) {
-                return client_.shadowRegister(fblock, inst) == 0;
+            KnobVmostPort(VmostClient& client, int vmost_fd, bool& connected_ref)
+                : client_(client), fd_(vmost_fd), connected_(connected_ref) {}
+            virtual bool shadowRegister(uint8_t fblock_id, uint8_t inst) {
+                return client_.shadowRegister(fblock_id, inst) == 0;
             }
-            virtual void shadowDeregister(uint8_t fblock, uint8_t inst) {
-                client_.shadowDeregister(fblock, inst);
+            virtual void shadowDeregister(uint8_t fblock_id, uint8_t inst) {
+                client_.shadowDeregister(fblock_id, inst);
             }
             virtual bool send(VmostMsgOut& msg) {
                 return client_.send(&msg) == 0;
             }
+            virtual int fblock(uint8_t fblock_id, uint8_t inst, bool on) {
+                if (on) {
+                    return client_.fblockRegister != NULL
+                               ? client_.fblockRegister(fblock_id, inst)
+                               : -1;
+                }
+                return client_.fblockDeregister != NULL
+                           ? client_.fblockDeregister(fblock_id, inst)
+                           : -1;
+            }
+            virtual int flush(uint16_t addr, uint8_t fblock_id, uint8_t inst) {
+                if (client_.packetizerFlush == NULL) {
+                    return -1;
+                }
+                return client_.packetizerFlush(addr, fblock_id, inst, 0x300U, 0);
+            }
+            virtual void pump(int ms) {
+                if (ms <= 0 || !connected_ || fd_ < 0) {
+                    return;
+                }
+                const uint32_t start_ms = monoMs32();
+                for (;;) {
+                    const uint32_t elapsed = static_cast<uint32_t>(monoMs32() - start_ms);
+                    if (elapsed >= static_cast<uint32_t>(ms)) {
+                        break;
+                    }
+                    struct pollfd pf;
+                    pf.fd = fd_;
+                    pf.events = POLLIN;
+                    pf.revents = 0;
+                    const int rem = ms - static_cast<int>(elapsed);
+                    const int pr = poll(&pf, 1, rem);
+                    if (pr < 0) {
+                        if (errno == EINTR) {
+                            continue;
+                        }
+                        break;
+                    }
+                    if (pr == 0) {
+                        break;
+                    }
+                    if (pf.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                        connected_ = false;
+                        break;
+                    }
+                    if (pf.revents & POLLIN) {
+                        if (client_.processMessages() != 0) {
+                            connected_ = false;
+                            break;
+                        }
+                    }
+                }
+            }
         private:
             VmostClient& client_;
+            int fd_;
+            bool& connected_;
         };
-        KnobVmostPort peer_port(vmost_);
+        KnobVmostPort peer_port(vmost_, fd, connected_);
 
         for (;;) {
             {

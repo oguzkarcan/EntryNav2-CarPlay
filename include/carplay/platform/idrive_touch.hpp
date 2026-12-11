@@ -78,10 +78,13 @@ public:
     enum Action {
         kNothing = 0,
         kTurnedOff = 1,
-        kTurnedOn = 2
+        kTurnedOn = 2,
+        kHandedBack = 3,
+        kTakenAgain = 4
     };
 
-    TouchSwitchHolder() : sw_(), holding_(false), unheld_polls_(0U) {}
+    TouchSwitchHolder()
+        : sw_(), holding_(false), handed_back_(false), unheld_polls_(0U), covered_polls_(0U) {}
 
     void set(const IdriveTouchSwitch& sw) { sw_ = sw; }
 
@@ -92,41 +95,64 @@ public:
     }
 
     bool holding() const { return holding_; }
+    bool handedBack() const { return handed_back_; }
 
-    Action shown(bool visible, bool (*port_kept)()) {
+    Action shown(bool visible, bool kept_aside, bool (*port_kept)()) {
         if (!visible) {
+            covered_polls_ = 0U;
+            handed_back_ = false;
             return release();
         }
-        if (holding_ || !usable() || port_kept == NULL || !port_kept() ||
-            !sw_.is_enabled(sw_.manager, kIdriveTouchScreenDevice)) {
+        if (kept_aside) {
             return kNothing;
         }
-        sw_.enable(sw_.manager, false, kIdriveTouchScreenDevice);
-        holding_ = true;
-        return kTurnedOff;
+        return takeOff(port_kept);
     }
 
-    // Status poll (once per second): whether state 13 is shown, and whether CarPlay's video is
-    // on screen. When CarPlay is on screen without the blank page (iDrive refused it over one of
-    // its screens, #266), disable iDrive touch from the second poll in a row so a hard key that
-    // took iDrive elsewhere reaches the service first; re-enable as soon as the picture leaves.
-    // While the blank page is shown, shown() owns the switch.
-    Action poll(bool page_visible, bool on_screen, bool (*port_kept)()) {
-        if (page_visible) {
-            unheld_polls_ = 0U;
+    Action shown(bool visible, bool (*port_kept)()) {
+        return shown(visible, false, port_kept);
+    }
+
+    // CarPlay's picture is about to come back on screen (HoldIo::pictureBack): turn iDrive touch
+    // off immediately while the blank page is shown, before the picture appears.
+    Action back(bool page_visible, bool (*port_kept)()) {
+        if (!page_visible) {
             return kNothing;
         }
-        if (!on_screen) {
+        return takeOff(port_kept);
+    }
+
+    // Status poll (once per second): whether state 13 is shown, and whether CarPlay's picture is
+    // on top (HoldMachine::pictureOnTop). With the blank page shown: off while picture is on top,
+    // handed back to iDrive at the second poll in a row with picture aside (camera/PDC/popup).
+    // Without the blank page: off from the second poll in a row with picture on top; on otherwise.
+    Action poll(bool page_visible, bool on_top, bool (*port_kept)()) {
+        if (page_visible) {
+            unheld_polls_ = 0U;
+            if (on_top) {
+                return takeOff(port_kept);
+            }
+            if (++covered_polls_ < 2U || !holding_) {
+                return kNothing;
+            }
+            release();
+            handed_back_ = true;
+            return kHandedBack;
+        }
+        covered_polls_ = 0U;
+        handed_back_ = false;
+        if (!on_top) {
             unheld_polls_ = 0U;
             return release();
         }
         if (++unheld_polls_ < 2U) {
             return kNothing;
         }
-        return shown(true, port_kept);
+        return takeOff(port_kept);
     }
 
     Action release() {
+        handed_back_ = false;
         if (!holding_) {
             return kNothing;
         }
@@ -136,9 +162,24 @@ public:
     }
 
 private:
+    Action takeOff(bool (*port_kept)()) {
+        covered_polls_ = 0U;
+        const bool again = handed_back_;
+        handed_back_ = false;
+        if (holding_ || !usable() || port_kept == NULL || !port_kept() ||
+            !sw_.is_enabled(sw_.manager, kIdriveTouchScreenDevice)) {
+            return kNothing;
+        }
+        sw_.enable(sw_.manager, false, kIdriveTouchScreenDevice);
+        holding_ = true;
+        return again ? kTakenAgain : kTurnedOff;
+    }
+
     IdriveTouchSwitch sw_;
     bool holding_;
+    bool handed_back_;
     unsigned unheld_polls_;
+    unsigned covered_polls_;
 };
 
 }  // namespace platform
