@@ -48,7 +48,6 @@
 #include "carplay/platform/session_server.hpp"
 #include "carplay/platform/thread.hpp"
 #include "carplay/platform/vehicle_coding.hpp"
-#include "carplay/platform/vehicle_license.hpp"
 #include "carplay/platform/volume_state.hpp"
 
 namespace carplay {
@@ -135,18 +134,6 @@ struct CarPlayDaemonConfig {
     MfiI2cConfig mfi_i2c_config;
     DdpHandoffConfig ddp_handoff_config;
 
-    /// Per-vehicle hardware-bound Ed25519 license & mutual binary integrity enforcement
-    /// (enabled by default in `-DCARPLAY_ENFORCE_LICENSE=1` production ARM builds).
-    bool enforce_license;
-    std::string license_file;
-    std::string license_sysfs_root;
-    bool has_license_pubkey_override;
-    uint8_t license_pubkey_override[32];
-    std::string integrity_file;
-    std::string peer_plugin_path;
-    bool has_release_pubkey_override;
-    uint8_t release_pubkey_override[32];
-
     CarPlayDaemonConfig()
         : control_port(7000U),
           bind_loopback_only(false),
@@ -198,17 +185,7 @@ struct CarPlayDaemonConfig {
           media_config(),
           connectivity_config(),
           mfi_i2c_config(),
-          ddp_handoff_config(),
-          enforce_license(isLicenseEnforcementCompiledIn()),
-          license_file(),
-          license_sysfs_root(),
-          has_license_pubkey_override(false),
-          integrity_file(),
-          peer_plugin_path(),
-          has_release_pubkey_override(false) {
-        memset(license_pubkey_override, 0, sizeof(license_pubkey_override));
-        memset(release_pubkey_override, 0, sizeof(release_pubkey_override));
-    }
+          ddp_handoff_config() {}
 };
 
 class CarPlayDaemon : public session::SessionListener,
@@ -367,7 +344,6 @@ private:
     void applyDayNight(int val);
     void activateSessionFocus();
     bool ensureVideoStarted();
-    bool checkRuntimeAuthorization(VehicleLicense* out_license);
     bool peerProjectionOnScreen(int64_t now_ms);
     bool startMfiAndConnectivity();
     void recordDdpNeedsReboot(const char* reason);
@@ -452,8 +428,6 @@ private:
     int64_t breadcrumb_ms_;
     uint64_t breadcrumb_writes_;
     float picture_opacity_;
-    bool license_verified_;
-    std::string verified_license_id_;
 };
 
 }  // namespace platform

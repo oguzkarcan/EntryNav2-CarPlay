@@ -129,9 +129,7 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       breadcrumb_state_(-1),
       breadcrumb_ms_(0),
       breadcrumb_writes_(0U),
-      picture_opacity_(1.0f),
-      license_verified_(false),
-      verified_license_id_() {}
+      picture_opacity_(1.0f) {}
 
 CarPlayDaemon::~CarPlayDaemon() {
     stop();
@@ -146,30 +144,6 @@ bool CarPlayDaemon::start() {
     ddp_was_stopped_ = false;
     ddp_needs_reboot_ = false;
     session_focus_initialized_ = false;
-    license_verified_ = false;
-    verified_license_id_.clear();
-
-    if (config_.enforce_license || isLicenseEnforcementCompiledIn()) {
-        VehicleLicense lic;
-        if (!checkRuntimeAuthorization(&lic)) {
-            startup_failure_ = true;
-            return false;
-        }
-        license_verified_ = true;
-        verified_license_id_ = lic.license_id;
-#if !defined(CARPLAY_COMMERCIAL_LOCK) || (CARPLAY_COMMERCIAL_LOCK == 0)
-        CARPLAY_LOG_INFO("license", "CarPlayDaemon: license verified id=%s dealer=%s features=%s",
-                         lic.license_id.c_str(), lic.dealer_id.c_str(), lic.features.c_str());
-#endif
-        if (!licenseAllowsFeature(lic, "wireless")) {
-            config_.enable_wireless = false;
-            config_.connectivity_config.enable_wireless = false;
-        }
-        if (!licenseAllowsFeature(lic, "wired")) {
-            config_.enable_wired = false;
-            config_.connectivity_config.enable_wired = false;
-        }
-    }
 
     if (!reactor_.init()) {
         CARPLAY_LOG_ERROR("daemon", "CarPlayDaemon: Reactor::init() failed");
@@ -1116,74 +1090,6 @@ void CarPlayDaemon::writeBreadcrumb(const char* note) {
                     static_cast<size_t>(n));
 }
 
-bool CarPlayDaemon::checkRuntimeAuthorization(VehicleLicense* out_license) {
-    const std::string lic_path =
-        config_.license_file.empty() ? joinPath(config_.data_dir, kLicenseFileName)
-                                     : config_.license_file;
-    const std::string sysfs =
-        isCommercialLockCompiledIn() ? std::string() : config_.license_sysfs_root;
-    const uint8_t* pub_override =
-        (!isCommercialLockCompiledIn() && config_.has_license_pubkey_override)
-            ? config_.license_pubkey_override
-            : NULL;
-    VehicleLicense lic;
-    std::string lic_err;
-    const LicenseVerifyResult lres =
-        verifyVehicleLicenseFile(lic_path, sysfs, lic, lic_err, pub_override);
-    if (lres != kLicenseValid) {
-#if defined(CARPLAY_COMMERCIAL_LOCK) && (CARPLAY_COMMERCIAL_LOCK != 0)
-        CARPLAY_LOG_ERROR("daemon", "init check failed (%d:%s)",
-                          static_cast<int>(lres), licenseVerifyResultName(lres));
-#else
-        CARPLAY_LOG_ERROR("license", "CarPlayDaemon: license check failed (%s): %s",
-                          licenseVerifyResultName(lres), lic_err.c_str());
-#endif
-        return false;
-    }
-
-    // Mutual integrity: verify signed integrity.sig + live SHA-256 of libEntryCarPlay.so
-    // (always enforced in commercial lock builds, or whenever integrity_file is configured).
-    const bool check_integrity =
-        isCommercialLockCompiledIn() || !config_.integrity_file.empty();
-    if (check_integrity) {
-        const std::string int_path =
-            isCommercialLockCompiledIn()
-                ? std::string(contract::kIntegrityFile)
-                : config_.integrity_file;
-        const std::string peer_path =
-            isCommercialLockCompiledIn()
-                ? std::string(contract::kPluginSharedLib)
-                : (config_.peer_plugin_path.empty() ? std::string(contract::kPluginSharedLib)
-                                                    : config_.peer_plugin_path);
-        const uint8_t* rel_pub_override =
-            (!isCommercialLockCompiledIn() && config_.has_release_pubkey_override)
-                ? config_.release_pubkey_override
-                : NULL;
-        std::string int_err;
-        if (!verifyPeerBinaryIntegrity(int_path, peer_path, false, int_err, rel_pub_override)) {
-#if defined(CARPLAY_COMMERCIAL_LOCK) && (CARPLAY_COMMERCIAL_LOCK != 0)
-            CARPLAY_LOG_ERROR("daemon", "init check failed (6:%s)", int_err.c_str());
-#else
-            CARPLAY_LOG_ERROR("license", "CarPlayDaemon: peer integrity check failed: %s",
-                              int_err.c_str());
-#endif
-            return false;
-        }
-        // On the real head unit, EntryCarPlay is a copy of libEntryCarPlay.so loaded by HmiMain3D.
-        if (isCommercialLockCompiledIn() && pathExists(contract::kPluginLibrary)) {
-            if (!verifyPeerBinaryIntegrity(int_path, contract::kPluginLibrary, false, int_err, NULL)) {
-                CARPLAY_LOG_ERROR("daemon", "init check failed (7:%s)", int_err.c_str());
-                return false;
-            }
-        }
-    }
-
-    if (out_license != NULL) {
-        *out_license = lic;
-    }
-    return true;
-}
-
 bool CarPlayDaemon::ensureVideoStarted() {
     if (!config_.enable_video) {
         return false;
@@ -1246,14 +1152,6 @@ void CarPlayDaemon::activateSessionFocus() {
 // ---- session::SessionListener ----
 
 void CarPlayDaemon::onSessionActive(session::Session& /*session*/) {
-    if (config_.enforce_license || isLicenseEnforcementCompiledIn()) {
-        if (!license_verified_ || !checkRuntimeAuthorization(NULL)) {
-            license_verified_ = false;
-            startup_failure_ = true;
-            requestStop();
-            return;
-        }
-    }
     connectivity_.onAirPlaySessionStarted();
     video_.setFramePacingMs(connectivity_.activeTransport() == kActiveWireless
                                 ? config_.wireless_frame_pacing_ms

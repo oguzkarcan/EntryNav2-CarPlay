@@ -96,7 +96,7 @@ TEST_HDRS   := $(wildcard tests/*.hpp)
 TEST_SRCS := $(sort $(wildcard tests/test_*.cpp))
 TEST_BINS := $(patsubst tests/%.cpp,$(BUILD_DIR)/%$(BIN_EXT),$(TEST_SRCS))
 
-.PHONY: all core platform daemon hmiapp hmiapp-res install-layout tests test-host fuzz carlib-smoke clean arm-core arm-platform arm-daemon arm-hmiapp arm-release
+.PHONY: all core platform daemon hmiapp hmiapp-res install-layout tests test-host fuzz carlib-smoke clean arm-core arm-platform arm-daemon arm-hmiapp
 
 all: test-host
 
@@ -191,10 +191,6 @@ ARM_MAKE_VARS = CXX=$(ARM_CXX) CC=$(ARM_CC) AR=$(ARM_AR) \
 		BUILD_DIR=build/arm-entrynav2 TARGET_OS=linux \
 		CXXFLAGS="-std=gnu++0x -O2 -march=armv7-a -mfpu=neon -mfloat-abi=hard $(COMMON_WARN)"
 
-ARM_RELEASE_MAKE_VARS = CXX=$(ARM_CXX) CC=$(ARM_CC) AR=$(ARM_AR) \
-		BUILD_DIR=build/arm-release TARGET_OS=linux \
-		CXXFLAGS="-std=gnu++0x -O2 -march=armv7-a -mfpu=neon -mfloat-abi=hard -DCARPLAY_ENFORCE_LICENSE=1 -DCARPLAY_COMMERCIAL_LOCK=1 $(COMMON_WARN)"
-
 arm-core:
 	$(MAKE) $(ARM_MAKE_VARS) core
 
@@ -206,12 +202,6 @@ arm-daemon:
 
 arm-hmiapp:
 	$(MAKE) $(ARM_MAKE_VARS) EVO=1 hmiapp
-
-arm-release:
-	$(MAKE) $(ARM_RELEASE_MAKE_VARS) EVO=1 daemon hmiapp
-	$(ARM_STRIP) --strip-all build/arm-release/carplayd
-	$(ARM_STRIP) --strip-unneeded build/arm-release/libEntryCarPlay.so
-	$(MAKE) $(ARM_RELEASE_MAKE_VARS) EVO=1 hmiapp-res install-layout
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)

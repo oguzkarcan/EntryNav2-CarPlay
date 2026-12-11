@@ -26,7 +26,6 @@
 #include "carplay/platform/log.hpp"
 #include "carplay/platform/log_copy.hpp"
 #include "carplay/platform/service_contract.hpp"
-#include "carplay/platform/vehicle_license.hpp"
 
 namespace carplay {
 namespace platform {
@@ -821,10 +820,6 @@ bool verifyUpdateArchive(const std::string& archive,
 
 std::vector<Ed25519PublicKeyBytes> loadTrustedUpdateKeys(const std::string& data_dir) {
     std::vector<Ed25519PublicKeyBytes> keys;
-    Ed25519PublicKeyBytes builtin_pk;
-    getBuiltInReleasePublicKey(builtin_pk.bytes);
-    keys.push_back(builtin_pk);
-#if !defined(CARPLAY_COMMERCIAL_LOCK) || (CARPLAY_COMMERCIAL_LOCK == 0)
     const std::string base = data_dir.empty() ? std::string(contract::kDataDir) : data_dir;
     const std::string key_file = base + "/update-pubkey.hex";
     std::vector<uint8_t> raw;
@@ -834,9 +829,6 @@ std::vector<Ed25519PublicKeyBytes> loadTrustedUpdateKeys(const std::string& data
             keys.push_back(pk);
         }
     }
-#else
-    (void)data_dir;
-#endif
     return keys;
 }
 
