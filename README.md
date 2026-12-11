@@ -5,7 +5,7 @@
 # EntryNav2 (EntryEvo) Apple CarPlay
 
 **Apple CarPlay in BMW iDrive on the EntryNav2 (`HU_ENTRYNAV2`) head unit, over USB or wireless.**<br>
-No MMI box, no extra screen, and runs cleanly alongside OEM BMW Bluetooth audio and [`EntryNav2-Android-Auto`](https://github.com/Jiraiya43/EntryNav2-Android-Auto).
+No MMI box, no extra screen, and runs cleanly alongside OEM BMW / MINI Bluetooth audio and [`EntryNav2-Android-Auto`](https://github.com/Jiraiya43/EntryNav2-Android-Auto).
 
 [![CI](https://github.com/oguzkarcan/EntryNav2-CarPlay/actions/workflows/ci.yml/badge.svg)](https://github.com/oguzkarcan/EntryNav2-CarPlay/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/oguzkarcan/EntryNav2-CarPlay?sort=semver)](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases)
@@ -31,7 +31,7 @@ Wired USB CarPlay (iAP2 over USB + CDC-NCM TAP IPv6 + shared `/dev/i2c-0` MFi au
 </td>
 <td width="50%" valign="top">
 
-**🎛️ Native BMW controls**<br>
+**🎛️ Native BMW and MINI controls**<br>
 F-series 5-key ZBE3 and G-series controller mapping (auto-detected without reading VIN), hard keys, touchscreen switch, and steering wheel voice button (short press starts Siri while keeping long-press vehicle voice).
 
 </td>
