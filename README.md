@@ -11,8 +11,10 @@ No MMI box, no extra screen, and runs cleanly alongside OEM BMW Bluetooth audio 
 [![Release](https://img.shields.io/github/v/release/oguzkarcan/EntryNav2-CarPlay?sort=semver)](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases)
 [![Downloads](https://img.shields.io/github/downloads/oguzkarcan/EntryNav2-CarPlay/total?color=success)](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases)
 [![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)](LICENSE)
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub-EA4AAA?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/oguzkarcan)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/oguzkarcan)
 
-[Quick start](#quick-start) · [Screenshots](#screenshots) · [Status](#status) · [Installation](#installation) · [Building](#building-from-source) · [Acknowledgements](#acknowledgements)
+[Quick start](#quick-start) · [Screenshots](#screenshots) · [Status](#status) · [Installation](#installation) · [Building](#building-from-source) · [Support](#support) · [Acknowledgements](#acknowledgements)
 
 </div>
 
@@ -168,6 +170,13 @@ make test-host                                           # build & run all 55 ho
 make arm-daemon arm-hmiapp                               # cross-compile ARMv7 binaries (GCC 4.7.2 armhf)
 make BUILD_DIR=build/arm-entrynav2 hmiapp-res install-layout
 ```
+
+## Support
+
+EntryNav2-CarPlay is free for personal, noncommercial use. If it helped you and you would like to support ongoing development and vehicle testing:
+
+[![GitHub Sponsors](https://img.shields.io/badge/Sponsor%20on-GitHub%20Sponsors-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/oguzkarcan)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-oguzkarcan-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/oguzkarcan)
 
 ## Acknowledgements
 
