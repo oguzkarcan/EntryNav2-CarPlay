@@ -18,8 +18,6 @@ No MMI box, no extra screen, and runs cleanly alongside OEM BMW Bluetooth audio 
 
 </div>
 
-> [!WARNING]
-> This is experimental software that installs files on your car's head unit. It has been developed and verified on **one car** (`2017 BMW F20 HU_ENTRYNAV2`, software `202402191339`). Keep the car parked during installation and **never turn off ignition while `/` is mounted read-write**. Not affiliated with Apple Inc. or BMW AG.
 
 ## Features
 
