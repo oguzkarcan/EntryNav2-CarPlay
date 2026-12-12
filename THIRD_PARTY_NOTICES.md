@@ -1,12 +1,14 @@
 # Legal & Third-Party Notices
 
-## License (Noncommercial Use Only)
+## License
 
-EntryNav2-CarPlay is made available under the **PolyForm Noncommercial License 1.0.0** (see [LICENSE](LICENSE)).
+EntryNav2-CarPlay is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version** (see [LICENSE](LICENSE)).
 
-> Required Notice: Copyright (c) 2026 Oğuz Karcan - EntryNav2-CarPlay
+Copyright (c) 2026 Oğuz Karcan - EntryNav2-CarPlay
 
-Personal, educational, and other noncommercial uses are permitted under the terms of the PolyForm Noncommercial License 1.0.0. Commercial use, resale, or commercial distribution is prohibited without separate written authorization from all relevant rights holders.
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+**Exception pending:** files whose header says they are derived from EntryNav2-Android-Auto remain under the PolyForm Noncommercial License 1.0.0 until their author agrees to GPL-3.0 relicensing or they are rewritten.
 
 ---
 
@@ -36,7 +38,7 @@ Personal, educational, and other noncommercial uses are permitted under the term
 - **Copyright:** Copyright (C) 2025-2026 Lasse Heitgres
 - **Scope:** LIVI is the original CarPlay stack that xcertplay and DiPlay were ported from. The CarPlay protocol code in this project (iAP2, AirPlay/CarPlay session, wired USB transport) therefore derives from LIVI through those ports.
 
-> **License status:** the CarPlay core derives from GPL-3.0 code (LIVI → xcertplay → DiPlay), while parts of the BMW platform layer derive from EntryNav2-Android-Auto (PolyForm Noncommercial 1.0.0). We are working with the upstream authors to resolve this, with the goal of releasing the project under GPL-3.0.
+> **License status:** the project is GPL-3.0-or-later because its CarPlay core derives from LIVI (via xcertplay and DiPlay). The EntryNav2-Android-Auto-derived files listed above keep their PolyForm Noncommercial notice while GPL-3.0 relicensing permission is requested from their author.
 
 ### Monocypher (`4.0.3`)
 - **Source:** <https://monocypher.org/> (`third_party/monocypher/`)

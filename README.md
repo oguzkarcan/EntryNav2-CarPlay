@@ -10,7 +10,7 @@ No MMI box, no extra screen, and runs cleanly alongside OEM BMW / MINI Bluetooth
 [![CI](https://github.com/oguzkarcan/EntryNav2-CarPlay/actions/workflows/ci.yml/badge.svg)](https://github.com/oguzkarcan/EntryNav2-CarPlay/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/oguzkarcan/EntryNav2-CarPlay?sort=semver)](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases)
 [![Downloads](https://img.shields.io/github/downloads/oguzkarcan/EntryNav2-CarPlay/total?color=success)](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases)
-[![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 [![Sponsor](https://img.shields.io/badge/Sponsor-GitHub-EA4AAA?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/oguzkarcan)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/oguzkarcan)
 
@@ -171,7 +171,7 @@ make BUILD_DIR=build/arm-entrynav2 hmiapp-res install-layout
 
 ## Support
 
-EntryNav2-CarPlay is free for personal, noncommercial use. If it helped you and you would like to support ongoing development and vehicle testing:
+EntryNav2-CarPlay is free and open source. If it helped you and you would like to support ongoing development and vehicle testing:
 
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor%20on-GitHub%20Sponsors-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/oguzkarcan)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-oguzkarcan-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/oguzkarcan)
@@ -186,9 +186,11 @@ EntryNav2-CarPlay is free for personal, noncommercial use. If it helped you and 
 
 ## License & Disclaimer
 
-> **License status:** the CarPlay core derives from GPL-3.0 code (LIVI → xcertplay → DiPlay) and parts of the BMW layer from EntryNav2-Android-Auto (PolyForm Noncommercial). We are working with the upstream authors to move the project to GPL-3.0. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+© 2026 Oğuz Karcan. EntryNav2-CarPlay is free software under the **[GNU General Public License v3.0 or later](LICENSE)**. You may use, modify, and share it, including commercially, as long as you keep the license and notices, and anyone who distributes modified versions also publishes their source under the GPL.
 
-© 2026 Oğuz Karcan, under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**: personal and noncommercial use, modification, and sharing are permitted as long as the license and required notices are kept with every copy. Commercial use, resale, or commercial distribution is prohibited.
+The CarPlay core derives from [LIVI](https://github.com/f-io/LIVI) (GPL-3.0-or-later) through xcertplay and DiPlay.
+
+> **Files derived from EntryNav2-Android-Auto:** some files in the BMW platform layer derive from [EntryNav2-Android-Auto](https://github.com/Jiraiya43/EntryNav2-Android-Auto) by Jiraiya43, which is licensed under PolyForm Noncommercial 1.0.0. Those files keep their original notice, and their noncommercial terms still apply, until the author agrees to GPL-3.0 relicensing or the files are rewritten. Do not use them commercially. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 > Required Notice: Copyright (c) 2026 Oğuz Karcan - EntryNav2-CarPlay
 
