@@ -25,6 +25,19 @@ Personal, educational, and other noncommercial uses are permitted under the term
 - **Copyright:** Copyright (c) DiPlay contributors
 - **Scope:** Reference and derived C++11 protocol implementations for iOS wired USBMUX v2, Apple Lockdown pairing, iAP2 link/session state machines, and AirPlay CarPlay bring-up.
 
+### xcertplay
+- **Source:** <https://github.com/shilapi/xcertplay>
+- **License:** GNU General Public License v3.0 (`GPL-3.0`)
+- **Scope:** DiPlay is derived from xcertplay. Several CarPlay core files still carry xcertplay source paths and identifiers (for example `com.shilapi.xcertplay`).
+
+### LIVI
+- **Source:** <https://github.com/f-io/LIVI>
+- **License:** GNU General Public License v3.0 or later (`GPL-3.0-or-later`)
+- **Copyright:** Copyright (C) 2025-2026 Lasse Heitgres
+- **Scope:** LIVI is the original CarPlay stack that xcertplay and DiPlay were ported from. The CarPlay protocol code in this project (iAP2, AirPlay/CarPlay session, wired USB transport) therefore derives from LIVI through those ports.
+
+> **License status:** the CarPlay core derives from GPL-3.0 code (LIVI → xcertplay → DiPlay), while parts of the BMW platform layer derive from EntryNav2-Android-Auto (PolyForm Noncommercial 1.0.0). We are working with the upstream authors to resolve this, with the goal of releasing the project under GPL-3.0.
+
 ### Monocypher (`4.0.3`)
 - **Source:** <https://monocypher.org/> (`third_party/monocypher/`)
 - **License:** Dual-licensed under **BSD-2-Clause OR CC0-1.0** ([third_party/monocypher/LICENCE.md](third_party/monocypher/LICENCE.md))

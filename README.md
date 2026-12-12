@@ -181,8 +181,12 @@ EntryNav2-CarPlay is free for personal, noncommercial use. If it helped you and 
 - **[EntryNav2-Android-Auto](https://github.com/Jiraiya43/EntryNav2-Android-Auto)** by **Jiraiya43** (`PolyForm-Noncommercial-1.0.0`) — huge thanks for the foundational `HU_ENTRYNAV2` research and platform integration reference: RHMI HMI plugin ABI, Wayland/IVI Volume Pill overlay, vehicle coding auto-detection, safe-mode deployment guards, 6WA/KOMBI MOST navigation integration, and VMOST/ALPS/OMAP platform bindings.
   > Required Notice: Copyright (c) 2026 Jiraiya43 - EntryNav2 (EntryEvo) Android Auto
 - **[DiPlay](https://github.com/shihabal3amri/DiPlay)** (`GPL-3.0`) — protocol reference for iOS wired USBMUX v2, Apple Lockdown pairing/`StartService("com.apple.carkit.service")`, iAP2 link/control sessions, and AirPlay CarPlay bring-up.
+- **[LIVI](https://github.com/f-io/LIVI)** by Lasse Heitgres (`GPL-3.0-or-later`) — the original CarPlay stack. xcertplay and DiPlay are ports of LIVI, so the CarPlay protocol code here derives from LIVI.
+- **[xcertplay](https://github.com/shilapi/xcertplay)** (`GPL-3.0`) — the port of LIVI that DiPlay is based on.
 
 ## License & Disclaimer
+
+> **License status:** the CarPlay core derives from GPL-3.0 code (LIVI → xcertplay → DiPlay) and parts of the BMW layer from EntryNav2-Android-Auto (PolyForm Noncommercial). We are working with the upstream authors to move the project to GPL-3.0. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 © 2026 Oğuz Karcan, under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**: personal and noncommercial use, modification, and sharing are permitted as long as the license and required notices are kept with every copy. Commercial use, resale, or commercial distribution is prohibited.
 
