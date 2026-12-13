@@ -124,3 +124,20 @@ according to `docs/ANDROID_INSTALLER_PLAN.md`.
 - Step C2 tries `tar -xzf /tmp/entrynav2-carplay.tar.gz -C /tmp/carplay-stage` first and, if
   BusyBox returns non-zero, automatically falls back to
   `gzip -dc /tmp/entrynav2-carplay.tar.gz | tar -xf - -C /tmp/carplay-stage`.
+
+## P6 — Android Auto Installer Tab
+
+### 14. A6 `remount,ro` non-fatal readback + `EXIT INT TERM` trap
+- `AndroidAutoScript.cmdA6Install` runs the verbatim step 3 commands from
+  `Jiraiya43/EntryNav2-Android-Auto` `docs/INSTALLATION.md` (`v1.0.0`) under `set -e` with a
+  `trap cleanup_ro EXIT INT TERM` that always runs `sync || true; mount -o remount,ro / || true`
+  if any step aborts while `/` is mounted `rw`.
+- On the normal path, `mount -o remount,ro /` logs a non-fatal warning if `/` is still busy
+  (as upstream `INSTALLATION.md` documents when upgrading while `HmiMain3D` maps the old plugin)
+  so the final `cd / && md5sum -c` readback still executes before reboot.
+
+### 15. Android Auto uninstall links to upstream docs instead of running commands
+- At `v1.0.0`, `docs/MAINTENANCE.md` does not specify an automated uninstall, and
+  `docs/INSTALLATION.md#uninstalling` depends on whether `/opt/hmi/data/ro/Plugins` existed
+  before installation. Per §6.2, the app links to the upstream doc for the selected tag and
+  does not run an uninstall script automatically.

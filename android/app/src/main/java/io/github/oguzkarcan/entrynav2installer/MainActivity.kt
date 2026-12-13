@@ -38,6 +38,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import io.github.oguzkarcan.entrynav2installer.ui.androidauto.AndroidAutoScreen
 import io.github.oguzkarcan.entrynav2installer.ui.carplay.CarPlayScreen
 import io.github.oguzkarcan.entrynav2installer.ui.common.ConnectionCard
 import io.github.oguzkarcan.entrynav2installer.ui.common.ConnectionViewModel
@@ -123,9 +124,7 @@ private fun InstallerRoot(
                     connectionViewModel = connectionViewModel,
                     modifier = Modifier.padding(innerPadding),
                 )
-                AppTab.ANDROID_AUTO -> TabWithConnectionCard(
-                    title = "EntryNav2-Android-Auto",
-                    subtitle = "Installer flow wired in P3–P6.",
+                AppTab.ANDROID_AUTO -> AndroidAutoScreen(
                     connectionViewModel = connectionViewModel,
                     modifier = Modifier.padding(innerPadding),
                 )
