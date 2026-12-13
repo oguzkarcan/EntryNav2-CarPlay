@@ -110,3 +110,17 @@ according to `docs/ANDROID_INSTALLER_PLAN.md`.
 - `LogRedactor` always runs automatically before sharing session logs via `FileProvider`,
   preserving `169.254.x.x` ENET link-local addresses and `127.0.0.1` while scrubbing MACs,
   VINs, Apple UDIDs, serial numbers, passwords, and non-link-local IPv4 addresses.
+
+## P5 — CarPlay Installer Tab
+
+### 12. Installed version detection
+- `scripts/deploy/install.sh` currently writes a timestamp into `/opt/carplay/.installed-by-entrycarplay`
+  and does not write a version file.
+- Per §6.1 ("show it if the install leaves a version file. Otherwise show 'unknown'. Do not guess."),
+  `CarPlayScript.CMD_CHECK_INSTALLED_VERSION` checks `/opt/carplay/VERSION` and
+  `/var/local/data/CarPlay/VERSION` and otherwise displays `unknown`.
+
+### 13. BusyBox `tar -z` fallback
+- Step C2 tries `tar -xzf /tmp/entrynav2-carplay.tar.gz -C /tmp/carplay-stage` first and, if
+  BusyBox returns non-zero, automatically falls back to
+  `gzip -dc /tmp/entrynav2-carplay.tar.gz | tar -xf - -C /tmp/carplay-stage`.

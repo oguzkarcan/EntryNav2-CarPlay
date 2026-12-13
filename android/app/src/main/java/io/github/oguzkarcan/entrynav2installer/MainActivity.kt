@@ -38,6 +38,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import io.github.oguzkarcan.entrynav2installer.ui.carplay.CarPlayScreen
 import io.github.oguzkarcan.entrynav2installer.ui.common.ConnectionCard
 import io.github.oguzkarcan.entrynav2installer.ui.common.ConnectionViewModel
 import io.github.oguzkarcan.entrynav2installer.ui.common.HostKeyDialogs
@@ -118,9 +119,7 @@ private fun InstallerRoot(
             NetworkSpikeScreen(modifier = Modifier.padding(innerPadding))
         } else {
             when (selectedTab) {
-                AppTab.CARPLAY -> TabWithConnectionCard(
-                    title = "EntryNav2-CarPlay",
-                    subtitle = "Installer flow wired in P3–P5.",
+                AppTab.CARPLAY -> CarPlayScreen(
                     connectionViewModel = connectionViewModel,
                     modifier = Modifier.padding(innerPadding),
                 )
