@@ -269,3 +269,14 @@ clutter and footguns; any of them present in `carplay.conf` are preserved byte-f
   file states, then runs `LogRedactor.redact` over the entire report before sharing via `FileProvider`.
 - Kill-switch status checks `/var/local/data/CarPlay/killswitch` (`ON`/`OFF`), and **Undo kill
   switch** runs `rm -f /var/local/data/CarPlay/killswitch` only after explicit user confirmation.
+
+## P13 — Offline Help
+
+### 23. Bundled plain-Compose troubleshooting screen in the top bar
+- Added `HelpScreen` reachable via a top-bar **Help** action alongside the **Info** (ENET
+  Network Diagnostics) button, keeping the 3-tab bottom bar (`CarPlay | Android Auto | SSH`)
+  unchanged per §4.
+- All troubleshooting topics (no Ethernet, no IPv4 / Ethernet tethering, port 22 closed, wrong
+  password, host key changed, `@block` meanings with link to `docs/CAR_VISIT.md`, and kill-switch /
+  crash-guard / full uninstall recovery) are compiled into the APK as plain Compose text so the
+  screen works 100% offline in the car.
