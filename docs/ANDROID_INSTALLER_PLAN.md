@@ -198,3 +198,20 @@ Wireless CarPlay settings editing.
   (their license is PolyForm, not GPL).
 - Decide whether @audibert987 gets credit or co-maintainership of the app (proposed in #6).
 - First in-car test of P0 on the reference F20 with a USB-C Ethernet adapter.
+
+## 10. v1.1 additions (ideas from Flare Drive)
+
+[Flare Drive](https://github.com/CallMeLewis/flare-drive-app) is a closed-source Android companion
+app for EntryNav2 (Android Auto plus plugins). We take **ideas only** from its public README. We copy
+no code, assets or text from it. Same rules as §2. Do them in order and commit after each one.
+
+| Phase | Feature | Done when |
+|---|---|---|
+| **P9 Ethernet tethering** | Second connection method, next to the plain adapter: the user turns on **Ethernet tethering** in Android's hotspot settings, so the phone serves DHCP on the ENET link. `CarNetwork` must then find the tethering interface (`NetworkInterface`, name like `eth*`/`usb*`/`rndis*`, not a `ConnectivityManager` network) and bind sockets to that interface's local address. The connection card gets a short guided checklist with a button that opens the tethering settings (`Settings.ACTION_WIRELESS_SETTINGS` fallback). Diagnostics show which method is active | unit tests for interface selection logic. `DECISIONS.md` says how to test both methods in the car |
+| **P10 Auto-discovery** | "Find head unit" button: probe TCP :22 on `169.254.1.0` first, then on the DHCP leases/neighbours of the active ENET/tether interface (read `/proc/net/arp`), then on a bounded scan of that interface's /24 (max 254 hosts, 300 ms timeout, 32 parallel, cancellable). Fill in the host field with the first SSH banner found. Never scan any network that is not ENET/tether | unit tests for candidate ordering and the /24 bound |
+| **P11 CarPlay settings** | A "Settings" section in the CarPlay tab. It reads `/var/local/data/CarPlay/carplay.conf`, shows the known keys as switches/fields with one line of help each, and shows a **diff review** before it writes the file back. Take the key names, defaults and meanings from this repo's code and docs (`docs/COEXISTENCE.md`, `docs/CONNECTIVITY.md`, `docs/CAR_VISIT.md`, the config parser in `src/`). Keep unknown keys and comments unchanged. Write atomically (`.tmp` then `mv`), keep a `.bak`, and say that a CarPlay restart or reboot is needed | golden tests: parse → edit → serialize keeps unknown lines and comments byte-for-byte |
+| **P12 Diagnostics** | (a) live tail of `app.log` / `entry-carplay-service.log` (`tail -n 200 -f`, stops when you leave the screen). (b) "Export diagnostic report": `/etc/version`, `df -k /`, `uptime`, `carplayd --compat` output, carplay.conf, the last 500 log lines, kill-switch/crash-guard state, all passed through `LogRedactor`, then shared as one `.txt`. (c) Show whether the kill switch is on (file `/var/local/data/CarPlay/killswitch` exists), with an "Undo kill switch" button (`rm -f` that file, with confirmation) | unit test for report assembly + redaction |
+| **P13 Offline help** | A Help screen with the troubleshooting text bundled in the APK: no Ethernet, no IPv4, port 22 closed, wrong password, host key changed, `@block` meanings (link to `docs/CAR_VISIT.md` topics), how to undo with the kill switch / uninstall. Plain Compose text, works offline | manual |
+| **P14 Backup hygiene** | Exclude the credential store and host-key store from cloud backup and device transfer (`android:dataExtractionRules` + `android:fullBackupContent`). Turning "Remember" off deletes the stored password at once. Unit test that it is deleted | test passes |
+
+Not taken (for now): car Wi-Fi + QR code (needs an iDrive-side change), app lock, telemetry.
