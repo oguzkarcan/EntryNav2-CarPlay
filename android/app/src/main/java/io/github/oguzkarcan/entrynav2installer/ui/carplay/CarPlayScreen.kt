@@ -204,6 +204,17 @@ fun CarPlayScreen(
 
         StepsListCard(steps = state.steps)
 
+        CarPlaySettingsCard(
+            state = state.settings,
+            runningOtherAction = state.runningAction,
+            onLoadConfig = { viewModel.loadCarPlayConfig(connectionViewModel) },
+            onValueChange = viewModel::updateConfigValue,
+            onResetEdits = viewModel::resetConfigEdits,
+            onRequestSaveReview = viewModel::requestConfigSaveReview,
+            onConfirmSave = { viewModel.confirmSaveCarPlayConfig(connectionViewModel) },
+            onDismissSaveReview = viewModel::dismissConfigSaveReview,
+        )
+
         LogViewCard(
             logText = state.sessionLog,
             shareFileName = "entrynav2-carplay-session-redacted.txt",

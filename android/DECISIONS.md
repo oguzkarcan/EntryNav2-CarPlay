@@ -199,3 +199,57 @@ according to `docs/ANDROID_INSTALLER_PLAN.md`.
      cancellable).
 - A candidate matches only when TCP `:22` (or the user's configured port) sends an RFC 4253
   `SSH-...` banner; the first match cancels remaining probes and populates the Host field.
+
+## P11 — CarPlay Settings (`carplay.conf`)
+
+### 20. Lossless config editing, diff review, and atomic write
+- `CarPlayConfigDocument` preserves every untouched line, blank line, full-line comment, inline
+  `#` comment, CRLF/LF line ending, and unknown key byte-for-byte.
+- Editing only changes keys whose UI value differs from the loaded effective value; new keys are
+  appended cleanly without altering existing commented templates (such as `# mfi_i2c=/dev/i2c-0:0x10`).
+- Before writing to `/var/local/data/CarPlay/carplay.conf`, the app validates all fields against
+  `src/platform/safe_mode.cpp` and `src/platform/mfi_i2c.cpp` rules, displays a minimal line diff
+  plus the exact atomic write command (upload to `carplay.conf.tmp`, verify byte size, copy
+  existing file to `carplay.conf.bak`, `chmod 0644`, `mv .tmp -> carplay.conf`, `sync`), and
+  explicitly notifies the user that a CarPlay restart (Stop + Start in iDrive) or reboot is needed.
+
+### 21. Exposed `carplay.conf` keys and authoritative repo sources
+Every key exposed in `CarPlayConfigDocument.KNOWN_SPECS` comes directly from `src/platform/safe_mode.cpp`
+and `include/carplay/platform/safe_mode.hpp` (plus `docs/COEXISTENCE.md`, `docs/CONNECTIVITY.md`,
+and `docs/CAR_VISIT.md`):
+
+| Key | Type / Range | Default | Source (`file:line`) |
+|---|---|---|---|
+| `enabled` | bool (`0`/`1`) | `1` | `src/platform/safe_mode.cpp:149`, `include/carplay/platform/safe_mode.hpp:87` |
+| `wired` | bool (`0`/`1`) | `0` | `src/platform/safe_mode.cpp:161`, `include/carplay/platform/safe_mode.hpp:89` |
+| `wireless` | bool (`0`/`1`) | `0` | `src/platform/safe_mode.cpp:155`, `include/carplay/platform/safe_mode.hpp:88` |
+| `audio_output` | `carplay\|bluetooth` | `carplay` | `src/platform/safe_mode.cpp:253`, `include/carplay/platform/safe_mode.hpp:106`, `docs/CONNECTIVITY.md:81` |
+| `vmost_audio_route` | bool (`0`/`1`) | `1` | `src/platform/safe_mode.cpp:269`, `include/carplay/platform/safe_mode.hpp:109`, `docs/CONNECTIVITY.md:83` |
+| `mfi_i2c` | `<path>[:0xADDR]` or empty opt-out | auto `/dev/i2c-0:0x10` when `wired=1` | `src/platform/safe_mode.cpp:425`, `src/platform/safe_mode.cpp:556`, `src/platform/mfi_i2c.cpp:232` |
+| `usb_cfg_hold` | bool (`0`/`1`) | `1` | `src/platform/safe_mode.cpp:179`, `include/carplay/platform/safe_mode.hpp:92`, `docs/CONNECTIVITY.md:73` |
+| `usb_own_isolate` | bool (`0`/`1`) | `1` | `src/platform/safe_mode.cpp:185`, `include/carplay/platform/safe_mode.hpp:93`, `docs/COEXISTENCE.md:82` |
+| `usb_own_return` | `reset\|chmod\|none` | `reset` | `src/platform/safe_mode.cpp:191`, `include/carplay/platform/safe_mode.hpp:94`, `docs/CONNECTIVITY.md:75` |
+| `wired_available_current_ma` | int `500..2400` | `1000` | `src/platform/safe_mode.cpp:198`, `include/carplay/platform/safe_mode.hpp:95`, `docs/CONNECTIVITY.md:76` |
+| `wired_fast_reattach` | bool (`0`/`1`) | `1` | `src/platform/safe_mode.cpp:204`, `include/carplay/platform/safe_mode.hpp:96`, `docs/CONNECTIVITY.md:77` |
+| `detach_usbfs_driver` | bool (`0`/`1`) | `0` | `src/platform/safe_mode.cpp:167`, `include/carplay/platform/safe_mode.hpp:90`, `docs/CONNECTIVITY.md:71` |
+| `ddp_handoff` | bool (`0`/`1`) | `0` | `src/platform/safe_mode.cpp:437`, `include/carplay/platform/safe_mode.hpp:135`, `docs/COEXISTENCE.md:58` |
+| `ddp_restore` | `reboot_prompt\|none` | `reboot_prompt` | `src/platform/safe_mode.cpp:442`, `include/carplay/platform/safe_mode.hpp:136`, `docs/COEXISTENCE.md:59` |
+| `touch` | bool (`0`/`1`) | `1` | `src/platform/safe_mode.cpp:349`, `include/carplay/platform/safe_mode.hpp:122` |
+| `volume_pill` | bool (`0`/`1`) | `1` | `src/platform/safe_mode.cpp:355`, `include/carplay/platform/safe_mode.hpp:123` |
+| `oem_icon_visible` | bool (`0`/`1`) | `1` | `src/platform/safe_mode.cpp:361`, `include/carplay/platform/safe_mode.hpp:124` |
+| `oem_label` | printable ASCII, max 32 chars | `""` | `src/platform/safe_mode.cpp:374`, `include/carplay/platform/safe_mode.hpp:126` |
+| `right_hand_drive` | optional bool (`auto`/`0`/`1`) | unset (car coding) | `src/platform/safe_mode.cpp:387`, `include/carplay/platform/safe_mode.hpp:127-128` |
+| `kombi_nav` | bool (`0`/`1`) | `1` | `src/platform/safe_mode.cpp:407`, `include/carplay/platform/safe_mode.hpp:130` |
+| `wired_firewall` | bool (`0`/`1`) | `1` | `src/platform/safe_mode.cpp:216`, `include/carplay/platform/safe_mode.hpp:98`, `docs/CONNECTIVITY.md:147` |
+| `wireless_firewall` | bool (`0`/`1`) | `1` | `src/platform/safe_mode.cpp:228`, `include/carplay/platform/safe_mode.hpp:100`, `docs/CONNECTIVITY.md:84` |
+| `log_level` | `debug\|info\|warn` | `info` | `src/platform/safe_mode.cpp:287`, `include/carplay/platform/safe_mode.hpp:105`, `docs/CONNECTIVITY.md:80` |
+| `crash_guard_max` | int `0..20` | `3` | `src/platform/safe_mode.cpp:447`, `include/carplay/platform/safe_mode.hpp:137` |
+| `crash_guard_window_sec` | int `1..86400` | `120` | `src/platform/safe_mode.cpp:453`, `include/carplay/platform/safe_mode.hpp:138` |
+| `crash_guard_stable_sec` | int `1..86400` | `120` | `src/platform/safe_mode.cpp:459`, `include/carplay/platform/safe_mode.hpp:139` |
+
+Low-level developer/bench keys (`audio_main_pcm`, `audio_alt_pcm`, `usb_sysfs_config_fallback`,
+`usb_config_stable_ms`, `wired_firewall_ipv4`, `wireless_firewall_ipv4`, `wired_firewall_ip6tables`,
+`wired_ncm_class_requests`, `wired_ncm_device_mac`, `ddp_lend_back`, `ddp_max_stopped_sec`,
+`port`, `width`, `height`, `video`, `audio`, `input`, `control`, `oem_icon`, `vehicle_model`,
+`wireless_frame_pacing_ms`, `usb_port`) are intentionally left out of the phone form to avoid
+clutter and footguns; any of them present in `carplay.conf` are preserved byte-for-byte.

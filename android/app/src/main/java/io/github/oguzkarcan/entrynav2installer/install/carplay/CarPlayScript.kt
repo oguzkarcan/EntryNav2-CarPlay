@@ -42,6 +42,16 @@ object CarPlayScript {
     const val CMD_KILL_SWITCH =
         "touch /var/local/data/CarPlay/killswitch; touch /tmp/entry-carplay-service/STOP"
 
+    const val REMOTE_CONFIG_PATH = CarPlayConfigDocument.REMOTE_PATH
+    const val REMOTE_CONFIG_TMP_PATH = CarPlayConfigDocument.REMOTE_TMP_PATH
+    const val REMOTE_CONFIG_BAK_PATH = CarPlayConfigDocument.REMOTE_BAK_PATH
+
+    const val CMD_COMMIT_CONFIG =
+        "mkdir -p /var/local/data/CarPlay && " +
+            "if [ -f /var/local/data/CarPlay/carplay.conf ]; then cp -p /var/local/data/CarPlay/carplay.conf /var/local/data/CarPlay/carplay.conf.bak; fi && " +
+            "chmod 0644 /var/local/data/CarPlay/carplay.conf.tmp && " +
+            "mv /var/local/data/CarPlay/carplay.conf.tmp /var/local/data/CarPlay/carplay.conf && sync"
+
     const val CMD_CHECK_INSTALLED_VERSION =
         "if [ -f /opt/carplay/VERSION ]; then cat /opt/carplay/VERSION; elif [ -f /var/local/data/CarPlay/VERSION ]; then cat /var/local/data/CarPlay/VERSION; else echo unknown; fi"
 

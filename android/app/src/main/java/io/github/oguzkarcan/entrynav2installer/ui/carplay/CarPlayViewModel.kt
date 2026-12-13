@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import io.github.oguzkarcan.entrynav2installer.install.InstallStep
 import io.github.oguzkarcan.entrynav2installer.install.StepRunner
 import io.github.oguzkarcan.entrynav2installer.install.StepUiState
+import io.github.oguzkarcan.entrynav2installer.install.carplay.CarPlayConfigDocument
 import io.github.oguzkarcan.entrynav2installer.install.carplay.CarPlayScript
 import io.github.oguzkarcan.entrynav2installer.release.DownloadProgress
 import io.github.oguzkarcan.entrynav2installer.release.Downloader
@@ -54,6 +55,7 @@ data class CarPlayUiState(
     val steps: List<StepUiState> = emptyList(),
     val sessionLog: String = "",
     val pendingConfirmation: PendingWriteConfirmation? = null,
+    val settings: CarPlaySettingsUiState = CarPlaySettingsUiState(),
 ) {
     val canCheckCar: Boolean
         get() = !runningAction && downloadResult is VerifiedDownloadResult.Verified
@@ -69,6 +71,7 @@ class CarPlayViewModel(application: Application) : AndroidViewModel(application)
     private val releasesClient = GitHubReleases(File(application.filesDir, "releases"))
     private val downloader = Downloader(File(application.filesDir, "downloads"))
     private val logsDir = File(application.filesDir, "pulled_logs/carplay")
+    private val configWorkDir = File(application.filesDir, "config_work/carplay")
 
     private val _uiState = MutableStateFlow(CarPlayUiState())
     val uiState: StateFlow<CarPlayUiState> = _uiState.asStateFlow()
@@ -362,6 +365,212 @@ class CarPlayViewModel(application: Application) : AndroidViewModel(application)
                 appendLog("[version] Failed to query installed version: ${e.message ?: e.javaClass.simpleName}")
             } finally {
                 _uiState.update { it.copy(runningAction = false) }
+            }
+        }
+    }
+
+    fun loadCarPlayConfig(connectionViewModel: ConnectionViewModel) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    settings = it.settings.copy(
+                        loading = true,
+                        statusMessage = "Reading ${CarPlayScript.REMOTE_CONFIG_PATH}...",
+                        restartRequiredNotice = false,
+                        pendingDiffPreview = null,
+                    ),
+                )
+            }
+            configWorkDir.mkdirs()
+            val localFile = File(configWorkDir, "carplay.conf")
+            localFile.delete()
+            try {
+                val (existed, rawText) = connectionViewModel.withSshSession { session ->
+                    val ok = session.download(CarPlayScript.REMOTE_CONFIG_PATH, localFile)
+                    if (ok && localFile.isFile) {
+                        true to localFile.readText(Charsets.UTF_8)
+                    } else {
+                        false to ""
+                    }
+                }
+                val doc = CarPlayConfigDocument.parse(rawText)
+                val initial = doc.initialEditorValues()
+                _uiState.update {
+                    it.copy(
+                        settings = CarPlaySettingsUiState(
+                            loaded = true,
+                            fileExistedOnCar = existed,
+                            document = doc,
+                            editorValues = initial,
+                            validationErrors = CarPlayConfigDocument.validate(initial),
+                            statusMessage = if (existed) {
+                                "Loaded ${CarPlayScript.REMOTE_CONFIG_PATH} (${rawText.toByteArray(Charsets.UTF_8).size} bytes)."
+                            } else {
+                                "${CarPlayScript.REMOTE_CONFIG_PATH} not found on head unit; showing safe defaults (saving will create it)."
+                            },
+                        ),
+                    )
+                }
+                appendLog("[settings] Read ${CarPlayScript.REMOTE_CONFIG_PATH} (existed=$existed)")
+            } catch (e: IOException) {
+                val msg = "Failed to read carplay.conf: ${e.message ?: e.javaClass.simpleName}"
+                _uiState.update {
+                    it.copy(
+                        settings = it.settings.copy(
+                            loading = false,
+                            statusMessage = msg,
+                        ),
+                    )
+                }
+                appendLog("[settings] $msg")
+            }
+        }
+    }
+
+    fun updateConfigValue(key: String, value: String) {
+        _uiState.update { state ->
+            val updatedMap = state.settings.editorValues.toMutableMap().apply {
+                put(key, value)
+            }
+            state.copy(
+                settings = state.settings.copy(
+                    editorValues = updatedMap,
+                    validationErrors = CarPlayConfigDocument.validate(updatedMap),
+                    restartRequiredNotice = false,
+                ),
+            )
+        }
+    }
+
+    fun resetConfigEdits() {
+        _uiState.update { state ->
+            val doc = state.settings.document ?: return@update state
+            val initial = doc.initialEditorValues()
+            state.copy(
+                settings = state.settings.copy(
+                    editorValues = initial,
+                    validationErrors = CarPlayConfigDocument.validate(initial),
+                    pendingDiffPreview = null,
+                ),
+            )
+        }
+    }
+
+    fun requestConfigSaveReview() {
+        _uiState.update { state ->
+            val doc = state.settings.document ?: return@update state
+            val errors = CarPlayConfigDocument.validate(state.settings.editorValues)
+            if (errors.isNotEmpty()) {
+                return@update state.copy(
+                    settings = state.settings.copy(
+                        validationErrors = errors,
+                        statusMessage = "Error: fix validation errors before saving.",
+                    ),
+                )
+            }
+            val updated = doc.serializeWithEdits(state.settings.editorValues)
+            val diff = CarPlayConfigDocument.computeDiff(doc.rawText, updated)
+            state.copy(
+                settings = state.settings.copy(
+                    pendingDiffPreview = diff,
+                ),
+            )
+        }
+    }
+
+    fun dismissConfigSaveReview() {
+        _uiState.update { state ->
+            state.copy(settings = state.settings.copy(pendingDiffPreview = null))
+        }
+    }
+
+    fun confirmSaveCarPlayConfig(connectionViewModel: ConnectionViewModel) {
+        val currentSettings = _uiState.value.settings
+        val doc = currentSettings.document ?: return
+        val newText = doc.serializeWithEdits(currentSettings.editorValues)
+        val errors = CarPlayConfigDocument.validate(currentSettings.editorValues)
+        if (errors.isNotEmpty()) {
+            _uiState.update {
+                it.copy(
+                    settings = it.settings.copy(
+                        pendingDiffPreview = null,
+                        validationErrors = errors,
+                        statusMessage = "Error: fix validation errors before saving.",
+                    ),
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    runningAction = true,
+                    settings = it.settings.copy(
+                        saving = true,
+                        pendingDiffPreview = null,
+                        statusMessage = "Writing ${CarPlayScript.REMOTE_CONFIG_TMP_PATH} and committing atomically...",
+                    ),
+                )
+            }
+            configWorkDir.mkdirs()
+            val localTmp = File(configWorkDir, "carplay.conf.tmp")
+            try {
+                val bytes = newText.toByteArray(Charsets.UTF_8)
+                localTmp.writeBytes(bytes)
+                connectionViewModel.withSshSession { session ->
+                    appendLog("[settings] Uploading ${bytes.size} bytes to ${CarPlayScript.REMOTE_CONFIG_TMP_PATH}")
+                    val remoteSize = session.upload(localTmp, CarPlayScript.REMOTE_CONFIG_TMP_PATH)
+                    if (remoteSize != bytes.size.toLong()) {
+                        throw IOException(
+                            "Uploaded size mismatch for carplay.conf.tmp: expected ${bytes.size}, got $remoteSize",
+                        )
+                    }
+                    appendLog("[settings] $ ${CarPlayScript.CMD_COMMIT_CONFIG}")
+                    val res = session.exec(CarPlayScript.CMD_COMMIT_CONFIG) { line ->
+                        appendLog("[settings] $line")
+                    }
+                    if (res.exitCode != 0) {
+                        throw IOException(
+                            "Atomic commit failed (exit ${res.exitCode}): ${res.combinedOutput.trim()}",
+                        )
+                    }
+                }
+                val savedDoc = CarPlayConfigDocument.parse(newText)
+                val savedValues = savedDoc.initialEditorValues()
+                _uiState.update {
+                    it.copy(
+                        settings = CarPlaySettingsUiState(
+                            loaded = true,
+                            fileExistedOnCar = true,
+                            document = savedDoc,
+                            editorValues = savedValues,
+                            validationErrors = emptyMap(),
+                            statusMessage = "Saved carplay.conf (${bytes.size} bytes). Backup kept at ${CarPlayScript.REMOTE_CONFIG_BAK_PATH}.",
+                            restartRequiredNotice = true,
+                        ),
+                    )
+                }
+                appendLog("[settings] Saved ${CarPlayScript.REMOTE_CONFIG_PATH} atomically (backup at .bak). Restart CarPlay or reboot.")
+            } catch (e: IOException) {
+                val msg = "Failed to save carplay.conf: ${e.message ?: e.javaClass.simpleName}"
+                _uiState.update {
+                    it.copy(
+                        settings = it.settings.copy(
+                            saving = false,
+                            statusMessage = msg,
+                        ),
+                    )
+                }
+                appendLog("[settings] $msg")
+            } finally {
+                localTmp.delete()
+                _uiState.update {
+                    it.copy(
+                        runningAction = false,
+                        settings = it.settings.copy(saving = false),
+                    )
+                }
             }
         }
     }
