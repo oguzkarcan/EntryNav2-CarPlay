@@ -141,3 +141,12 @@ according to `docs/ANDROID_INSTALLER_PLAN.md`.
   `docs/INSTALLATION.md#uninstalling` depends on whether `/opt/hmi/data/ro/Plugins` existed
   before installation. Per §6.2, the app links to the upstream doc for the selected tag and
   does not run an uninstall script automatically.
+
+## P7 — Interactive SSH Terminal Tab
+
+### 16. Lightweight ANSI buffer instead of a full VT100 library
+- Implemented `AnsiTerminalBuffer` directly in pure Kotlin (~200 lines) with SGR color/bold
+  support, `\r`, `\b`, `ESC[2J` clear screen, `ESC[K` erase-to-EOL, and safe stripping of other
+  CSI/OSC escapes across chunk boundaries.
+- Quick-command chips populate the input box without sending `\n`, preventing accidental
+  execution on the head unit.

@@ -3,24 +3,16 @@ package io.github.oguzkarcan.entrynav2installer
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
@@ -35,15 +27,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.oguzkarcan.entrynav2installer.ui.androidauto.AndroidAutoScreen
 import io.github.oguzkarcan.entrynav2installer.ui.carplay.CarPlayScreen
-import io.github.oguzkarcan.entrynav2installer.ui.common.ConnectionCard
 import io.github.oguzkarcan.entrynav2installer.ui.common.ConnectionViewModel
 import io.github.oguzkarcan.entrynav2installer.ui.common.HostKeyDialogs
 import io.github.oguzkarcan.entrynav2installer.ui.network.NetworkSpikeScreen
+import io.github.oguzkarcan.entrynav2installer.ui.ssh.SshTabScreen
 import io.github.oguzkarcan.entrynav2installer.ui.theme.EntryNav2InstallerTheme
 
 enum class AppTab(
@@ -124,62 +114,17 @@ private fun InstallerRoot(
                     connectionViewModel = connectionViewModel,
                     modifier = Modifier.padding(innerPadding),
                 )
+
                 AppTab.ANDROID_AUTO -> AndroidAutoScreen(
                     connectionViewModel = connectionViewModel,
                     modifier = Modifier.padding(innerPadding),
                 )
-                AppTab.SSH -> TabWithConnectionCard(
-                    title = "Head Unit SSH Terminal",
-                    subtitle = "Interactive PTY terminal wired in P7.",
+
+                AppTab.SSH -> SshTabScreen(
                     connectionViewModel = connectionViewModel,
                     modifier = Modifier.padding(innerPadding),
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun TabWithConnectionCard(
-    title: String,
-    subtitle: String,
-    connectionViewModel: ConnectionViewModel,
-    modifier: Modifier = Modifier,
-) {
-    val connectionState by connectionViewModel.uiState.collectAsState()
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Card(
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-            ),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(
-                text = "Car parked, ignition on. Do not switch the ignition off during install.",
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(12.dp),
-            )
-        }
-        Text(text = title, style = MaterialTheme.typography.titleLarge)
-        Text(text = subtitle, style = MaterialTheme.typography.bodySmall)
-        ConnectionCard(
-            state = connectionState,
-            onHostChange = connectionViewModel::updateHost,
-            onPortChange = connectionViewModel::updatePort,
-            onUsernameChange = connectionViewModel::updateUsername,
-            onPasswordChange = connectionViewModel::updatePassword,
-            onRememberPasswordChange = connectionViewModel::updateRememberPassword,
-            onAllowNonEthernetChange = connectionViewModel::updateAllowNonEthernetForTesting,
-            onTestConnection = connectionViewModel::testConnection,
-            onRefreshEthernet = connectionViewModel::refreshEthernetInfo,
-            onForgetHostKey = connectionViewModel::forgetHostKeyForCurrentHost,
-        )
     }
 }
