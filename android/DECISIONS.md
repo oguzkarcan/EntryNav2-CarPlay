@@ -63,3 +63,27 @@ according to `docs/ANDROID_INSTALLER_PLAN.md`.
   via `./gradlew test assembleDebug`, and uploads `app-debug.apk`.
 - Replaced `material-icons-extended` with `material-icons-core` to keep the debug APK small and
   CI builds fast.
+
+## P2 — SSH Core & Connection Card
+
+### 7. `DefaultConfig` + BouncyCastle instead of `AndroidConfig`
+- `sshj`'s built-in `AndroidConfig` still tries to load SpongyCastle and strips modern host key
+  algorithms (`rsa-sha2-256`, `rsa-sha2-512`, `ecdsa-sha2-*`).
+- Instead, `SshConfigFactory` replaces Android's stripped `"BC"` provider with full
+  `org.bouncycastle.jce.provider.BouncyCastleProvider` (`bcprov-jdk18on` bundled with `sshj:0.41.2`),
+  starts from `DefaultConfig`, and appends legacy algorithms (`ssh-rsa`, `ssh-dss`,
+  `diffie-hellman-group14-sha1`, `diffie-hellman-group-exchange-sha1`,
+  `diffie-hellman-group1-sha1`, `aes128-cbc`, `aes192-cbc`, `aes256-cbc`, `3des-cbc`,
+  `hmac-sha1`) **after** the modern defaults.
+
+### 8. Optional Keystore password storage
+- Passwords stay strictly in memory by default.
+- If the user checks **Remember (Keystore)**, `CredentialStore` wraps the password with an
+  Android Keystore AES-256-GCM key (`AES/GCM/NoPadding`, API 26+) rather than depending on the
+  deprecated `androidx.security:security-crypto` artifact. Unchecking clears the stored ciphertext.
+
+### 9. Strict Ethernet binding with explicit opt-in test mode
+- All head-unit sockets bind strictly to the Ethernet `Network` via `network.socketFactory`.
+- An opt-in **Allow non-Ethernet network (dev/test SSH server)** switch (OFF by default, inside
+  Advanced) allows verifying the Connection Card against any LAN/Wi-Fi SSH server during testing
+  without weakening the car default.

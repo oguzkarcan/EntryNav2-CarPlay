@@ -52,7 +52,13 @@ android {
                 "/META-INF/{AL2.0,LGPL2.1}",
                 "META-INF/versions/9/OSGI-INF/MANIFEST.MF",
                 "META-INF/INDEX.LIST",
-                "META-INF/DEPENDENCIES"
+                "META-INF/DEPENDENCIES",
+                "META-INF/BCKEY.DSA",
+                "META-INF/BCKEY.SF",
+                "META-INF/BC1024KE.DSA",
+                "META-INF/BC1024KE.SF",
+                "META-INF/BC2048KE.DSA",
+                "META-INF/BC2048KE.SF"
             )
         }
     }
@@ -75,6 +81,10 @@ dependencies {
     implementation("androidx.compose.material:material-icons-core")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+
+    implementation("com.hierynomus:sshj:0.41.2")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.84")
+    implementation("org.slf4j:slf4j-nop:2.0.17")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
