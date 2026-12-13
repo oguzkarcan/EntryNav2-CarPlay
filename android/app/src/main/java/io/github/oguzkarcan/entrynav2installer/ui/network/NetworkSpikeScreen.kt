@@ -30,6 +30,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.github.oguzkarcan.entrynav2installer.net.CarConnectionMethod
 import io.github.oguzkarcan.entrynav2installer.net.CarNetwork
 import io.github.oguzkarcan.entrynav2installer.net.CarNetworkDiagnostics
 import io.github.oguzkarcan.entrynav2installer.net.EthernetDiagnostics
@@ -82,7 +83,7 @@ fun NetworkSpikeScreen(
         }
 
         Text(
-            text = "ENET Ethernet Diagnostics (P0)",
+            text = "ENET & Tethering Diagnostics",
             style = MaterialTheme.typography.titleLarge,
         )
 
@@ -93,26 +94,35 @@ fun NetworkSpikeScreen(
             ) {
                 val diag = diagnostics
                 val statusLabel = when (diag?.state) {
-                    EthernetLinkState.READY -> "Ethernet ready"
+                    EthernetLinkState.READY -> "Ready (${diag.method.label})"
                     EthernetLinkState.LINK_UP_NO_IPV4 -> "Link up, no IPv4 address"
-                    EthernetLinkState.NO_ADAPTER -> "No Ethernet adapter detected"
+                    EthernetLinkState.NO_ADAPTER -> "No Ethernet adapter or tether link"
                     null -> "Scanning..."
                 }
                 Text("Status: $statusLabel", fontWeight = FontWeight.Bold)
                 Text(
+                    "Active method: ${diag?.method?.label ?: "None"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
                     "Interface: ${diag?.interfaceName ?: "none"}",
                     fontFamily = FontFamily.Monospace,
                 )
+                val prefixSuffix = diag?.ipv4PrefixLength?.let { "/$it" }.orEmpty()
                 Text(
-                    "Phone Ethernet IPv4: ${diag?.ipv4Address ?: "none"}",
+                    "Phone Ethernet IPv4: ${diag?.ipv4Address?.plus(prefixSuffix) ?: "none"}",
                     fontFamily = FontFamily.Monospace,
                 )
                 if (diag?.ipv4Address != null) {
                     Text(
-                        text = if (diag.isLinkLocal) {
-                            "APIPA link-local (169.254.x.x) active."
-                        } else {
-                            "Non-link-local IPv4 address. Ensure route to $host exists."
+                        text = when {
+                            diag.method == CarConnectionMethod.ETHERNET_TETHERING ->
+                                "Ethernet tethering active: phone serves DHCP and sockets bind to ${diag.ipv4Address}."
+                            diag.isLinkLocal ->
+                                "APIPA link-local (169.254.x.x) active on ConnectivityManager Ethernet network."
+                            else ->
+                                "Non-link-local IPv4 address on Ethernet network. Ensure route to $host exists."
                         },
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -124,6 +134,12 @@ fun NetworkSpikeScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
+                }
+                OutlinedButton(
+                    onClick = { CarNetwork.openTetheringSettings(context) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Open Android tethering settings")
                 }
             }
         }

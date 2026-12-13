@@ -3,6 +3,7 @@ package io.github.oguzkarcan.entrynav2installer.ui.common
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import io.github.oguzkarcan.entrynav2installer.net.CarConnectionMethod
 import io.github.oguzkarcan.entrynav2installer.net.CarNetwork
 import io.github.oguzkarcan.entrynav2installer.net.CarNetworkDiagnostics
 import io.github.oguzkarcan.entrynav2installer.net.EthernetLinkState
@@ -72,7 +73,9 @@ data class ConnectionUiState(
     val rememberPassword: Boolean = false,
     val allowNonEthernetForTesting: Boolean = false,
     val ethernetIp: String? = null,
+    val ethernetInterface: String? = null,
     val ethernetState: EthernetLinkState = EthernetLinkState.NO_ADAPTER,
+    val connectionMethod: CarConnectionMethod = CarConnectionMethod.NONE,
     val testOutcome: ConnectionTestOutcome = ConnectionTestOutcome.IDLE,
     val testMessage: String = "",
     val pendingHostKeyPrompt: PendingHostKeyPrompt? = null,
@@ -187,7 +190,9 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update {
             it.copy(
                 ethernetIp = diag.ipv4Address,
+                ethernetInterface = diag.interfaceName,
                 ethernetState = diag.state,
+                connectionMethod = diag.method,
             )
         }
     }
@@ -213,8 +218,9 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     /**
-     * Runs [block] with an authenticated [SshSession] strictly bound to the Ethernet [android.net.Network]
-     * (unless the user explicitly opted into non-Ethernet test mode).
+     * Runs [block] with an authenticated [SshSession] strictly bound to the active ENET
+     * or Android Ethernet-tethering link (unless the user explicitly opted into non-Ethernet
+     * test mode).
      */
     suspend fun <T> withSshSession(block: suspend (SshSession) -> T): T {
         val state = _uiState.value
@@ -224,7 +230,14 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         val diag = carNetwork.inspectNetworks()
-        _uiState.update { it.copy(ethernetIp = diag.ipv4Address, ethernetState = diag.state) }
+        _uiState.update {
+            it.copy(
+                ethernetIp = diag.ipv4Address,
+                ethernetInterface = diag.interfaceName,
+                ethernetState = diag.state,
+                connectionMethod = diag.method,
+            )
+        }
 
         return if (state.allowNonEthernetForTesting && diag.state != EthernetLinkState.READY) {
             val session = connectAndTrackHostKey(endpoint, SocketFactory.getDefault())
@@ -235,18 +248,20 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
             }
         } else {
             if (diag.state == EthernetLinkState.NO_ADAPTER) {
-                throw IOException("No Ethernet adapter detected.")
+                throw IOException("No Ethernet adapter or Ethernet tethering interface detected.")
             }
-            carNetwork.withEthernetNetwork { network ->
-                if (network == null) {
+            carNetwork.withCarLink { link ->
+                if (link == null) {
                     throw IOException(CarNetworkDiagnostics.staticIpGuidance())
                 }
-                val ip = carNetwork.getIpv4Address(network) ?: diag.ipv4Address
-                _uiState.update { it.copy(ethernetIp = ip) }
-                if (ip.isNullOrBlank()) {
-                    throw IOException(CarNetworkDiagnostics.staticIpGuidance())
+                _uiState.update {
+                    it.copy(
+                        ethernetIp = link.localIpv4,
+                        ethernetInterface = link.interfaceName,
+                        connectionMethod = link.method,
+                    )
                 }
-                val session = connectAndTrackHostKey(endpoint, carNetwork.socketFactoryFor(network))
+                val session = connectAndTrackHostKey(endpoint, link.socketFactory)
                 try {
                     block(session)
                 } finally {
@@ -301,11 +316,23 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
             val state = _uiState.value
             val endpoint = state.toEndpoint()
             val diag = carNetwork.inspectNetworks()
-            _uiState.update { it.copy(ethernetIp = diag.ipv4Address, ethernetState = diag.state) }
+            _uiState.update {
+                it.copy(
+                    ethernetIp = diag.ipv4Address,
+                    ethernetInterface = diag.interfaceName,
+                    ethernetState = diag.state,
+                    connectionMethod = diag.method,
+                )
+            }
 
             if (!state.allowNonEthernetForTesting || diag.state == EthernetLinkState.READY) {
                 val probe = carNetwork.probeTcpOverEthernet(endpoint.host, endpoint.port)
-                _uiState.update { it.copy(ethernetIp = probe.localIpv4 ?: it.ethernetIp) }
+                _uiState.update {
+                    it.copy(
+                        ethernetIp = probe.localIpv4 ?: it.ethernetIp,
+                        connectionMethod = if (probe.method != CarConnectionMethod.NONE) probe.method else it.connectionMethod,
+                    )
+                }
                 when (probe.status) {
                     TcpProbeStatus.NO_ETHERNET_ADAPTER -> {
                         _uiState.update {
@@ -363,11 +390,17 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
 
             try {
                 val fingerprint = withSshSession { session -> session.hostFingerprint }
-                val ipLabel = _uiState.value.ethernetIp ?: "default network (test mode)"
+                val latest = _uiState.value
+                val ipLabel = latest.ethernetIp ?: "default network (test mode)"
+                val methodLabel = if (latest.connectionMethod != CarConnectionMethod.NONE) {
+                    latest.connectionMethod.label
+                } else {
+                    "default network (test mode)"
+                }
                 _uiState.update {
                     it.copy(
                         testOutcome = ConnectionTestOutcome.OK,
-                        testMessage = "OK — connected to ${endpoint.username}@${endpoint.host}:${endpoint.port} (local IP: $ipLabel, key: $fingerprint)",
+                        testMessage = "OK — connected to ${endpoint.username}@${endpoint.host}:${endpoint.port} ($methodLabel, local IP: $ipLabel, key: $fingerprint)",
                     )
                 }
             } catch (e: HostKeyChangedException) {

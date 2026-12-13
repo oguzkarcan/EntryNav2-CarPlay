@@ -23,11 +23,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import io.github.oguzkarcan.entrynav2installer.net.CarConnectionMethod
+import io.github.oguzkarcan.entrynav2installer.net.CarNetwork
 import io.github.oguzkarcan.entrynav2installer.net.EthernetLinkState
 
 @Composable
@@ -44,8 +47,10 @@ fun ConnectionCard(
     onForgetHostKey: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     var showPassword by remember { mutableStateOf(false) }
     var showAdvanced by remember { mutableStateOf(false) }
+    var showTetherGuide by remember { mutableStateOf(false) }
 
     Card(modifier = modifier.fillMaxWidth()) {
         Column(
@@ -67,16 +72,70 @@ fun ConnectionCard(
                 }
             }
 
+            val ifaceSuffix = state.ethernetInterface?.let { " ($it)" }.orEmpty()
             val ethLabel = when (state.ethernetState) {
-                EthernetLinkState.READY -> "Phone Ethernet IP: ${state.ethernetIp}"
-                EthernetLinkState.LINK_UP_NO_IPV4 -> "Phone Ethernet IP: none (link up, no IPv4)"
-                EthernetLinkState.NO_ADAPTER -> "Phone Ethernet IP: no adapter"
+                EthernetLinkState.READY ->
+                    "${state.connectionMethod.label}$ifaceSuffix: ${state.ethernetIp}"
+                EthernetLinkState.LINK_UP_NO_IPV4 ->
+                    "Phone Ethernet$ifaceSuffix: link up, no IPv4"
+                EthernetLinkState.NO_ADAPTER ->
+                    "Phone Ethernet: no adapter / tether link"
             }
             Text(
                 text = ethLabel,
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = FontFamily.Monospace,
             )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(
+                    onClick = { CarNetwork.openTetheringSettings(context) },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Tethering settings")
+                }
+                TextButton(onClick = { showTetherGuide = !showTetherGuide }) {
+                    Text(if (showTetherGuide) "Hide checklist" else "Tethering guide")
+                }
+            }
+
+            if (showTetherGuide || state.ethernetState == EthernetLinkState.LINK_UP_NO_IPV4) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "Ethernet tethering checklist (recommended if no 169.254.x.x IP):",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "1. Connect ENET cable to OBD-II (ignition ON) and USB-C Ethernet adapter to phone.\n" +
+                                "2. Tap 'Tethering settings' and enable Ethernet tethering (phone serves DHCP).\n" +
+                                "3. Wait 5–10 s for the head unit to lease an IP, then return here and tap 'Refresh IP'.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        if (state.connectionMethod == CarConnectionMethod.ETHERNET_TETHERING) {
+                            Text(
+                                text = "Active: Ethernet tethering detected on ${state.ethernetInterface} (${state.ethernetIp}).",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                }
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

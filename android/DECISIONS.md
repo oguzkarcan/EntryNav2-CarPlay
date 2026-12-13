@@ -150,3 +150,35 @@ according to `docs/ANDROID_INSTALLER_PLAN.md`.
   CSI/OSC escapes across chunk boundaries.
 - Quick-command chips populate the input box without sending `\n`, preventing accidental
   execution on the head unit.
+
+## P9 — Ethernet Tethering
+
+### 17. Tethering interface selection and local-address socket binding
+- When the user enables Android's **Ethernet tethering**, Android removes the USB-C Ethernet
+  adapter from `ConnectivityManager` networks and runs a local DHCP server on the raw Linux
+  interface (`eth*`, `enx*`, `usb*`, or `rndis*`).
+- `CarNetworkDiagnostics.selectTetheringInterface` selects an active (`isUp`), non-loopback
+  `NetworkInterface` matching `eth*`/`enx*`/`usb*`/`rndis*` that is **not** claimed by any
+  `ConnectivityManager` network and holds a usable non-loopback IPv4 address (preferring `eth*`
+  over `enx*` > `usb*` > `rndis*`).
+- `LocalAddressSocketFactory` binds every outgoing TCP socket to that interface's local IPv4
+  address (`InetSocketAddress(localAddress, 0)`) so SSH and TCP probes exit on the tethered ENET
+  link instead of Wi-Fi or cellular.
+- The **Tethering settings** button launches `android.settings.TETHER_SETTINGS`, falling back to
+  `Settings.ACTION_WIRELESS_SETTINGS` and finally `Settings.ACTION_SETTINGS`.
+
+### 18. How to test both connection methods in the car (not yet run on hardware)
+1. **Method A — Plain USB-C Ethernet adapter (APIPA / static IP):**
+   - Car parked, ignition ON. Plug ENET cable into OBD-II and connect via USB-C Ethernet adapter.
+   - Leave Android Ethernet tethering OFF.
+   - Open the **ENET & Tethering Diagnostics** screen (top-bar Info icon). Verify
+     `Active method: Plain Ethernet adapter` and a `169.254.x.x/16` IPv4 address.
+   - Tap **Probe TCP :22** against `169.254.1.0`, then return to CarPlay tab and tap
+     **Test connection**.
+2. **Method B — Android Ethernet tethering (DHCP server on phone):**
+   - With the same ENET + USB-C Ethernet adapter connected, tap **Tethering settings** on the
+     Connection Card and switch **Ethernet tethering** ON.
+   - Wait 5–10 seconds for the head unit's DHCP client to obtain an address on the tethered subnet.
+   - Tap **Refresh IP** (or open Diagnostics) and verify `Active method: Ethernet tethering (DHCP)`
+     with the tethered interface (`eth0`/`usb0`/`rndis0`) and its local IPv4 (e.g. `192.168.x.x/24`).
+   - Use **Find head unit** (P10) or enter the leased head-unit IP and tap **Test connection**.
