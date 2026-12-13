@@ -92,6 +92,8 @@ Bounded rotating logs (`Keep logs`), one-click `Copy logs to USB stick`, and Ed2
 
 ## Installation
 
+Prefer installing from a phone instead of a PC? See [EntryNav2 Installer (Android)](docs/ANDROID_INSTALLER.md).
+
 <details>
 <summary><strong>SSH install, uninstall, kill switch &amp; bug-report logs</strong></summary>
 
