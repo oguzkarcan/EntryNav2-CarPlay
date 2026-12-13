@@ -253,3 +253,19 @@ Low-level developer/bench keys (`audio_main_pcm`, `audio_alt_pcm`, `usb_sysfs_co
 `port`, `width`, `height`, `video`, `audio`, `input`, `control`, `oem_icon`, `vehicle_model`,
 `wireless_frame_pacing_ms`, `usb_port`) are intentionally left out of the phone form to avoid
 clutter and footguns; any of them present in `carplay.conf` are preserved byte-for-byte.
+
+## P12 — CarPlay Diagnostics
+
+### 22. Cancellation-safe live log tail and unified redacted diagnostic report
+- `SshSession.exec` registers a `Job.invokeOnCompletion` hook that immediately closes the sshj
+  exec channel when the caller's coroutine is cancelled, unblocking `readLine()` and closing the
+  remote `tail -n 200 -f` session cleanly without orphaned channels.
+- `CarPlayScreen` stops live tail automatically inside `DisposableEffect(Unit) { onDispose { ... } }`
+  and `CarPlayViewModel.onCleared()`, and keeps a 500-line rolling buffer in memory.
+- `DiagnosticReportBuilder.collectAndRedact` gathers `/etc/version`, `df -k /`, `uptime`,
+  `carplayd --compat` (preferring installed `/opt/carplay/carplayd`, falling back to staged
+  `/tmp/carplay-stage/install-root/opt/carplay/carplayd`), `/var/local/data/CarPlay/carplay.conf`,
+  the last 500 lines of both `app.log` and `entry-carplay-service.log`, and kill-switch/crash-guard
+  file states, then runs `LogRedactor.redact` over the entire report before sharing via `FileProvider`.
+- Kill-switch status checks `/var/local/data/CarPlay/killswitch` (`ON`/`OFF`), and **Undo kill
+  switch** runs `rm -f /var/local/data/CarPlay/killswitch` only after explicit user confirmation.

@@ -39,8 +39,25 @@ object CarPlayScript {
 
     const val CMD_C6_REBOOT = "systemctl reboot"
 
+    const val KILL_SWITCH_PATH = "/var/local/data/CarPlay/killswitch"
+
     const val CMD_KILL_SWITCH =
         "touch /var/local/data/CarPlay/killswitch; touch /tmp/entry-carplay-service/STOP"
+
+    const val CMD_CHECK_KILL_SWITCH =
+        "if [ -e /var/local/data/CarPlay/killswitch ]; then echo ON; else echo OFF; fi"
+
+    const val CMD_UNDO_KILL_SWITCH = "rm -f /var/local/data/CarPlay/killswitch"
+
+    const val LOG_PATH_APP = "/var/local/data/CarPlay/app.log"
+    const val LOG_PATH_SERVICE = "/tmp/entry-carplay-service.log"
+
+    fun liveTailCommand(logPath: String): String {
+        require(logPath == LOG_PATH_APP || logPath == LOG_PATH_SERVICE) {
+            "Unsupported live-tail log path: $logPath"
+        }
+        return "tail -n 200 -f $logPath"
+    }
 
     const val REMOTE_CONFIG_PATH = CarPlayConfigDocument.REMOTE_PATH
     const val REMOTE_CONFIG_TMP_PATH = CarPlayConfigDocument.REMOTE_TMP_PATH
@@ -200,5 +217,13 @@ object CarPlayScript {
         command = CMD_KILL_SWITCH,
         writesToCar = true,
         action = StepAction.Exec(CMD_KILL_SWITCH),
+    )
+
+    fun undoKillSwitchStep(): InstallStep = InstallStep(
+        id = "K2",
+        title = "Undo CarPlay kill switch",
+        command = CMD_UNDO_KILL_SWITCH,
+        writesToCar = true,
+        action = StepAction.Exec(CMD_UNDO_KILL_SWITCH),
     )
 }

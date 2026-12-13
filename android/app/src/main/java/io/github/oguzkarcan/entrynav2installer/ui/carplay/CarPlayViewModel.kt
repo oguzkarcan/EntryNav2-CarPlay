@@ -8,6 +8,8 @@ import io.github.oguzkarcan.entrynav2installer.install.StepRunner
 import io.github.oguzkarcan.entrynav2installer.install.StepUiState
 import io.github.oguzkarcan.entrynav2installer.install.carplay.CarPlayConfigDocument
 import io.github.oguzkarcan.entrynav2installer.install.carplay.CarPlayScript
+import io.github.oguzkarcan.entrynav2installer.install.carplay.DiagnosticReportBuilder
+import io.github.oguzkarcan.entrynav2installer.install.carplay.KillSwitchState
 import io.github.oguzkarcan.entrynav2installer.release.DownloadProgress
 import io.github.oguzkarcan.entrynav2installer.release.Downloader
 import io.github.oguzkarcan.entrynav2installer.release.GitHubReleases
@@ -15,7 +17,9 @@ import io.github.oguzkarcan.entrynav2installer.release.ReleaseAsset
 import io.github.oguzkarcan.entrynav2installer.release.ReleaseInfo
 import io.github.oguzkarcan.entrynav2installer.release.VerifiedDownloadResult
 import io.github.oguzkarcan.entrynav2installer.ui.common.ConnectionViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -56,6 +60,7 @@ data class CarPlayUiState(
     val sessionLog: String = "",
     val pendingConfirmation: PendingWriteConfirmation? = null,
     val settings: CarPlaySettingsUiState = CarPlaySettingsUiState(),
+    val diagnostics: CarPlayDiagnosticsUiState = CarPlayDiagnosticsUiState(),
 ) {
     val canCheckCar: Boolean
         get() = !runningAction && downloadResult is VerifiedDownloadResult.Verified
@@ -75,6 +80,7 @@ class CarPlayViewModel(application: Application) : AndroidViewModel(application)
 
     private val _uiState = MutableStateFlow(CarPlayUiState())
     val uiState: StateFlow<CarPlayUiState> = _uiState.asStateFlow()
+    private var liveTailJob: Job? = null
 
     init {
         loadCachedAndRefresh()
@@ -331,7 +337,7 @@ class CarPlayViewModel(application: Application) : AndroidViewModel(application)
             _uiState.update { it.copy(runningAction = true) }
             try {
                 connectionViewModel.withSshSession { session ->
-                    StepRunner(session).run(
+                    val summary = StepRunner(session).run(
                         steps = listOf(CarPlayScript.killSwitchStep()),
                         confirmWriteStep = { step ->
                             requestWriteConfirmation(
@@ -342,6 +348,11 @@ class CarPlayViewModel(application: Application) : AndroidViewModel(application)
                         onStepState = ::updateStepState,
                         onLogLine = ::appendLog,
                     )
+                    if (summary.allSucceeded) {
+                        _uiState.update {
+                            it.copy(diagnostics = it.diagnostics.copy(killSwitchState = KillSwitchState.ON))
+                        }
+                    }
                 }
             } catch (e: IOException) {
                 appendLog("[error] ${e.message ?: e.javaClass.simpleName}")
@@ -351,6 +362,224 @@ class CarPlayViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun checkKillSwitchStatus(connectionViewModel: ConnectionViewModel) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(runningAction = true) }
+            try {
+                connectionViewModel.withSshSession { session ->
+                    val res = session.exec(CarPlayScript.CMD_CHECK_KILL_SWITCH)
+                    val state = DiagnosticReportBuilder.parseKillSwitchOutput(res.stdout)
+                    _uiState.update {
+                        it.copy(diagnostics = it.diagnostics.copy(killSwitchState = state))
+                    }
+                    appendLog("[diag] Kill switch status: ${state.label}")
+                }
+            } catch (e: IOException) {
+                appendLog("[diag] Failed to check kill switch: ${e.message ?: e.javaClass.simpleName}")
+            } finally {
+                _uiState.update { it.copy(runningAction = false) }
+            }
+        }
+    }
+
+    fun undoKillSwitch(connectionViewModel: ConnectionViewModel) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(runningAction = true) }
+            try {
+                connectionViewModel.withSshSession { session ->
+                    val summary = StepRunner(session).run(
+                        steps = listOf(CarPlayScript.undoKillSwitchStep()),
+                        confirmWriteStep = { step ->
+                            requestWriteConfirmation(
+                                step,
+                                extraWarning = "Removes /var/local/data/CarPlay/killswitch so CarPlay can be started again from iDrive.",
+                            )
+                        },
+                        onStepState = ::updateStepState,
+                        onLogLine = ::appendLog,
+                    )
+                    if (summary.allSucceeded) {
+                        _uiState.update {
+                            it.copy(diagnostics = it.diagnostics.copy(killSwitchState = KillSwitchState.OFF))
+                        }
+                    }
+                }
+            } catch (e: IOException) {
+                appendLog("[diag] Failed to undo kill switch: ${e.message ?: e.javaClass.simpleName}")
+            } finally {
+                _uiState.update { it.copy(runningAction = false) }
+            }
+        }
+    }
+
+    fun selectTailLog(logPath: String) {
+        if (_uiState.value.diagnostics.liveTailRunning) return
+        _uiState.update {
+            it.copy(diagnostics = it.diagnostics.copy(selectedTailLogPath = logPath))
+        }
+    }
+
+    fun startLiveTail(connectionViewModel: ConnectionViewModel) {
+        stopLiveTail()
+        val logPath = _uiState.value.diagnostics.selectedTailLogPath
+        val cmd = CarPlayScript.liveTailCommand(logPath)
+        liveTailJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    diagnostics = it.diagnostics.copy(
+                        liveTailRunning = true,
+                        liveTailStatus = "Connecting ($cmd)...",
+                        liveTailLines = emptyList(),
+                    ),
+                )
+            }
+            try {
+                connectionViewModel.withSshSession { session ->
+                    _uiState.update {
+                        it.copy(
+                            diagnostics = it.diagnostics.copy(
+                                liveTailStatus = "Streaming $logPath",
+                            ),
+                        )
+                    }
+                    session.exec(cmd) { line ->
+                        _uiState.update { state ->
+                            val existing = state.diagnostics.liveTailLines
+                            val updated = if (existing.size >= MAX_LIVE_TAIL_LINES) {
+                                existing.drop(existing.size - MAX_LIVE_TAIL_LINES + 1) + line
+                            } else {
+                                existing + line
+                            }
+                            state.copy(
+                                diagnostics = state.diagnostics.copy(liveTailLines = updated),
+                            )
+                        }
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        diagnostics = it.diagnostics.copy(
+                            liveTailRunning = false,
+                            liveTailStatus = "Stream ended",
+                        ),
+                    )
+                }
+            } catch (_: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        diagnostics = it.diagnostics.copy(
+                            liveTailRunning = false,
+                            liveTailStatus = "Stopped",
+                        ),
+                    )
+                }
+            } catch (e: IOException) {
+                _uiState.update {
+                    it.copy(
+                        diagnostics = it.diagnostics.copy(
+                            liveTailRunning = false,
+                            liveTailStatus = "Error: ${e.message ?: e.javaClass.simpleName}",
+                        ),
+                    )
+                }
+            } finally {
+                liveTailJob = null
+            }
+        }
+    }
+
+    fun stopLiveTail() {
+        liveTailJob?.cancel()
+        liveTailJob = null
+        _uiState.update { state ->
+            if (!state.diagnostics.liveTailRunning) {
+                state
+            } else {
+                state.copy(
+                    diagnostics = state.diagnostics.copy(
+                        liveTailRunning = false,
+                        liveTailStatus = "Stopped",
+                    ),
+                )
+            }
+        }
+    }
+
+    fun clearLiveTail() {
+        _uiState.update {
+            it.copy(diagnostics = it.diagnostics.copy(liveTailLines = emptyList()))
+        }
+    }
+
+    fun exportDiagnosticReport(connectionViewModel: ConnectionViewModel) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    runningAction = true,
+                    diagnostics = it.diagnostics.copy(
+                        exportingReport = true,
+                        exportStatus = "Connecting to head unit...",
+                        readyDiagnosticReport = null,
+                    ),
+                )
+            }
+            try {
+                val redactedReport = connectionViewModel.withSshSession { session ->
+                    // Also refresh kill-switch status while connected
+                    val ksOut = session.exec(CarPlayScript.CMD_CHECK_KILL_SWITCH).stdout
+                    val ksState = DiagnosticReportBuilder.parseKillSwitchOutput(ksOut)
+                    _uiState.update {
+                        it.copy(diagnostics = it.diagnostics.copy(killSwitchState = ksState))
+                    }
+                    DiagnosticReportBuilder.collectAndRedact(session) { stepMsg ->
+                        _uiState.update {
+                            it.copy(diagnostics = it.diagnostics.copy(exportStatus = stepMsg))
+                        }
+                    }
+                }
+                appendLog("[diag] Diagnostic report assembled and redacted (${redactedReport.length} chars).")
+                _uiState.update {
+                    it.copy(
+                        diagnostics = it.diagnostics.copy(
+                            exportingReport = false,
+                            exportStatus = "Redacted report ready (${redactedReport.toByteArray(Charsets.UTF_8).size} bytes).",
+                            readyDiagnosticReport = redactedReport,
+                        ),
+                    )
+                }
+            } catch (e: IOException) {
+                val msg = "Diagnostic export failed: ${e.message ?: e.javaClass.simpleName}"
+                appendLog("[diag] $msg")
+                _uiState.update {
+                    it.copy(
+                        diagnostics = it.diagnostics.copy(
+                            exportingReport = false,
+                            exportStatus = msg,
+                        ),
+                    )
+                }
+            } finally {
+                _uiState.update {
+                    it.copy(
+                        runningAction = false,
+                        diagnostics = it.diagnostics.copy(exportingReport = false),
+                    )
+                }
+            }
+        }
+    }
+
+    fun markDiagnosticReportShared() {
+        _uiState.update {
+            it.copy(diagnostics = it.diagnostics.copy(readyDiagnosticReport = null))
+        }
+    }
+
+    override fun onCleared() {
+        stopLiveTail()
+        super.onCleared()
+    }
+
     fun checkInstalledVersion(connectionViewModel: ConnectionViewModel) {
         viewModelScope.launch {
             _uiState.update { it.copy(runningAction = true) }
@@ -358,8 +587,15 @@ class CarPlayViewModel(application: Application) : AndroidViewModel(application)
                 connectionViewModel.withSshSession { session ->
                     val res = session.exec(CarPlayScript.CMD_CHECK_INSTALLED_VERSION)
                     val ver = CarPlayScript.parseInstalledVersion(res.stdout)
-                    _uiState.update { it.copy(installedVersion = ver) }
-                    appendLog("[version] Installed CarPlay version: $ver")
+                    val ksRes = session.exec(CarPlayScript.CMD_CHECK_KILL_SWITCH)
+                    val ksState = DiagnosticReportBuilder.parseKillSwitchOutput(ksRes.stdout)
+                    _uiState.update {
+                        it.copy(
+                            installedVersion = ver,
+                            diagnostics = it.diagnostics.copy(killSwitchState = ksState),
+                        )
+                    }
+                    appendLog("[version] Installed CarPlay version: $ver (kill switch: ${ksState.label})")
                 }
             } catch (e: IOException) {
                 appendLog("[version] Failed to query installed version: ${e.message ?: e.javaClass.simpleName}")
@@ -604,5 +840,6 @@ class CarPlayViewModel(application: Application) : AndroidViewModel(application)
 
     companion object {
         private const val PROJECT_ID = "carplay"
+        private const val MAX_LIVE_TAIL_LINES = 500
     }
 }

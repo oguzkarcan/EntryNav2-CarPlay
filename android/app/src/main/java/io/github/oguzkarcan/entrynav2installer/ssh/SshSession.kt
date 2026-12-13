@@ -3,13 +3,16 @@ package io.github.oguzkarcan.entrynav2installer.ssh
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -86,28 +89,41 @@ class SshSession private constructor(
         onLine: (String) -> Unit,
     ): ExecResult = withContext(Dispatchers.IO) {
         val session = client.startSession()
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                runCatching { session.close() }
+            }
+        }
         try {
             val cmd = session.exec(command)
             val stdoutBuilder = StringBuilder()
             val stderrBuilder = StringBuilder()
 
             val stdoutJob = async(Dispatchers.IO) {
-                BufferedReader(InputStreamReader(cmd.inputStream, Charsets.UTF_8)).use { reader ->
-                    while (true) {
-                        val line = reader.readLine() ?: break
-                        stdoutBuilder.append(line).append('\n')
-                        onLine(line)
+                try {
+                    BufferedReader(InputStreamReader(cmd.inputStream, Charsets.UTF_8)).use { reader ->
+                        while (isActive) {
+                            val line = reader.readLine() ?: break
+                            stdoutBuilder.append(line).append('\n')
+                            onLine(line)
+                        }
                     }
+                } catch (e: IOException) {
+                    if (isActive) throw e
                 }
             }
 
             val stderrJob = async(Dispatchers.IO) {
-                BufferedReader(InputStreamReader(cmd.errorStream, Charsets.UTF_8)).use { reader ->
-                    while (true) {
-                        val line = reader.readLine() ?: break
-                        stderrBuilder.append(line).append('\n')
-                        onLine(line)
+                try {
+                    BufferedReader(InputStreamReader(cmd.errorStream, Charsets.UTF_8)).use { reader ->
+                        while (isActive) {
+                            val line = reader.readLine() ?: break
+                            stderrBuilder.append(line).append('\n')
+                            onLine(line)
+                        }
                     }
+                } catch (e: IOException) {
+                    if (isActive) throw e
                 }
             }
 
@@ -121,6 +137,7 @@ class SshSession private constructor(
                 stderr = stderrBuilder.toString(),
             )
         } finally {
+            cancelHandle?.dispose()
             runCatching { session.close() }
         }
     }

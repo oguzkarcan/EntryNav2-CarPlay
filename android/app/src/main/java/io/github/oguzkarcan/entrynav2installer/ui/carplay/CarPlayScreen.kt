@@ -17,6 +17,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -43,6 +44,13 @@ fun CarPlayScreen(
 ) {
     val state by viewModel.uiState.collectAsState()
     val connectionState by connectionViewModel.uiState.collectAsState()
+
+    // Always stop the remote `tail -n 200 -f` session when leaving the CarPlay screen.
+    DisposableEffect(Unit) {
+        onDispose {
+            viewModel.stopLiveTail()
+        }
+    }
 
     state.pendingConfirmation?.let { pending ->
         ConfirmCommandDialog(
@@ -213,6 +221,19 @@ fun CarPlayScreen(
             onRequestSaveReview = viewModel::requestConfigSaveReview,
             onConfirmSave = { viewModel.confirmSaveCarPlayConfig(connectionViewModel) },
             onDismissSaveReview = viewModel::dismissConfigSaveReview,
+        )
+
+        CarPlayDiagnosticsCard(
+            state = state.diagnostics,
+            runningOtherAction = state.runningAction,
+            onRefreshKillSwitch = { viewModel.checkKillSwitchStatus(connectionViewModel) },
+            onUndoKillSwitch = { viewModel.undoKillSwitch(connectionViewModel) },
+            onSelectTailLog = viewModel::selectTailLog,
+            onStartLiveTail = { viewModel.startLiveTail(connectionViewModel) },
+            onStopLiveTail = viewModel::stopLiveTail,
+            onClearLiveTail = viewModel::clearLiveTail,
+            onExportDiagnosticReport = { viewModel.exportDiagnosticReport(connectionViewModel) },
+            onReportShared = viewModel::markDiagnosticReportShared,
         )
 
         LogViewCard(
