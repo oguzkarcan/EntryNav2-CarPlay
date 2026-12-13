@@ -182,3 +182,20 @@ according to `docs/ANDROID_INSTALLER_PLAN.md`.
    - Tap **Refresh IP** (or open Diagnostics) and verify `Active method: Ethernet tethering (DHCP)`
      with the tethered interface (`eth0`/`usb0`/`rndis0`) and its local IPv4 (e.g. `192.168.x.x/24`).
    - Use **Find head unit** (P10) or enter the leased head-unit IP and tap **Test connection**.
+
+## P10 — Head Unit Auto-Discovery
+
+### 19. Tiered SSH-banner discovery strictly bounded to ENET / tethering
+- `HeadUnitDiscovery` refuses to run on any interface whose name does not match
+  `eth*`/`enx*`/`usb*`/`rndis*` or when `CarLink.method` is not `ETHERNET_NETWORK` or
+  `ETHERNET_TETHERING` — it never scans Wi-Fi, cellular, or VPN networks, even when the dev
+  "Allow non-Ethernet network" switch is turned on.
+- Probing runs strictly tier-by-tier:
+  1. `169.254.1.0` (standard ENET APIPA head-unit address),
+  2. completed ARP neighbours (`Flags & 0x2 != 0`, non-zero MAC) for the active interface from
+     `/proc/net/arp`,
+  3. bounded `/24` scan of the active interface's local `/24` block (`.1`–`.254`, strictly capped
+     at 254 hosts even on a `/16` link-local interface, 300 ms timeout, max 32 parallel probes,
+     cancellable).
+- A candidate matches only when TCP `:22` (or the user's configured port) sends an RFC 4253
+  `SSH-...` banner; the first match cancels remaining probes and populates the Host field.

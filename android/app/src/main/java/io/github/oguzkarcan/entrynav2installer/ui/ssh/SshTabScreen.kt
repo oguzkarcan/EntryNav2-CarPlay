@@ -117,6 +117,8 @@ fun SshTabScreen(
                 onTestConnection = connectionViewModel::testConnection,
                 onRefreshEthernet = connectionViewModel::refreshEthernetInfo,
                 onForgetHostKey = connectionViewModel::forgetHostKeyForCurrentHost,
+                onFindHeadUnit = connectionViewModel::findHeadUnit,
+                onCancelFindHeadUnit = connectionViewModel::cancelFindHeadUnit,
             )
         }
 

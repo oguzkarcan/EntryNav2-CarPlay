@@ -46,6 +46,8 @@ fun ConnectionCard(
     onRefreshEthernet: () -> Unit,
     onForgetHostKey: () -> Unit,
     modifier: Modifier = Modifier,
+    onFindHeadUnit: (() -> Unit)? = null,
+    onCancelFindHeadUnit: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     var showPassword by remember { mutableStateOf(false) }
@@ -235,17 +237,48 @@ fun ConnectionCard(
                 }
             }
 
-            Button(
-                onClick = onTestConnection,
-                enabled = state.testOutcome != ConnectionTestOutcome.TESTING,
+            Row(
                 modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    if (state.testOutcome == ConnectionTestOutcome.TESTING) {
-                        "Testing connection..."
+                if (onFindHeadUnit != null) {
+                    if (state.discoveringHeadUnit) {
+                        OutlinedButton(
+                            onClick = { onCancelFindHeadUnit?.invoke() },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Cancel scan")
+                        }
                     } else {
-                        "Test connection"
-                    },
+                        OutlinedButton(
+                            onClick = onFindHeadUnit,
+                            enabled = state.testOutcome != ConnectionTestOutcome.TESTING,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Find head unit")
+                        }
+                    }
+                }
+                Button(
+                    onClick = onTestConnection,
+                    enabled = state.testOutcome != ConnectionTestOutcome.TESTING && !state.discoveringHeadUnit,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        if (state.testOutcome == ConnectionTestOutcome.TESTING) {
+                            "Testing..."
+                        } else {
+                            "Test connection"
+                        },
+                    )
+                }
+            }
+
+            if (state.discoveryMessage.isNotBlank()) {
+                Text(
+                    text = state.discoveryMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
                 )
             }
 

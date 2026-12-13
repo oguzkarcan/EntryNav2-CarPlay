@@ -7,6 +7,7 @@ import io.github.oguzkarcan.entrynav2installer.net.CarConnectionMethod
 import io.github.oguzkarcan.entrynav2installer.net.CarNetwork
 import io.github.oguzkarcan.entrynav2installer.net.CarNetworkDiagnostics
 import io.github.oguzkarcan.entrynav2installer.net.EthernetLinkState
+import io.github.oguzkarcan.entrynav2installer.net.HeadUnitDiscovery
 import io.github.oguzkarcan.entrynav2installer.net.TcpProbeStatus
 import io.github.oguzkarcan.entrynav2installer.ssh.CredentialStore
 import io.github.oguzkarcan.entrynav2installer.ssh.FileHostKeyStorage
@@ -17,8 +18,10 @@ import io.github.oguzkarcan.entrynav2installer.ssh.HostKeyStore
 import io.github.oguzkarcan.entrynav2installer.ssh.SshAuthenticationFailedException
 import io.github.oguzkarcan.entrynav2installer.ssh.SshEndpoint
 import io.github.oguzkarcan.entrynav2installer.ssh.SshSession
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -78,6 +81,8 @@ data class ConnectionUiState(
     val connectionMethod: CarConnectionMethod = CarConnectionMethod.NONE,
     val testOutcome: ConnectionTestOutcome = ConnectionTestOutcome.IDLE,
     val testMessage: String = "",
+    val discoveringHeadUnit: Boolean = false,
+    val discoveryMessage: String = "",
     val pendingHostKeyPrompt: PendingHostKeyPrompt? = null,
     val hostKeyChangedAlert: HostKeyChangedAlert? = null,
     val storedHostFingerprint: String? = null,
@@ -99,6 +104,7 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
 
     private val _uiState = MutableStateFlow(loadInitialState())
     val uiState: StateFlow<ConnectionUiState> = _uiState.asStateFlow()
+    private var discoveryJob: Job? = null
 
     init {
         refreshEthernetInfo()
@@ -302,6 +308,109 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
                 )
             }
             throw e
+        }
+    }
+
+    fun cancelFindHeadUnit() {
+        discoveryJob?.cancel()
+        discoveryJob = null
+        _uiState.update {
+            it.copy(
+                discoveringHeadUnit = false,
+                discoveryMessage = "Discovery cancelled.",
+            )
+        }
+    }
+
+    /**
+     * Auto-discovers the head unit's SSH endpoint strictly on the active ENET or
+     * Ethernet-tethering interface. Never scans Wi-Fi, cellular, or VPN networks.
+     */
+    fun findHeadUnit() {
+        discoveryJob?.cancel()
+        discoveryJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    discoveringHeadUnit = true,
+                    discoveryMessage = "Checking ENET / Ethernet tethering interface...",
+                )
+            }
+            val port = _uiState.value.port
+            try {
+                val diag = carNetwork.inspectNetworks()
+                _uiState.update {
+                    it.copy(
+                        ethernetIp = diag.ipv4Address,
+                        ethernetInterface = diag.interfaceName,
+                        ethernetState = diag.state,
+                        connectionMethod = diag.method,
+                    )
+                }
+                if (diag.state != EthernetLinkState.READY) {
+                    _uiState.update {
+                        it.copy(
+                            discoveringHeadUnit = false,
+                            discoveryMessage = if (diag.state == EthernetLinkState.LINK_UP_NO_IPV4) {
+                                "Link up, no IPv4 address. Turn on Ethernet tethering or set a static IP first."
+                            } else {
+                                "No ENET or Ethernet tethering interface detected. Auto-discovery never scans Wi-Fi or cellular."
+                            },
+                        )
+                    }
+                    return@launch
+                }
+
+                val found = carNetwork.withCarLink { link ->
+                    if (link == null) {
+                        null
+                    } else {
+                        HeadUnitDiscovery.discoverOnCarLink(
+                            link = link,
+                            port = port,
+                            onProgress = { progress ->
+                                _uiState.update {
+                                    it.copy(discoveryMessage = progress.detail)
+                                }
+                            },
+                        )
+                    }
+                }
+
+                if (found != null) {
+                    updateHost(found.host)
+                    _uiState.update {
+                        it.copy(
+                            discoveringHeadUnit = false,
+                            discoveryMessage = "Found head unit at ${found.host}:${found.port} " +
+                                "(${found.banner}) via ${found.tier.label}.",
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            discoveringHeadUnit = false,
+                            discoveryMessage = "No SSH server found on ${diag.interfaceName ?: "ENET"} " +
+                                "(checked 169.254.1.0, ARP neighbours, and local /24).",
+                        )
+                    }
+                }
+            } catch (_: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        discoveringHeadUnit = false,
+                        discoveryMessage = "Discovery cancelled.",
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        discoveringHeadUnit = false,
+                        discoveryMessage = "Discovery failed: ${e.message ?: e.javaClass.simpleName}",
+                    )
+                }
+            } finally {
+                discoveryJob = null
+            }
         }
     }
 
