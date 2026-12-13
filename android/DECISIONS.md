@@ -1,0 +1,51 @@
+# Architecture & Implementation Decisions
+
+This file records every non-obvious choice made while implementing `EntryNav2 Installer`
+according to `docs/ANDROID_INSTALLER_PLAN.md`.
+
+## P0 — Toolchain & Ethernet Network Spike
+
+### 1. Build toolchain versions
+- **AGP `8.13.2`** + **Gradle `8.14.9`** + **Kotlin `2.2.21`** + **Compose BOM `2025.12.01`** +
+  **compileSdk / targetSdk `36`** + **minSdk `26`** + **JDK `17`**.
+- Reason: The spec's CI workflow specifies JDK 17. AGP 8.13.2 is the latest stable 8.x release
+  that runs cleanly on JDK 17 while supporting Android 16 (API 36) and Kotlin 2.2 Compose Compiler.
+
+### 2. Ethernet socket binding & link diagnostics (`CarNetwork.kt`)
+- Requests a network with `NetworkCapabilities.TRANSPORT_ETHERNET` and explicitly calls
+  `removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)` (and does not require
+  `NET_CAPABILITY_VALIDATED`) so Android returns the offline ENET link even while Wi-Fi or
+  cellular is the system default network.
+- All TCP probes and SSH sockets are created through `network.socketFactory.createSocket()`
+  so traffic never leaks onto Wi-Fi or mobile data.
+- Also enumerates all active Android networks (`ConnectivityManager.allNetworks`) plus
+  `java.net.NetworkInterface` IPv4 addresses on the P0 debug Network screen so the user can
+  immediately see whether Android assigned an IPv4 address to `eth0` / the USB Ethernet adapter.
+
+### 3. How to test P0 in the car (not yet run on hardware)
+1. Install `app-debug.apk` on an Android phone (Android 8.0+ / API 26+).
+2. Connect the USB-C Ethernet adapter to the phone and the ENET cable to the car's OBD-II port
+   (car parked, ignition ON).
+3. Open **EntryNav2 Installer** (or tap the **Network** diagnostics button in the top bar) and
+   observe:
+   - **Ethernet adapter status**: confirms `TRANSPORT_ETHERNET` is detected by Android.
+   - **Ethernet IPv4 address**: check whether Android assigned a `169.254.x.x/16` link-local
+     (APIPA) address to the Ethernet interface.
+   - **All networks list**: confirms the Ethernet interface name (usually `eth0`), link
+     addresses, and capabilities alongside Wi-Fi/cellular.
+4. Tap **Probe TCP :22** (default host `169.254.1.0`, port `22`).
+   - Expected pass result: `TCP 169.254.1.0:22 reachable via Ethernet (<phone-ip>)`.
+
+### 4. Static IP fallback note (if Android gets no `169.254.x.x` address)
+- Because `HU_ENTRYNAV2` over ENET has no DHCP server, a PC falls back to IPv4 link-local
+  (APIPA, `169.254.x.x/16`), whereas many Android builds leave an Ethernet interface without
+  an IPv4 address when DHCP times out.
+- Android apps **cannot** assign a static IP to an Ethernet interface without root or
+  `MANAGE_ETHERNET_NETWORKS` (system-only permission).
+- If P0 reports **"Link up, no IPv4 address"**, the user must configure a static IP on the
+  Ethernet interface in Android Settings (available on some OEM ROMs under
+  *Settings → Network & internet → Ethernet → Static IP*, e.g. IP `169.254.1.10`,
+  prefix length `16` / mask `255.255.0.0`, gateway blank or `169.254.1.1`), or use a USB-C
+  adapter / travel router / rooted shell (`ip addr add 169.254.1.10/16 dev eth0`) that provides
+  an IPv4 address on the `169.254.0.0/16` subnet. The app surfaces this guidance directly in
+  the diagnostic UI whenever `LINK_UP_NO_IPV4` is detected.
