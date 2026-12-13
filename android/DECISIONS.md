@@ -49,3 +49,17 @@ according to `docs/ANDROID_INSTALLER_PLAN.md`.
   adapter / travel router / rooted shell (`ip addr add 169.254.1.10/16 dev eth0`) that provides
   an IPv4 address on the `169.254.0.0/16` subnet. The app surfaces this guidance directly in
   the diagnostic UI whenever `LINK_UP_NO_IPV4` is detected.
+
+## P1 — Scaffold & CI
+
+### 5. Keep P0 diagnostics reachable from the top bar
+- The bottom navigation exposes the three spec tabs (**CarPlay**, **Android Auto**, **SSH**).
+- The P0 Ethernet Network diagnostics screen stays reachable via the top-bar Info icon so
+  in-car ENET testing does not require switching branches or builds.
+
+### 6. CI workflow & lightweight icon set
+- `.github/workflows/android.yml` runs on `push` / `pull_request` touching `android/**` (plus
+  `workflow_dispatch`), verifies `scripts/ci/check_repo_content.sh`, builds with Temurin JDK 17
+  via `./gradlew test assembleDebug`, and uploads `app-debug.apk`.
+- Replaced `material-icons-extended` with `material-icons-core` to keep the debug APK small and
+  CI builds fast.
