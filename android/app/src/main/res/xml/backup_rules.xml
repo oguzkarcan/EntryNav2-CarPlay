@@ -4,4 +4,5 @@
     <exclude domain="sharedpref" path="entrynav2_credentials.xml" />
     <exclude domain="file" path="known_hosts.tsv" />
     <exclude domain="file" path="known_hosts.tsv.tmp" />
+    <exclude domain="file" path="pulled_logs/" />
 </full-backup-content>

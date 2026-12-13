@@ -101,6 +101,8 @@ class Downloader(
         onProgress: (DownloadProgress) -> Unit = {},
     ): VerifiedDownloadResult = withContext(Dispatchers.IO) {
         val dir = releaseDir(projectId, tagName)
+        requireSafeFileName(archiveAsset.name)
+        requireSafeFileName(checksumAsset.name)
         dir.mkdirs()
 
         val archiveFile = File(dir, archiveAsset.name)
@@ -264,5 +266,14 @@ class Downloader(
             }
         }
         throw IOException("Too many HTTP redirects downloading $initialUrl")
+    }
+
+    /** Asset names come from the GitHub API: refuse anything that could leave the download folder. */
+    private fun requireSafeFileName(name: String) {
+        if (name.isBlank() || name == "." || name == ".." || name.contains('/') || name.contains('\\') ||
+            name.contains("..") || name.any { it.code < 0x20 }
+        ) {
+            throw IOException("Refusing unsafe release asset name: $name")
+        }
     }
 }

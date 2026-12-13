@@ -293,3 +293,34 @@ clutter and footguns; any of them present in `carplay.conf` are preserved byte-f
   key alias (`entrynav2_ssh_password_aes_gcm`).
 - Extracted `CredentialPersistence` and `PasswordCipher` interfaces so `CredentialStoreTest`
   verifies immediate deletion and XML exclusion consistency on the JVM.
+
+### 25. Fixes from the functional and security review
+
+Fixed after a review with an in-JVM fake head unit (Apache MINA sshd) and a security pass:
+
+- `StepRunner`: stdout and stderr callbacks arrive on two threads, so every append to the step
+  output and session log is serialized. A reboot step whose command returns a real non-zero exit
+  (for example 127) is now FAILED; exit -1 (no status because the link dropped) stays OK.
+- Kill switch: `touch .../killswitch && { [ ! -d /tmp/entry-carplay-service ] || touch .../STOP; }`.
+  The kill switch file is what matters; the STOP file is only touched when the service folder exists.
+- `carplay.conf` save runs `mkdir -p /var/local/data/CarPlay` before uploading `carplay.conf.tmp`.
+- `oem_label` (and every text key) rejects `#` (starts a comment) and leading/trailing spaces
+  (trimmed by the parser), instead of saving a value that reads back differently.
+- First-use host key: the transport timeout is raised to the approval window (5 min) during
+  connect and set back to 30 s afterwards; the dialog itself times out to "rejected" after 5 min.
+- Android Auto A6: `trap cleanup_ro EXIT` plus `trap 'cleanup_ro; exit 1' INT TERM HUP PIPE`, and
+  `REMOUNTED_RW=1` is set before the rw remount. A phone disconnect (SIGHUP/SIGPIPE) now puts `/`
+  back to read-only. A failed ro remount prints `@remount-ro-failed` and A6 reports WARN.
+- `LogRedactor` also covers MACs without separators next to a MAC label, BlueZ `dev_AA_BB_…`
+  paths, IPv6 (except `::1`), unlabeled 40-hex UDIDs, lowercase VINs, `passwd=`/`psk=`/passphrases
+  and `ssid=` values.
+- `CarNetwork`: the raw-interface fallback ignores interfaces owned by a Wi-Fi/cellular/VPN
+  network, so a Wi-Fi interface named `eth0` is never used as the car link or scanned.
+- Bouncy Castle 1.84 → 1.87 (CVE-2026-8763, CVE-2026-13506), with bcpkix/bcutil pinned to the
+  same version.
+- Root password field uses `KeyboardType.Password` with autocorrect off.
+- `Downloader` refuses asset names containing `/`, `\`, `..` or control characters.
+- Android Auto ViewModel shows an invalid release tag as an error instead of crashing.
+- `pulled_logs/` (unredacted car logs) is excluded from cloud backup and device transfer.
+
+Not changed: the APK is still a debug build (release signing is the maintainer's decision).

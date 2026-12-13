@@ -548,6 +548,11 @@ class CarPlayConfigDocument private constructor(
                             errors[spec.key] = "Maximum ${t.maxLength} characters"
                         } else if (t.asciiPrintableOnly && value.any { it.code < 0x20 || it.code > 0x7E }) {
                             errors[spec.key] = "Printable ASCII characters only"
+                        } else if (value.contains('#')) {
+                            // carplay.conf treats '#' as the start of a comment, so the rest would be lost.
+                            errors[spec.key] = "'#' is not allowed (it starts a comment in carplay.conf)"
+                        } else if (value != value.trim()) {
+                            errors[spec.key] = "No leading or trailing spaces (carplayd trims them)"
                         } else if (t.isMfiSpec && value.isNotEmpty()) {
                             val mfiErr = validateMfiI2cSpec(value)
                             if (mfiErr != null) {

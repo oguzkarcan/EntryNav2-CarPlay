@@ -55,7 +55,16 @@ class AndroidAutoScriptTest {
     fun a6ScriptContainsVerbatimStep3SetEAndRemountRoTrap() {
         val a6 = AndroidAutoScript.cmdA6Install("1.0.0")
         assertTrue("set -e missing", a6.contains("set -e"))
-        assertTrue("remount ro trap missing", a6.contains("trap cleanup_ro EXIT INT TERM"))
+        assertTrue("remount ro EXIT trap missing", a6.contains("trap cleanup_ro EXIT"))
+        assertTrue(
+            "signal trap must also cover HUP/PIPE (phone disconnect)",
+            a6.contains("trap 'cleanup_ro; exit 1' INT TERM HUP PIPE"),
+        )
+        assertTrue(
+            "REMOUNTED_RW must be set before remounting rw",
+            a6.indexOf("REMOUNTED_RW=1") < a6.indexOf("mount -o remount,rw /"),
+        )
+        assertTrue("remount-ro failure marker missing", a6.contains(AndroidAutoScript.REMOUNT_RO_FAILED_MARKER))
         assertTrue("mount -o remount,ro / missing inside trap", a6.contains("mount -o remount,ro /"))
         assertTrue(a6.contains("mount -o remount,rw /"))
         assertTrue(a6.contains("mkdir -p /opt/hmi/data/ro/Plugins/EntryAad /opt/aa"))

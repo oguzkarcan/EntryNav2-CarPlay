@@ -208,6 +208,12 @@ object CarNetworkDiagnostics {
         val ethNet = networks.firstOrNull { it.isEthernet }
         val rawEth = rawInterfaces.filter { !it.isLoopback && looksLikeEthernetInterfaceName(it.name) }
         val tetherIface = selectTetheringInterface(networks, rawInterfaces)
+        // Interfaces owned by a non-Ethernet network (Wi-Fi, cellular, VPN), whatever they are named.
+        val nonEthernetClaimed = networks
+            .filter { !it.isEthernet }
+            .map { it.interfaceName }
+            .filter { it.isNotBlank() }
+            .toSet()
 
         if (ethNet != null) {
             val matchingRaw = rawEth.firstOrNull { it.name == ethNet.interfaceName }
@@ -276,7 +282,9 @@ object CarNetworkDiagnostics {
         }
 
         val upRawEth = rawEth
-            .filter { it.isUp }
+            // An interface owned by a Wi-Fi/cellular/VPN network (Wi-Fi named eth0 on some
+            // ChromeOS/ARC devices, for example) must never be mistaken for the car link.
+            .filter { it.isUp && it.name !in nonEthernetClaimed }
             .sortedWith(compareBy<RawInterfaceInfo> { interfacePriority(it.name) }.thenBy { it.name })
             .firstOrNull()
         if (upRawEth != null) {

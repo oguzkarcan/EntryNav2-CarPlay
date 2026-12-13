@@ -262,6 +262,9 @@ class AndroidAutoViewModel(application: Application) : AndroidViewModel(applicat
                 }
             } catch (e: IOException) {
                 appendLog("[error] ${e.message ?: e.javaClass.simpleName}")
+            } catch (e: IllegalArgumentException) {
+                // e.g. a release tag that fails AndroidAutoScript.validateVersion: show it, don't crash.
+                appendLog("[error] ${e.message ?: e.javaClass.simpleName}")
             } finally {
                 _uiState.update { it.copy(runningAction = false) }
             }
@@ -316,6 +319,9 @@ class AndroidAutoViewModel(application: Application) : AndroidViewModel(applicat
                     )
                 }
             } catch (e: IOException) {
+                appendLog("[error] ${e.message ?: e.javaClass.simpleName}")
+            } catch (e: IllegalArgumentException) {
+                // e.g. a release tag that fails AndroidAutoScript.validateVersion: show it, don't crash.
                 appendLog("[error] ${e.message ?: e.javaClass.simpleName}")
             } finally {
                 _uiState.update { it.copy(runningAction = false) }

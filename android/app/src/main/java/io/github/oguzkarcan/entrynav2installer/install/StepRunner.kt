@@ -38,9 +38,13 @@ class StepRunner(
         }.toMutableList()
 
         val fullLog = StringBuilder()
+        // stdout and stderr callbacks arrive on different threads: serialize every append.
+        val logLock = Any()
         fun log(line: String) {
-            fullLog.appendLine(line)
-            onLogLine(line)
+            synchronized(logLock) {
+                fullLog.appendLine(line)
+                onLogLine(line)
+            }
         }
 
         states.forEach { onStepState(it) }
@@ -66,7 +70,7 @@ class StepRunner(
             }
 
             val stepOut = StringBuilder()
-            fun updateRunning(summary: String = "") {
+            fun updateRunning(summary: String = "") = synchronized(stepOut) {
                 val updated = states[index].copy(
                     status = StepStatus.RUNNING,
                     summary = summary,
@@ -181,9 +185,11 @@ class StepRunner(
     ): StepCheckOutcome {
         return try {
             var result: ExecResult = executor.exec(action.command) { line ->
-                stepOut.appendLine(line)
-                log(line)
-                updateRunning("Running...")
+                synchronized(stepOut) {
+                    stepOut.appendLine(line)
+                    log(line)
+                    updateRunning("Running...")
+                }
             }
 
             if (result.exitCode != 0 && !action.fallbackCommand.isNullOrBlank()) {
@@ -192,14 +198,22 @@ class StepRunner(
                 log(note)
                 log("$ ${action.fallbackCommand}")
                 result = executor.exec(action.fallbackCommand) { line ->
-                    stepOut.appendLine(line)
-                    log(line)
-                    updateRunning("Running fallback...")
+                    synchronized(stepOut) {
+                        stepOut.appendLine(line)
+                        log(line)
+                        updateRunning("Running fallback...")
+                    }
                 }
             }
 
             if (step.expectDisconnect) {
-                StepCheckOutcome.Ok("Reboot command sent (exit ${result.exitCode}).")
+                // Exit -1 means no exit status came back because the link dropped: the expected reboot case.
+                // A real non-zero exit (e.g. 127 command not found) means the reboot did not happen.
+                if (result.exitCode > 0) {
+                    StepCheckOutcome.Failed("Reboot command failed (exit ${result.exitCode}); the head unit did not restart.")
+                } else {
+                    StepCheckOutcome.Ok("Reboot command sent (exit ${result.exitCode}).")
+                }
             } else {
                 step.check(result)
             }

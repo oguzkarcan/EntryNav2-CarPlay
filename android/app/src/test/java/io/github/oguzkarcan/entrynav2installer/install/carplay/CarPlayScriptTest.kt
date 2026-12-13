@@ -58,7 +58,8 @@ class CarPlayScriptTest {
             CarPlayScript.uninstallCommand(keepData = true),
         )
         assertEquals(
-            "touch /var/local/data/CarPlay/killswitch; touch /tmp/entry-carplay-service/STOP",
+            "touch /var/local/data/CarPlay/killswitch && " +
+                "{ [ ! -d /tmp/entry-carplay-service ] || touch /tmp/entry-carplay-service/STOP; }",
             CarPlayScript.CMD_KILL_SWITCH,
         )
         assertEquals(

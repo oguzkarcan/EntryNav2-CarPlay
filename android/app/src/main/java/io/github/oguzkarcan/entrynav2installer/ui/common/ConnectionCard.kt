@@ -27,6 +27,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import io.github.oguzkarcan.entrynav2installer.net.CarConnectionMethod
@@ -175,6 +177,11 @@ fun ConnectionCard(
                     onValueChange = onPasswordChange,
                     label = { Text("Root password") },
                     singleLine = true,
+                    // Tell the keyboard this is a password so it does not learn or suggest it.
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        autoCorrectEnabled = false,
+                    ),
                     visualTransformation = if (showPassword) {
                         VisualTransformation.None
                     } else {

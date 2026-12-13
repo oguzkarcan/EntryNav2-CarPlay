@@ -5,11 +5,13 @@
         <exclude domain="sharedpref" path="entrynav2_credentials.xml" />
         <exclude domain="file" path="known_hosts.tsv" />
         <exclude domain="file" path="known_hosts.tsv.tmp" />
+        <exclude domain="file" path="pulled_logs/" />
     </cloud-backup>
     <device-transfer>
         <!-- Exclude credentials and TOFU host keys from local device-to-device transfer -->
         <exclude domain="sharedpref" path="entrynav2_credentials.xml" />
         <exclude domain="file" path="known_hosts.tsv" />
         <exclude domain="file" path="known_hosts.tsv.tmp" />
+        <exclude domain="file" path="pulled_logs/" />
     </device-transfer>
 </data-extraction-rules>

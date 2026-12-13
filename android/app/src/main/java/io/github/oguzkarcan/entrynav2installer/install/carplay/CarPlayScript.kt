@@ -42,7 +42,8 @@ object CarPlayScript {
     const val KILL_SWITCH_PATH = "/var/local/data/CarPlay/killswitch"
 
     const val CMD_KILL_SWITCH =
-        "touch /var/local/data/CarPlay/killswitch; touch /tmp/entry-carplay-service/STOP"
+        "touch /var/local/data/CarPlay/killswitch && " +
+            "{ [ ! -d /tmp/entry-carplay-service ] || touch /tmp/entry-carplay-service/STOP; }"
 
     const val CMD_CHECK_KILL_SWITCH =
         "if [ -e /var/local/data/CarPlay/killswitch ]; then echo ON; else echo OFF; fi"
@@ -62,6 +63,9 @@ object CarPlayScript {
     const val REMOTE_CONFIG_PATH = CarPlayConfigDocument.REMOTE_PATH
     const val REMOTE_CONFIG_TMP_PATH = CarPlayConfigDocument.REMOTE_TMP_PATH
     const val REMOTE_CONFIG_BAK_PATH = CarPlayConfigDocument.REMOTE_BAK_PATH
+
+    /** Run before uploading carplay.conf.tmp: the folder may not exist before the first save. */
+    const val CMD_PREPARE_CONFIG_DIR = "mkdir -p /var/local/data/CarPlay"
 
     const val CMD_COMMIT_CONFIG =
         "mkdir -p /var/local/data/CarPlay && " +

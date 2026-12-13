@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.common.StreamCopier
@@ -233,6 +234,9 @@ class SshSession private constructor(
     }
 
     companion object {
+        /** How long the first-use host-key dialog may stay open before the connection gives up. */
+        const val HOST_KEY_APPROVAL_TIMEOUT_MS: Long = 5 * 60 * 1000L
+
         fun shellSingleQuote(value: String): String =
             "'" + value.replace("'", "'\\''") + "'"
 
@@ -274,12 +278,14 @@ class SshSession private constructor(
                         is HostKeyDecision.UnknownFirstUse -> {
                             val accepted = try {
                                 runBlocking {
+                                    withTimeoutOrNull(HOST_KEY_APPROVAL_TIMEOUT_MS) {
                                     approvalHandler.requestApproval(
                                         host = decision.host,
                                         port = decision.port,
                                         algorithm = decision.algorithm,
                                         fingerprint = decision.sha256Fingerprint,
                                     )
+                                    } ?: false
                                 }
                             } catch (_: CancellationException) {
                                 false
@@ -307,8 +313,12 @@ class SshSession private constructor(
                 }
             })
 
+            // Key exchange waits for the host-key verifier, which may wait for the user to read the
+            // fingerprint. Give the transport as long as the approval dialog may stay open.
+            client.transport.timeoutMs = HOST_KEY_APPROVAL_TIMEOUT_MS.toInt() + 10_000
             try {
                 client.connect(endpoint.host, endpoint.port)
+                client.transport.timeoutMs = 30_000
             } catch (e: IOException) {
                 runCatching { client.close() }
                 hostKeyError?.let { throw it }

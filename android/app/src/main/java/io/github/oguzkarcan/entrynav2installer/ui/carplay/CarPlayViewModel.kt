@@ -755,6 +755,10 @@ class CarPlayViewModel(application: Application) : AndroidViewModel(application)
                 val bytes = newText.toByteArray(Charsets.UTF_8)
                 localTmp.writeBytes(bytes)
                 connectionViewModel.withSshSession { session ->
+                    val prep = session.exec(CarPlayScript.CMD_PREPARE_CONFIG_DIR)
+                    if (prep.exitCode != 0) {
+                        throw IOException("Could not create /var/local/data/CarPlay (exit ${prep.exitCode}): ${prep.combinedOutput.trim()}")
+                    }
                     appendLog("[settings] Uploading ${bytes.size} bytes to ${CarPlayScript.REMOTE_CONFIG_TMP_PATH}")
                     val remoteSize = session.upload(localTmp, CarPlayScript.REMOTE_CONFIG_TMP_PATH)
                     if (remoteSize != bytes.size.toLong()) {

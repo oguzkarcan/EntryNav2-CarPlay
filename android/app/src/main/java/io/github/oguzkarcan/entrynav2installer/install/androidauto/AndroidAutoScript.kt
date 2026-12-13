@@ -68,6 +68,9 @@ object AndroidAutoScript {
         return "cd /tmp/entrynav2-android-auto-$v && L=/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib && LD_LIBRARY_PATH=\$L XDG_RUNTIME_DIR=/run/system/0 WAYLAND_DISPLAY=wayland-0 HOME=/tmp busybox timeout -t 60 ./opt/aa/aa-supervisor --compat"
     }
 
+    /** Printed by A6 when `/` stays writable after the copy; the step then reports WARN, not OK. */
+    const val REMOUNT_RO_FAILED_MARKER = "@remount-ro-failed"
+
     fun cmdA6Install(version: String): String {
         val v = validateVersion(version)
         return """
@@ -79,10 +82,11 @@ object AndroidAutoScript {
                     mount -o remount,ro / || true
                 fi
             }
-            trap cleanup_ro EXIT INT TERM
+            trap cleanup_ro EXIT
+            trap 'cleanup_ro; exit 1' INT TERM HUP PIPE
             cd /tmp/entrynav2-android-auto-$v
-            mount -o remount,rw /
             REMOUNTED_RW=1
+            mount -o remount,rw /
             mkdir -p /opt/hmi/data/ro/Plugins/EntryAad /opt/aa
             rm -f /opt/hmi/data/ro/Plugins/EntryAad/* /opt/aa/*
             cp opt/hmi/data/ro/Plugins/EntryAad/* /opt/hmi/data/ro/Plugins/EntryAad/
@@ -90,7 +94,7 @@ object AndroidAutoScript {
             chmod 755 /opt/aa/entry-aad /opt/aa/aa-supervisor /opt/hmi/data/ro/Plugins/EntryAad/libEntryAad.so
             touch /opt/aa/.installed-by-entryaad /opt/hmi/data/ro/Plugins/EntryAad/.installed-by-entryaad
             sync
-            mount -o remount,ro / || echo "WARNING: mount -o remount,ro / failed; reboot to restore read-only"
+            mount -o remount,ro / || echo "$REMOUNT_RO_FAILED_MARKER mount -o remount,ro / failed; reboot to restore read-only"
             REMOUNTED_RW=0
             cd / && md5sum -c /tmp/entrynav2-android-auto-$v/MD5SUMS
         """.trimIndent()
@@ -149,7 +153,7 @@ object AndroidAutoScript {
     fun isAllMd5Ok(stdout: String): Boolean {
         val lines = stdout.lineSequence()
             .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("WARNING:") }
+            .filter { it.isNotEmpty() && !it.startsWith("WARNING:") && !it.startsWith(REMOUNT_RO_FAILED_MARKER) }
             .toList()
         if (lines.isEmpty()) return false
         return lines.all { it.endsWith(": OK") }
@@ -305,6 +309,9 @@ object AndroidAutoScript {
                     when {
                         res.exitCode != 0 -> StepCheckOutcome.Failed("Install/readback failed (exit ${res.exitCode})")
                         !isAllMd5Ok(res.stdout) -> StepCheckOutcome.Failed("Readback md5sum -c did not report all OK")
+                        res.combinedOutput.contains(REMOUNT_RO_FAILED_MARKER) -> StepCheckOutcome.Warn(
+                            "Installed and readback OK, but / could not be remounted read-only. The reboot (A7) restores it.",
+                        )
                         else -> StepCheckOutcome.Ok("Installed and readback MD5SUMS all OK.")
                     }
                 },

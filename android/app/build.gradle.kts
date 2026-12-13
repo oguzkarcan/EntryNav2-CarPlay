@@ -60,6 +60,8 @@ android {
                 "META-INF/BC2048KE.DSA",
                 "META-INF/BC2048KE.SF"
             )
+            // bcprov/bcpkix/bcutil each ship the same Bouncy Castle licence file: keep one copy.
+            pickFirsts += setOf("META-INF/LICENSE.md", "META-INF/LICENSE.txt", "META-INF/NOTICE.md")
         }
     }
 }
@@ -83,7 +85,10 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 
     implementation("com.hierynomus:sshj:0.41.2")
-    implementation("org.bouncycastle:bcprov-jdk18on:1.84")
+    // Keep every Bouncy Castle module on one version (sshj pulls bcpkix/bcutil transitively).
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.87")
+    implementation("org.bouncycastle:bcutil-jdk18on:1.87")
     implementation("org.slf4j:slf4j-nop:2.0.17")
 
     testImplementation("junit:junit:4.13.2")
