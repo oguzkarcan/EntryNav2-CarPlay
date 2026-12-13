@@ -99,3 +99,14 @@ according to `docs/ANDROID_INSTALLER_PLAN.md`.
   via SHA-256 before any upload to the car.
 - On a SHA-256 mismatch, the `.part` file is deleted immediately and never promoted, blocking
   any upload.
+
+## P4 — Step Engine, Compat Parser & Log Redactor
+
+### 11. Strict confirmation gate inside `StepRunner`
+- `StepRunner` defaults `confirmWriteStep` to `{ false }` so any step marked `writesToCar = true`
+  can never run silently even if a caller forgets to wire a confirmation dialog.
+- Any `FAILED` step halts the pipeline immediately so later steps never run on an inconsistent
+  head unit state.
+- `LogRedactor` always runs automatically before sharing session logs via `FileProvider`,
+  preserving `169.254.x.x` ENET link-local addresses and `127.0.0.1` while scrubbing MACs,
+  VINs, Apple UDIDs, serial numbers, passwords, and non-link-local IPv4 addresses.
