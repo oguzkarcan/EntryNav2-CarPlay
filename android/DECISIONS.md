@@ -87,3 +87,15 @@ according to `docs/ANDROID_INSTALLER_PLAN.md`.
 - An opt-in **Allow non-Ethernet network (dev/test SSH server)** switch (OFF by default, inside
   Advanced) allows verifying the Connection Card against any LAN/Wi-Fi SSH server during testing
   without weakening the car default.
+
+## P3 — GitHub Releases & Verified Downloader
+
+### 10. Zero extra HTTP/JSON dependencies & offline-first cache
+- Uses standard `java.net.HttpURLConnection` (explicit redirect loop for GitHub's 302 to
+  `objects.githubusercontent.com` + HTTP `Range` resume) and Android's built-in `org.json`
+  (`testImplementation("org.json:json:20240303")` for JVM tests).
+- Release metadata is cached in app-private storage (`filesDir/releases/`) and downloaded
+  archives + checksum files live in `filesDir/downloads/<project>/<tag>/`, re-verified offline
+  via SHA-256 before any upload to the car.
+- On a SHA-256 mismatch, the `.part` file is deleted immediately and never promoted, blocking
+  any upload.
