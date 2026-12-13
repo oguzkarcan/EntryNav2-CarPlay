@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Exclude optional Keystore-encrypted SSH password store and TOFU host keys from cloud backup -->
+    <exclude domain="sharedpref" path="entrynav2_credentials.xml" />
+    <exclude domain="file" path="known_hosts.tsv" />
+    <exclude domain="file" path="known_hosts.tsv.tmp" />
+</full-backup-content>

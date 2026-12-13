@@ -153,6 +153,8 @@ class HostKeyStore(private val storage: HostKeyStorage) {
     }
 
     companion object {
+        const val KNOWN_HOSTS_FILE_NAME = "known_hosts.tsv"
+
         fun hostKeyId(host: String, port: Int): String = "${host.trim().lowercase()}:$port"
 
         fun sha256Fingerprint(publicKey: PublicKey): String {

@@ -18,7 +18,10 @@ directly from a phone, without a PC.
   `Jiraiya43/EntryNav2-Android-Auto`'s `docs/INSTALLATION.md` (Android Auto, `v1.0.0`) verbatim.
 - **No hardcoded root password:** you enter your head unit's root SSH password yourself. It stays
   in memory by default and is only persisted (Android Keystore AES-256-GCM) if you explicitly
-  tick **Remember (Keystore)**.
+  tick **Remember (Keystore)**. Unchecking **Remember** deletes the stored ciphertext and Keystore
+  key immediately. Both the credential store and TOFU host-key store are explicitly excluded from
+  Android cloud backup and device-to-device transfer (`backup_rules.xml` and
+  `data_extraction_rules.xml`).
 - **Trust-On-First-Use (TOFU) host keys:** on first connect, the app shows the head unit's
   `SHA256:...` host key fingerprint for your approval. If the key ever changes later, the
   connection is refused with a warning.
@@ -50,13 +53,29 @@ Android phone ── USB-C Ethernet adapter ── ENET cable (OBD-II) ── HU
 1. Park the car and turn the **ignition ON** (engine idling or battery charger recommended).
 2. Plug the ENET cable into the OBD-II port and connect it to your phone through the USB-C
    Ethernet adapter.
-3. In the **Head Unit SSH Connection** card, enter your root password (default host `169.254.1.0`,
-   port `22`, user `root`) and tap **Test connection**.
-   - Every socket to the car is bound strictly to Android's Ethernet `Network` so Wi-Fi/cellular
-     does not hijack ENET traffic.
-   - On first connect, verify and accept the head unit's SSH host key fingerprint.
-   - If you see **Link up, no IPv4 address**, see [Ethernet IP / APIPA note](#ethernet-ip--apipa-note)
-     below.
+3. Choose one of the two supported ENET connection methods:
+   - **Method A — Plain USB-C Ethernet adapter (APIPA / static IP):** if Android assigns a
+     `169.254.x.x/16` address on `eth0`, the app binds every socket strictly to Android's
+     `TRANSPORT_ETHERNET` `Network` and connects to `169.254.1.0`.
+   - **Method B — Android Ethernet tethering (recommended if Android gives no IPv4):** tap
+     **Tethering settings** on the Connection Card and turn on **Ethernet tethering** in Android's
+     Hotspot & tethering settings. Your phone then acts as a DHCP server on the ENET cable. Wait
+     5–10 seconds for the head unit to lease an IP, return to the app, and tap **Refresh IP**.
+     The app detects the tethered interface (`eth*`/`enx*`/`usb*`/`rndis*`) and binds sockets to
+     that interface's local IPv4 address.
+4. Tap **Find head unit** (especially when using Ethernet tethering, where the head unit gets a
+   DHCP IP instead of `169.254.1.0`). Auto-discovery probes TCP `:22` for an `SSH-` banner strictly
+   on the active ENET/tethering interface in order:
+   1. `169.254.1.0`
+   2. Active neighbours / DHCP leases from `/proc/net/arp` on that interface
+   3. A bounded `/24` scan of that interface's subnet (max 254 hosts, 300 ms timeout, 32 parallel,
+      cancellable)
+   It **never** scans Wi-Fi, cellular, or VPN networks.
+5. In the **Head Unit SSH Connection** card, enter your root password (default user `root`,
+   port `22`) and tap **Test connection**.
+   - On first connect, verify and accept the head unit's `SHA256:...` SSH host key fingerprint.
+   - If you see **Link up, no IPv4 address**, see [Ethernet IP / Tethering note](#ethernet-ip--tethering-note)
+     below or tap **Help** in the top bar for offline troubleshooting.
 
 ### CarPlay tab
 
@@ -71,6 +90,21 @@ Android phone ── USB-C Ethernet adapter ── ENET cable (OBD-II) ── HU
 - **Kill switch** asks confirmation before creating `/var/local/data/CarPlay/killswitch` and
   `/tmp/entry-carplay-service/STOP`.
 - **Get logs** pulls `/var/local/data/CarPlay/app.log` and `/tmp/entry-carplay-service.log`.
+- **CarPlay Settings (`carplay.conf`)**:
+  - Reads `/var/local/data/CarPlay/carplay.conf` and presents documented `carplayd` keys as
+    switches, choice chips, and validated fields with one-line help text each.
+  - Unknown keys, comments, inline comments, and untouched lines are preserved **byte-for-byte**.
+  - Shows a **diff review** and exact command before writing atomically (`carplay.conf.tmp` →
+    backup `carplay.conf.bak` → `mv` → `sync`), and reminds you to restart CarPlay in iDrive or
+    reboot the head unit for changes to apply.
+- **CarPlay Diagnostics**:
+  - **Kill switch status & undo**: shows whether `/var/local/data/CarPlay/killswitch` is present,
+    with a confirmed **Undo kill switch** (`rm -f /var/local/data/CarPlay/killswitch`) button.
+  - **Export diagnostic report**: gathers `/etc/version`, `df -k /`, `uptime`, `carplayd --compat`,
+    `carplay.conf`, the last 500 lines of `app.log` and `entry-carplay-service.log`, and
+    kill-switch/crash-guard file states, runs everything through `LogRedactor`, and shares one `.txt`.
+  - **Live log tail**: streams `tail -n 200 -f` for either `entry-carplay-service.log` or `app.log`
+    and automatically closes the remote tail when you stop it or leave the screen.
 
 ### Android Auto tab
 
@@ -97,17 +131,27 @@ Tapping **Share (redacted)** exports the session log as a `.txt` file after auto
 redacting MAC addresses, BMW VINs, Apple UDIDs, serial numbers, passwords, and any IPv4 address
 outside `169.254.x.x`.
 
-## Ethernet IP / APIPA note
+### Offline Help & Troubleshooting
+
+Tap **Help** in the top bar at any time — including completely offline inside the car — for
+bundled guidance on no Ethernet, no IPv4 / Ethernet tethering, port 22 closed, wrong password,
+host key changed alerts, `@block` compatibility meanings, and recovering via kill switch,
+crash-loop guard reset, or full uninstall.
+
+## Ethernet IP / Tethering note
 
 ENET does not run a DHCP server. Desktop OSes fall back to link-local IPv4 (`169.254.x.x/16`),
 but some Android ROMs leave Ethernet without an IPv4 address when DHCP times out. Tap the top-bar
-**Info** icon to open the **ENET Network Diagnostics** screen and inspect Android's active
-interfaces.
+**Info** icon to open the **ENET & Tethering Diagnostics** screen and inspect the active method
+(**Plain Ethernet adapter** vs **Ethernet tethering (DHCP)**) and interfaces.
 
-Because Android does not let normal apps assign static IPs to Ethernet without root:
-- Check if your phone has *Settings → Network & internet → Ethernet → Static IP* (set IP
-  `169.254.1.10`, prefix length `16` / mask `255.255.0.0`).
-- Otherwise use another adapter/phone that supports IPv4 link-local on Ethernet, or use a PC.
+If your phone does not assign a `169.254.x.x` address automatically:
+- **Recommended:** tap **Tethering settings** on the Connection Card (or open Android's Hotspot &
+  tethering settings) and enable **Ethernet tethering**, then tap **Refresh IP** and **Find head
+  unit**.
+- **Alternative (static IP):** check if your phone has *Settings → Network & internet → Ethernet →
+  Static IP* (set IP `169.254.1.10`, prefix length `16` / mask `255.255.0.0`).
+- Otherwise use another adapter/phone or a PC.
 
 ## Screenshots
 

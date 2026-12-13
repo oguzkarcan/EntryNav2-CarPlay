@@ -100,7 +100,9 @@ data class ConnectionUiState(
 class ConnectionViewModel(application: Application) : AndroidViewModel(application) {
     private val carNetwork = CarNetwork(application)
     private val credentialStore = CredentialStore(application)
-    val hostKeyStore = HostKeyStore(FileHostKeyStorage(File(application.filesDir, "known_hosts.tsv")))
+    val hostKeyStore = HostKeyStore(
+        FileHostKeyStorage(File(application.filesDir, HostKeyStore.KNOWN_HOSTS_FILE_NAME)),
+    )
 
     private val _uiState = MutableStateFlow(loadInitialState())
     val uiState: StateFlow<ConnectionUiState> = _uiState.asStateFlow()
@@ -152,8 +154,12 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
 
     fun updatePassword(value: String) {
         _uiState.update { state ->
-            if (state.rememberPassword && value.isNotEmpty()) {
-                credentialStore.savePassword(value)
+            if (state.rememberPassword) {
+                if (value.isNotEmpty()) {
+                    credentialStore.savePassword(value)
+                } else {
+                    credentialStore.clearPassword()
+                }
             }
             state.copy(password = value)
         }
@@ -161,13 +167,7 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
 
     fun updateRememberPassword(remember: Boolean) {
         val currentPassword = _uiState.value.password
-        if (remember) {
-            if (currentPassword.isNotEmpty()) {
-                credentialStore.savePassword(currentPassword)
-            }
-        } else {
-            credentialStore.clearPassword()
-        }
+        credentialStore.setRemembered(remember, currentPassword)
         _uiState.update { it.copy(rememberPassword = remember) }
     }
 

@@ -280,3 +280,16 @@ clutter and footguns; any of them present in `carplay.conf` are preserved byte-f
   password, host key changed, `@block` meanings with link to `docs/CAR_VISIT.md`, and kill-switch /
   crash-guard / full uninstall recovery) are compiled into the APK as plain Compose text so the
   screen works 100% offline in the car.
+
+## P14 — Backup Hygiene
+
+### 24. Explicit cloud-backup and device-transfer exclusions + immediate credential purge
+- Kept `android:allowBackup="false"` and added explicit `android:fullBackupContent="@xml/backup_rules"`
+  (API 26–30) and `android:dataExtractionRules="@xml/data_extraction_rules"` (API 31+, covering
+  both `<cloud-backup>` and `<device-transfer>`) excluding `entrynav2_credentials.xml` and
+  `known_hosts.tsv` (plus `known_hosts.tsv.tmp`).
+- `CredentialStore.setRemembered(false, ...)` and `clearPassword()` immediately flush-clear the
+  SharedPreferences entry synchronously (`commit()`) and delete the Android Keystore AES-256-GCM
+  key alias (`entrynav2_ssh_password_aes_gcm`).
+- Extracted `CredentialPersistence` and `PasswordCipher` interfaces so `CredentialStoreTest`
+  verifies immediate deletion and XML exclusion consistency on the JVM.

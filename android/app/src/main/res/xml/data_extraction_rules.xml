@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <!-- Exclude optional Keystore-encrypted SSH password store and TOFU host keys from cloud backup -->
+        <exclude domain="sharedpref" path="entrynav2_credentials.xml" />
+        <exclude domain="file" path="known_hosts.tsv" />
+        <exclude domain="file" path="known_hosts.tsv.tmp" />
+    </cloud-backup>
+    <device-transfer>
+        <!-- Exclude credentials and TOFU host keys from local device-to-device transfer -->
+        <exclude domain="sharedpref" path="entrynav2_credentials.xml" />
+        <exclude domain="file" path="known_hosts.tsv" />
+        <exclude domain="file" path="known_hosts.tsv.tmp" />
+    </device-transfer>
+</data-extraction-rules>
