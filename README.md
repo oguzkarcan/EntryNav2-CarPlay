@@ -79,7 +79,7 @@ More settings are in [docs/CONNECTIVITY.md](docs/CONNECTIVITY.md).
 
 | | |
 |---|---|
-| **Stable** | [`v0.4.0`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.4.0), recommended for most people |
+| **Stable** | [`v0.4.0`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.4.1), recommended for most people |
 | **Previous** | [`v0.3.1`](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/v0.3.1) |
 
 Head unit restarts have been reported by some users ([#11](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/11)). If it happens to you, please send the logs.
@@ -96,7 +96,7 @@ On your computer, in the folder with the downloaded file:
 
 ```sh
 mkdir -p carplay-stage
-tar -xzf entrynav2-carplay-v0.4.0-armhf.tar.gz -C carplay-stage
+tar -xzf entrynav2-carplay-v0.4.1-armhf.tar.gz -C carplay-stage
 ssh root@169.254.1.0 'mkdir -p /tmp/carplay-stage'
 scp -r carplay-stage/install-root carplay-stage/deploy root@169.254.1.0:/tmp/carplay-stage/
 ```
