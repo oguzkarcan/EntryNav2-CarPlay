@@ -84,7 +84,7 @@ void EvoInputBridge::attach(EvoKnob* knob, EvoTouch* touch) {
         knob_->setMflTelephoneCallback(&EvoInputBridge::mflTelThunk, this);
         knob_->setMflPttCallback(&EvoInputBridge::mflPttThunk, this);
         knob_->setMflSkipCallback(&EvoInputBridge::mflSkipThunk, this);
-        knob_->setMflRotaryStepsCallback(&EvoInputBridge::mflRotaryStepsThunk, this);
+        knob_->setMflRotaryTurnCallback(&EvoInputBridge::mflRotaryTurnThunk, this);
         knob_->setMflRotaryPressCallback(&EvoInputBridge::mflRotaryPressThunk, this);
         knob_->setHardKeyCallback(&EvoInputBridge::hardKeyThunk, this);
         knob_->setVolumeCallback(&EvoInputBridge::volStepThunk, this);
@@ -112,7 +112,7 @@ void EvoInputBridge::detach() {
         knob_->setMflTelephoneCallback(NULL, NULL);
         knob_->setMflPttCallback(NULL, NULL);
         knob_->setMflSkipCallback(NULL, NULL);
-        knob_->setMflRotaryStepsCallback(NULL, NULL);
+        knob_->setMflRotaryTurnCallback(NULL, NULL);
         knob_->setMflRotaryPressCallback(NULL, NULL);
         knob_->setHardKeyCallback(NULL, NULL);
         knob_->setVolumeCallback(NULL, NULL);
@@ -277,7 +277,8 @@ void EvoInputBridge::flushTurnLog() {
         if (i == kTurnController) {
             CARPLAY_LOG_INFO("input", "turned %u right, %u left: %s", t.right, t.left, t.outcome);
         } else {
-            CARPLAY_LOG_INFO("input", "wheel roller %u down, %u up: %s", t.right, t.left, t.outcome);
+            CARPLAY_LOG_INFO("input", "wheel roller: %u next, %u previous: %s", t.right, t.left,
+                             t.outcome);
         }
     }
 }
@@ -367,8 +368,8 @@ void EvoInputBridge::drainQueue() {
             case QueuedItem::kMflSkip:
                 handleMflSkip(it.skip_dir, it.skip_panel);
                 break;
-            case QueuedItem::kMflRotarySteps:
-                handleMflRotarySteps(it.vol_steps, it.vol_dir);
+            case QueuedItem::kMflRotaryTurn:
+                handleMflRotaryTurn(it.skip_dir);
                 break;
             case QueuedItem::kMflRotaryPress:
                 handleMflRotaryPress(it.pressed);
@@ -438,11 +439,10 @@ bool EvoInputBridge::submitMflSkip(int direction, bool panel) {
     return enqueue(it);
 }
 
-bool EvoInputBridge::submitMflRotarySteps(unsigned steps, uint8_t direction) {
+bool EvoInputBridge::submitMflRotaryTurn(int direction) {
     QueuedItem it;
-    it.type = QueuedItem::kMflRotarySteps;
-    it.vol_steps = steps;
-    it.vol_dir = direction;
+    it.type = QueuedItem::kMflRotaryTurn;
+    it.skip_dir = direction;
     return enqueue(it);
 }
 
@@ -753,7 +753,6 @@ void EvoInputBridge::handleMflPtt(bool pressed) {
 }
 
 const uint32_t EvoInputBridge::kSkipLongPressMs;
-const unsigned EvoInputBridge::kMaxMflRotarySteps;
 
 void EvoInputBridge::handleMflSkip(int direction, bool panel) {
     const char* back = panel ? "panel SKIP back" : "wheel SKIP back";
@@ -792,24 +791,20 @@ void EvoInputBridge::handleMflSkip(int direction, bool panel) {
     }
 }
 
-void EvoInputBridge::handleMflRotarySteps(unsigned steps, uint8_t direction) {
-    if (steps == 0U || (direction != 1U && direction != 2U)) {
+void EvoInputBridge::handleMflRotaryTurn(int direction) {
+    if (direction != 1 && direction != 2) {
         return;
     }
-    const int delta = (direction == 1U) ? -static_cast<int>(steps) : static_cast<int>(steps);
+    const int delta = (direction == 1) ? -1 : 1;
     if (!media_skip_enabled_ || config_.phone_to_idrive) {
         logTurn(kTurnWheel, delta, media_skip_enabled_ ? kDropCall : kDropNoSkip);
         return;
     }
-    const hid::MediaIndex key = (direction == 1U) ? hid::MEDIA_PREVIOUS : hid::MEDIA_NEXT;
-    const unsigned clamped = steps > kMaxMflRotarySteps ? kMaxMflRotarySteps : steps;
-    bool sent = false;
-    for (unsigned i = 0U; i < clamped; ++i) {
-        const hid::ReportSequence seq = hid::mediaPressReports(key);
-        sent = server_.sendHidReports(hid::kUidMedia, seq);
-        if (sent) {
-            media_reports_sent_ += seq.size();
-        }
+    const hid::ReportSequence seq = hid::mediaPressReports(
+        (direction == 1) ? hid::MEDIA_PREVIOUS : hid::MEDIA_NEXT);
+    const bool sent = server_.sendHidReports(hid::kUidMedia, seq);
+    if (sent) {
+        media_reports_sent_ += seq.size();
     }
     logTurn(kTurnWheel, delta, sentOrNot(sent));
 }
@@ -872,8 +867,8 @@ void EvoInputBridge::mflSkipThunk(int direction, bool panel, void* user) {
     static_cast<EvoInputBridge*>(user)->submitMflSkip(direction, panel);
 }
 
-void EvoInputBridge::mflRotaryStepsThunk(unsigned steps, uint8_t direction, void* user) {
-    static_cast<EvoInputBridge*>(user)->submitMflRotarySteps(steps, direction);
+void EvoInputBridge::mflRotaryTurnThunk(int direction, void* user) {
+    static_cast<EvoInputBridge*>(user)->submitMflRotaryTurn(direction);
 }
 
 void EvoInputBridge::mflRotaryPressThunk(bool pressed, void* user) {

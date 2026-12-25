@@ -24,6 +24,7 @@
 #include "carplay/platform/evo_callback_slot.hpp"
 #include "carplay/platform/evo_ccs.hpp"
 #include "carplay/platform/thread.hpp"
+#include "carplay/platform/thumbwheel.hpp"
 #include "carplay/platform/vmost_client.hpp"
 
 namespace carplay {
@@ -46,11 +47,7 @@ static const uint16_t kVolumeCsFkt = 0xC01U;
 static const uint16_t kAudioButtonFkt = 0xC04U;
 static const uint16_t kPanelSearchFkt = 0xC07U;
 static const uint16_t kVolumeMflFkt = 0x401U;
-static const uint16_t kMflTelephoneFkt = 0x400U;
 static const uint16_t kMflSearchFkt = 0x511U;
-static const uint16_t kMflPttFkt = 0x512U;
-static const uint16_t kMflRotaryStepsFkt = 0xC30U;
-static const uint16_t kMflRotaryPressFkt = 0xC31U;
 static const uint8_t kAudioMasterFblock = 0x20U;
 static const uint8_t kAudioMasterInstance = 0x00U;
 static const uint16_t kVolumeLevelFkt = 0xC08U;
@@ -73,13 +70,6 @@ int decodePanelSearch(const VmostMsgView& m);
 
 /// Decodes MFL 0x15.02 fkt 0x512 PTTButton1 (voice/Siri): 1=pressed, 0=released, -1=other/no-info.
 int decodePttButton(const VmostMsgView& m);
-
-/// Decodes MFL 0x15.02 fkt 0xC30 CRotarySteps (thumbwheel scroll):
-///   0x00..0x7E -> direction=1 (up/previous), steps = 0x7F - data[0]
-///   0x80..0xFE -> direction=2 (down/next), steps = data[0] - 0x7F
-///   0x7F (neutral) or 0xFF (no-info) -> returns 0.
-/// Returns 1 when a valid non-zero step delta is present, 0 otherwise.
-int decodeMflRotarySteps(const VmostMsgView& m, unsigned* steps, uint8_t* direction);
 
 /// Decodes MFL 0x15.02 fkt 0xC31 CRotaryPress (thumbwheel press): 1=pressed, 0=released, -1=other/no-info.
 int decodeMflRotaryPress(const VmostMsgView& m);
@@ -160,7 +150,9 @@ public:
     typedef void (*MflButtonCallback)(bool pressed, void* user);
     /// panel: the key of the radio panel, not of the steering wheel.
     typedef void (*MflSkipCallback)(int direction, bool panel, void* user);
-    typedef void (*MflRotaryStepsCallback)(unsigned steps, uint8_t direction, void* user);
+    /// A turn of the thumbwheel that changes the track (see thumbwheel.hpp), once per turn.
+    /// direction as decodeSearchSwitch(): 1=previous, 2=next.
+    typedef void (*MflRotaryTurnCallback)(int direction, void* user);
     typedef void (*HardKeyCallback)(CcsKey key, bool pressed, const char* name, void* user);
     /// Synchronous callback invoked on the vMOST receive thread as soon as an app-keeping
     /// key (`keep_carplay == true`: BACK, TILT_LEFT, MEDIA, NAV, COM outside call, or held
@@ -183,7 +175,7 @@ public:
     void setMflTelephoneCallback(MflButtonCallback cb, void* user);
     void setMflPttCallback(MflButtonCallback cb, void* user);
     void setMflSkipCallback(MflSkipCallback cb, void* user);
-    void setMflRotaryStepsCallback(MflRotaryStepsCallback cb, void* user);
+    void setMflRotaryTurnCallback(MflRotaryTurnCallback cb, void* user);
     void setMflRotaryPressCallback(MflButtonCallback cb, void* user);
     void setHardKeyCallback(HardKeyCallback cb, void* user);
     void setAppKeyCallback(AppKeyCallback cb, void* user);
@@ -210,7 +202,7 @@ public:
     /// they show up as "controller message not handled" (#54). Off: nothing more is sent.
     void setLogKept(bool kept);
 
-    /// During an active iDrive phone call, COM and MFL telephone stay with iDrive.
+    /// During an active iDrive phone call, COM, MFL telephone and the thumbwheel stay with iDrive.
     void setPhoneToIdrive(bool phone_to_idrive);
     bool phoneToIdrive() const;
 
@@ -220,8 +212,8 @@ public:
     /// Unit test helper: configures mode/callbacks without loading libvmostclient or spawning thread.
     void attachForTest(InputMode mode, EventCallback cb, void* user);
     void pollTurnForTest();
-    /// Host tests: clock of the log limits only.
-    void setClockForTest(uint32_t (*now_ms)()) { log_clock_ = now_ms; }
+    /// Host tests: clock of the log limits and the thumbwheel.
+    void setClockForTest(uint32_t (*now_ms)()) { clock_ = now_ms; }
 
     CcsProtocol::Kind protocol() const;
     unsigned messagesReceived() const { return messages_; }
@@ -254,13 +246,13 @@ private:
     void askTouchFunctions();
     void releaseHeldKeys(const char* why);
     void emitZbe3(const hid::Zbe3Event& hw);
-    void noteDropped(const char* name, int delta, bool phone_key);
+    void noteDropped(const char* name, int delta, bool phone_key, const char* reason = NULL);
     bool mayLog(LogBurst& burst);
     void closeLogBurst(LogBurst& burst, bool now);
     void closeLogBursts(bool now);
     void logUnhandledController(const VmostMsgView& m);
     void logUnknownKey(const VmostMsgView& m);
-    void logWheelRoller(const VmostMsgView& m);
+    void logWheelRoller(const VmostMsgView& m, Thumbwheel::Reading reading);
 
     InputMode mode_;
     bool query_older_immediately_;
@@ -270,7 +262,7 @@ private:
     detail::EvoCallbackSlot<MflButtonCallback> mfl_tel_slot_;
     detail::EvoCallbackSlot<MflButtonCallback> mfl_ptt_slot_;
     detail::EvoCallbackSlot<MflSkipCallback> mfl_skip_slot_;
-    detail::EvoCallbackSlot<MflRotaryStepsCallback> mfl_rotary_steps_slot_;
+    detail::EvoCallbackSlot<MflRotaryTurnCallback> mfl_rotary_turn_slot_;
     detail::EvoCallbackSlot<MflButtonCallback> mfl_rotary_press_slot_;
     detail::EvoCallbackSlot<HardKeyCallback> hard_key_slot_;
     detail::EvoCallbackSlot<AppKeyCallback> app_key_slot_;
@@ -309,6 +301,7 @@ private:
     uint8_t mfl_skip_state_;
     uint8_t panel_skip_state_;
     bool rotary_press_down_;
+    Thumbwheel thumbwheel_;  // fed by onMessage() only: vMOST receive thread
 
     bool sent_push_;
     uint8_t sent_buttons_;
@@ -319,7 +312,7 @@ private:
     unsigned e5_messages_;
     VmostPeer* peer_;
 
-    uint32_t (*log_clock_)();
+    uint32_t (*clock_)();
     LogBurst controller_log_;
     LogBurst key_log_;
     LogBurst roller_log_;

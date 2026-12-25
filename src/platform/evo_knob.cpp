@@ -48,6 +48,7 @@ const KeyFunction kKeyFunctions[] = {
     {kVolumeMflInstance, kMflTelephoneFkt, 1U},
     {kVolumeMflInstance, kMflSearchFkt, 2U},
     {kVolumeMflInstance, kMflPttFkt, 1U},
+    {kVolumeMflInstance, kMflModeFkt, 1U},
     {kVolumeMflInstance, kMflRotaryStepsFkt, 0xFFU},
     {kVolumeMflInstance, kMflRotaryPressFkt, 1U}
 };
@@ -163,34 +164,6 @@ int decodePttButton(const VmostMsgView& m) {
     return decodeMflButton(m, kMflPttFkt);
 }
 
-int decodeMflRotarySteps(const VmostMsgView& m, unsigned* steps, uint8_t* direction) {
-    if (m.fblock != kVolumeFblock || m.inst != kVolumeMflInstance ||
-        m.fkt != kMflRotaryStepsFkt || m.op != kMostOpStatus ||
-        m.data == NULL || m.len < 1U) {
-        return 0;
-    }
-    const uint8_t raw = m.data[0];
-    if (raw == 0x7FU || raw == 0xFFU) {
-        return 0;
-    }
-    unsigned n = 0U;
-    uint8_t dir = 0U;
-    if (raw < 0x7FU) {
-        dir = 1U;
-        n = static_cast<unsigned>(0x7FU - raw);
-    } else {
-        dir = 2U;
-        n = static_cast<unsigned>(raw - 0x7FU);
-    }
-    if (steps != NULL) {
-        *steps = n;
-    }
-    if (direction != NULL) {
-        *direction = dir;
-    }
-    return 1;
-}
-
 int decodeMflRotaryPress(const VmostMsgView& m) {
     return decodeMflButton(m, kMflRotaryPressFkt);
 }
@@ -279,7 +252,7 @@ EvoKnob::EvoKnob()
       messages_(0U),
       e5_messages_(0U),
       peer_(NULL),
-      log_clock_(&monoMs32),
+      clock_(&monoMs32),
       controller_log_("controller messages not handled", kControllerLogBurst),
       key_log_("keys not known", kKeyLogBurst),
       roller_log_("wheel roller lines", kRollerLogBurst) {
@@ -317,9 +290,9 @@ void EvoKnob::setMflSkipCallback(MflSkipCallback cb, void* user) {
     mfl_skip_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
 }
 
-void EvoKnob::setMflRotaryStepsCallback(MflRotaryStepsCallback cb, void* user) {
+void EvoKnob::setMflRotaryTurnCallback(MflRotaryTurnCallback cb, void* user) {
     detail::EvoStateLock lock(state_sync_);
-    mfl_rotary_steps_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
+    mfl_rotary_turn_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
 }
 
 void EvoKnob::setMflRotaryPressCallback(MflButtonCallback cb, void* user) {
@@ -517,7 +490,8 @@ void EvoKnob::emitZbe3(const hid::Zbe3Event& hw) {
     }
 }
 
-void EvoKnob::noteDropped(const char* name, int delta, bool phone_key) {
+/// `reason`: why, when it is neither the screen nor a call; a string literal.
+void EvoKnob::noteDropped(const char* name, int delta, bool phone_key, const char* reason) {
     DroppedCallback cb = NULL;
     void* user = NULL;
     uint64_t gen = 0U;
@@ -529,7 +503,9 @@ void EvoKnob::noteDropped(const char* name, int delta, bool phone_key) {
         if (mode_ != kInputForward) {
             return;
         }
-        if (!owned_) {
+        if (reason != NULL) {
+            why = reason;
+        } else if (!owned_) {
             why = "dropped: CarPlay does not have the screen";
         } else if (phone_key && phone_to_idrive_) {
             why = "dropped: call, the key stays with iDrive";
@@ -546,7 +522,7 @@ void EvoKnob::noteDropped(const char* name, int delta, bool phone_key) {
 /// Says how many lines were left out once the burst is a second old, or right `now`.
 void EvoKnob::closeLogBurst(LogBurst& burst, bool now) {
     if (!burst.open ||
-        (!now && static_cast<uint32_t>(log_clock_() - burst.since_ms) < kLogBurstMs)) {
+        (!now && static_cast<uint32_t>(clock_() - burst.since_ms) < kLogBurstMs)) {
         return;
     }
     if (burst.skipped > 0U) {
@@ -567,7 +543,7 @@ bool EvoKnob::mayLog(LogBurst& burst) {
     closeLogBurst(burst, false);
     if (!burst.open) {
         burst.open = true;
-        burst.since_ms = log_clock_();
+        burst.since_ms = clock_();
     }
     if (burst.lines >= burst.max_lines) {
         ++burst.skipped;
@@ -616,20 +592,24 @@ void EvoKnob::logUnknownKey(const VmostMsgView& m) {
 }
 
 /// For the log only: the raw value of the steering wheel roller and what is made of it (#49).
-void EvoKnob::logWheelRoller(const VmostMsgView& m) {
+void EvoKnob::logWheelRoller(const VmostMsgView& m, Thumbwheel::Reading reading) {
     if (m.inst != kVolumeMflInstance || m.fkt != kMflRotaryStepsFkt || m.op != kMostOpStatus ||
         !mayLog(roller_log_)) {
         return;
     }
-    const PayloadText payload(m);
-    unsigned steps = 0U;
-    uint8_t dir = 0U;
-    if (decodeMflRotarySteps(m, &steps, &dir)) {
-        CARPLAY_LOG_INFO("knob", "wheel roller raw: %s, read as %u step(s) %s", payload.text, steps,
-                         dir == 1U ? "up" : "down");
-    } else {
-        CARPLAY_LOG_INFO("knob", "wheel roller raw: %s, read as nothing", payload.text);
+    const char* read_as = "nothing";
+    switch (reading) {
+        case Thumbwheel::kOther: break;
+        case Thumbwheel::kRest: read_as = "rest"; break;
+        case Thumbwheel::kNoInformation: read_as = "no information"; break;
+        case Thumbwheel::kNext: read_as = "next"; break;
+        case Thumbwheel::kPrevious: read_as = "previous"; break;
+        case Thumbwheel::kSameTurn: read_as = "part of the same turn"; break;
+        case Thumbwheel::kList: read_as = "a turn in the cluster's list"; break;
+        case Thumbwheel::kCall: read_as = "a turn during a call, left to iDrive"; break;
     }
+    const PayloadText payload(m);
+    CARPLAY_LOG_INFO("knob", "wheel roller raw: %s, read as %s", payload.text, read_as);
 }
 
 void EvoKnob::releaseHeldKeys(const char* why) {
@@ -740,7 +720,13 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
 
     if (m.fblock == kVolumeFblock) {
         logUnknownKey(m);
-        logWheelRoller(m);
+        // Before anything below returns: the thumbwheel has to see every status of the wheel.
+        Thumbwheel::Reading turned = Thumbwheel::kOther;
+        if (m.inst == kVolumeMflInstance && m.op == kMostOpStatus && m.data != NULL &&
+            m.len >= 1U) {
+            turned = thumbwheel_.status(m.fkt, m.data[0], phoneToIdrive(), clock_());
+        }
+        logWheelRoller(m, turned);
         unsigned steps = 0U;
         uint8_t dir = 0U;
         if (decodeVolumeButton(m, &steps, &dir)) {
@@ -893,10 +879,8 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
             return;
         }
 
-        unsigned rotary_steps = 0U;
-        uint8_t rotary_dir = 0U;
-        if (decodeMflRotarySteps(m, &rotary_steps, &rotary_dir)) {
-            MflRotaryStepsCallback cb = NULL;
+        if (turned == Thumbwheel::kNext || turned == Thumbwheel::kPrevious) {
+            MflRotaryTurnCallback cb = NULL;
             void* user = NULL;
             uint64_t gen = 0U;
             const detail::CallbackThreadId tid = detail::currentCallbackThreadId();
@@ -904,13 +888,13 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
             {
                 detail::EvoStateLock lock(state_sync_);
                 if (mode_ == kInputForward) {
-                    entered = mfl_rotary_steps_slot_.tryEnterLocked(tid, cb, user, gen);
+                    entered = mfl_rotary_turn_slot_.tryEnterLocked(tid, cb, user, gen);
                 }
             }
             if (entered) {
-                cb(rotary_steps, rotary_dir, user);
+                cb(turned == Thumbwheel::kPrevious ? 1 : 2, user);
                 detail::EvoStateLock lock(state_sync_);
-                mfl_rotary_steps_slot_.exitLocked(tid, gen, state_sync_);
+                mfl_rotary_turn_slot_.exitLocked(tid, gen, state_sync_);
             }
             return;
         }
@@ -918,6 +902,12 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
         const int rotary_press = decodeMflRotaryPress(m);
         if (rotary_press == 1 && !rotary_press_down_) {
             rotary_press_down_ = true;
+            if (turned == Thumbwheel::kList) {
+                // It picks from the list. The release that follows is ignored without its press.
+                noteDropped("wheel roller PRESS", 0, false,
+                            "dropped: picks from the instrument cluster's list");
+                return;
+            }
             MflButtonCallback cb = NULL;
             void* user = NULL;
             uint64_t gen = 0U;
@@ -1341,7 +1331,7 @@ void EvoKnob::run() {
 
     int fd = -1;
     if (n_registered_ > 0 && vmost_.fileDescriptorGet(&fd) == 0 && fd >= 0) {
-        // Volume buttons + MFL telephone + MFL PTT
+        // Volume buttons + MFL telephone + MFL PTT + what the thumbwheel needs (thumbwheel.hpp)
         static const uint8_t vol_inst[2] = {kVolumeCsInstance, kVolumeMflInstance};
         static const uint16_t vol_fkt[2] = {kVolumeCsFkt, kVolumeMflFkt};
         n_vol_registered_ = 0;
@@ -1369,6 +1359,7 @@ void EvoKnob::run() {
                     static const uint16_t mfl_fkts[] = {
                         kMflTelephoneFkt,
                         kMflPttFkt,
+                        kMflModeFkt,
                         kMflSearchFkt,
                         kMflRotaryStepsFkt,
                         kMflRotaryPressFkt

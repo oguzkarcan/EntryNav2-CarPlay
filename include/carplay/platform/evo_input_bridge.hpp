@@ -89,7 +89,7 @@ public:
     bool submitMflTelephone(bool pressed);
     bool submitMflPtt(bool pressed);
     bool submitMflSkip(int direction, bool panel = false);
-    bool submitMflRotarySteps(unsigned steps, uint8_t direction);
+    bool submitMflRotaryTurn(int direction);
     bool submitMflRotaryPress(bool pressed);
     bool submitHardKey(CcsKey key, bool pressed, const char* name);
     bool submitVolumeStep(unsigned steps, uint8_t direction);
@@ -103,7 +103,8 @@ public:
     void handleMflTelephone(bool pressed);
     void handleMflPtt(bool pressed);
     void handleMflSkip(int direction, bool panel = false);
-    void handleMflRotarySteps(unsigned steps, uint8_t direction);
+    /// One track per call: 1=previous, 2=next.
+    void handleMflRotaryTurn(int direction);
     void handleMflRotaryPress(bool pressed);
     void handleHardKey(CcsKey key, bool pressed, const char* name);
 
@@ -124,7 +125,6 @@ public:
     // release; a longer hold is left to iDrive (BMW's own long-press use), as factory CarPlay does.
     static const uint32_t kPttLongPressMs = 750U;
     static const uint32_t kSkipLongPressMs = 1000U;
-    static const unsigned kMaxMflRotarySteps = 8U;
     // A controller tilt reaches the iPhone as a nudge: the axis at its end for kNudgeMs, then back
     // to rest. While the controller is held, the nudge repeats (#20: hold left to get past the
     // widgets page to the sidebar), at most kNudgeMaxHoldMs in case the release never arrives.
@@ -151,7 +151,7 @@ private:
             kVolumeLevel = 6,
             kAudioButton = 7,
             kMflSkip = 8,
-            kMflRotarySteps = 9,
+            kMflRotaryTurn = 9,
             kMflRotaryPress = 10,
             kDropped = 11
         };
@@ -189,7 +189,7 @@ private:
     static void mflTelThunk(bool pressed, void* user);
     static void mflPttThunk(bool pressed, void* user);
     static void mflSkipThunk(int direction, bool panel, void* user);
-    static void mflRotaryStepsThunk(unsigned steps, uint8_t direction, void* user);
+    static void mflRotaryTurnThunk(int direction, void* user);
     static void mflRotaryPressThunk(bool pressed, void* user);
     static void hardKeyThunk(CcsKey key, bool pressed, const char* name, void* user);
     static void volStepThunk(unsigned steps, uint8_t dir, void* user);
@@ -209,8 +209,8 @@ private:
 
     enum TurnSource { kTurnController = 0, kTurnWheel = 1, kTurnSources = 2 };
     struct TurnLog {
-        unsigned right;
-        unsigned left;
+        unsigned right;  // the wheel roller: next
+        unsigned left;   // the wheel roller: previous
         const char* outcome;  // string literal, NULL = nothing to log
         TurnLog() : right(0U), left(0U), outcome(NULL) {}
     };

@@ -44,6 +44,8 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 | **MEDIA**, two quick presses | Goes back to CarPlay while it is connected in the background |
 | **MENU** or **OPTION** | Leaves CarPlay and shows iDrive. CarPlay stays connected |
 | Previous and next on the radio panel | Changes the song, with *Car speakers* on |
+| Steering wheel thumbwheel, turned | Changes the song, one per turn, with *Car speakers* on: down for next, up for previous. During a call, and for 12 seconds after the telephone, MODE or voice button, it only scrolls the list in the instrument cluster |
+| Steering wheel thumbwheel, short press | Play or pause, with *Car speakers* on. While the cluster shows a list, it only picks from the list |
 | Steering wheel voice button, short press | Siri |
 | Steering wheel telephone key | Answers a call. A second press hangs up |
 
