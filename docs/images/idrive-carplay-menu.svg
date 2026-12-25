@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-60 -44 920 568" role="img" aria-labelledby="t d" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+  <title id="t">Apple CarPlay menu in iDrive on an EntryNav2, drawn</title>
+  <desc id="d">A list on a black screen: Start Apple CarPlay (selected, on an orange-red bar), Start automatically and USB cable instead of wireless (both ticked), Keep logs (not ticked), Copy logs to USB stick, Update from USB stick.</desc>
+  <defs>
+    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#a5311d"/><stop offset="0.5" stop-color="#8a2616"/><stop offset="1" stop-color="#5c1a10"/>
+    </linearGradient>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#101214"/><stop offset="1" stop-color="#050607"/>
+    </linearGradient>
+    <linearGradient id="bezel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3a3d40"/><stop offset="1" stop-color="#1d1f21"/>
+    </linearGradient>
+  </defs>
+  <rect x="-60" y="-44" width="920" height="568" rx="34" fill="url(#bezel)"/>
+  <rect x="-10" y="-10" width="820" height="500" rx="8" fill="#0a0b0c"/>
+  <rect width="800" height="480" fill="url(#bg)"/>
+  <text x="96" y="52" font-size="27" fill="#6f7c80">Apple CarPlay</text>
+  <path d="M590 26 l26 44 h148" fill="none" stroke="#4a5358" stroke-width="2"/>
+  <text x="744" y="60" font-size="26" fill="#cfd6da" text-anchor="end">12:50</text>
+  <path d="M110 222 l-18 26 l18 26" fill="none" stroke="#d9502c" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="140" y="96" width="560" height="50" fill="url(#bar)"/>
+  <rect x="140" y="96" width="4" height="50" fill="#f0a030"/>
+  <circle cx="172" cy="121" r="15" fill="none" stroke="#ffffff" stroke-width="3"/><path d="M167 113 l13 8 l-13 8 z" fill="#ffffff"/>
+  <text x="204" y="132" font-size="33" fill="#ffffff">Start Apple CarPlay</text>
+  <rect x="160" y="172" width="22" height="22" rx="2" fill="none" stroke="#e0522c" stroke-width="2.5"/>
+  <path d="M164 183 l5 6 l9 -12" fill="none" stroke="#e0522c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="204" y="194" font-size="33" fill="#e6eaec">Start automatically</text>
+  <rect x="160" y="234" width="22" height="22" rx="2" fill="none" stroke="#e0522c" stroke-width="2.5"/>
+  <path d="M164 245 l5 6 l9 -12" fill="none" stroke="#e0522c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="204" y="256" font-size="33" fill="#e6eaec">USB cable instead of wireless</text>
+  <rect x="160" y="296" width="22" height="22" rx="2" fill="none" stroke="#4a5358" stroke-width="2.5"/>
+  <text x="204" y="318" font-size="33" fill="#e6eaec">Keep logs</text>
+  <text x="160" y="380" font-size="33" fill="#e6eaec">Copy logs to USB stick</text>
+  <text x="160" y="442" font-size="33" fill="#e6eaec">Update from USB stick</text>
+</svg>

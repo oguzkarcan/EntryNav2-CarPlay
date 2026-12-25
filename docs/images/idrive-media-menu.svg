@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-60 -44 920 568" role="img" aria-labelledby="t d" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+  <title id="t">Media/Radio menu in iDrive on an EntryNav2, drawn</title>
+  <desc id="d">A list on a black screen: Saved stations, FM, Android Auto, Apple CarPlay (selected, on an orange-red bar), iPhone and Bluetooth audio.</desc>
+  <defs>
+    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#a5311d"/><stop offset="0.5" stop-color="#8a2616"/><stop offset="1" stop-color="#5c1a10"/>
+    </linearGradient>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#101214"/><stop offset="1" stop-color="#050607"/>
+    </linearGradient>
+    <linearGradient id="bezel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3a3d40"/><stop offset="1" stop-color="#1d1f21"/>
+    </linearGradient>
+  </defs>
+  <rect x="-60" y="-44" width="920" height="568" rx="34" fill="url(#bezel)"/>
+  <rect x="-10" y="-10" width="820" height="500" rx="8" fill="#0a0b0c"/>
+  <rect width="800" height="480" fill="url(#bg)"/>
+  <text x="96" y="52" font-size="27" fill="#6f7c80">Media/Radio</text>
+  <path d="M590 26 l26 44 h148" fill="none" stroke="#4a5358" stroke-width="2"/>
+  <text x="744" y="60" font-size="26" fill="#cfd6da" text-anchor="end">12:50</text>
+  <path d="M110 222 l-18 26 l18 26" fill="none" stroke="#d9502c" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="172.0,106.0 175.8,115.7 186.3,116.4 178.2,123.0 180.8,133.1 172.0,127.5 163.2,133.1 165.8,123.0 157.7,116.4 168.2,115.7" fill="none" stroke="#e6eaec" stroke-width="2.5" stroke-linejoin="round"/>
+  <text x="204" y="132" font-size="33" fill="#e6eaec" opacity="0.7">Saved stations</text>
+  <rect x="158" y="172" width="28" height="22" rx="3" fill="none" stroke="#e6eaec" stroke-width="2.5"/><path d="M163 179 h18 M163 187 h10" stroke="#e6eaec" stroke-width="2.5"/>
+  <text x="204" y="194" font-size="33" fill="#e6eaec">FM</text>
+  <path d="M160 258 l9 -27 h6 l9 27" fill="none" stroke="#e6eaec" stroke-width="3" stroke-linejoin="round"/><path d="M172 255 v-6 M172 243 v-6" stroke="#e6eaec" stroke-width="2.5"/>
+  <text x="204" y="256" font-size="33" fill="#e6eaec">Android Auto</text>
+  <rect x="140" y="282" width="560" height="50" fill="url(#bar)"/>
+  <rect x="140" y="282" width="4" height="50" fill="#f0a030"/>
+  <circle cx="172" cy="307" r="15" fill="none" stroke="#ffffff" stroke-width="3"/><path d="M167 299 l13 8 l-13 8 z" fill="#ffffff"/>
+  <text x="204" y="318" font-size="33" fill="#ffffff">Apple CarPlay</text>
+  <circle cx="172" cy="369" r="14" fill="none" stroke="#e6eaec" stroke-width="2.5"/><path d="M166 363 l11 11 l-5 5 v-20 l5 5 l-11 11" fill="none" stroke="#e6eaec" stroke-width="2" stroke-linejoin="round"/>
+  <text x="204" y="380" font-size="33" fill="#e6eaec">iPhone</text>
+  <circle cx="172" cy="431" r="14" fill="none" stroke="#e6eaec" stroke-width="2.5"/><path d="M166 425 l11 11 l-5 5 v-20 l5 5 l-11 11" fill="none" stroke="#e6eaec" stroke-width="2" stroke-linejoin="round"/>
+  <text x="204" y="442" font-size="33" fill="#e6eaec">Bluetooth audio</text>
+</svg>

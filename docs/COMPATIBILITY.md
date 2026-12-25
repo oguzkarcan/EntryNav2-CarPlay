@@ -13,7 +13,7 @@ flowchart TD
     D -- Way --> OK
     D -- Route --> NO1[First EntryNav: not supported]
     D -- Next, Evo or Live --> NO2[NBT, NBT Evo, MGU: not supported]
-    C -- no --> E[Compare the menu with the photos below,<br>then ask a coder or run the check]
+    C -- no --> E[Compare the menu with the pictures below,<br>then ask a coder or run the check]
     OK --> F{Is root SSH open on the unit?}
     F -- yes --> G[Run carplayd --compat, then install]
     F -- no --> H[It has to be opened first.<br>That is not covered here.]
@@ -34,15 +34,15 @@ The **home menu** is a row of tiles: *Media/Radio*, *Communication*, *My Vehicle
 
 An EntryNav2 has this menu with or without navigation, on the 6.5-inch and the wider screens. A car whose home menu is a plain list of words instead of tiles has an older unit.
 
-The photos below are from the reference car, a 2017 BMW F20 with the 6.5-inch screen.
+The two menus below are drawn after the screen of the reference car, a 2017 BMW F20 with the 6.5-inch screen. The last picture is a photo of it.
 
-iDrive's **Media/Radio** menu. Lists are white text on black with one orange-red bar on the selected line. After the install, *Apple CarPlay* is one of the entries:
+iDrive's **Media/Radio** menu. Lists are white text on black with one dark red bar on the selected line. After the install, *Apple CarPlay* is one of the entries:
 
-<img src="images/idrive-media-coexistence.jpg" alt="iDrive Media/Radio menu on an EntryNav2 with the Apple CarPlay entry selected" width="70%">
+<img src="images/idrive-media-menu.svg" alt="Drawing of the iDrive Media/Radio menu on an EntryNav2 with the Apple CarPlay entry selected" width="70%">
 
 The CarPlay menu this project adds:
 
-<img src="images/idrive-carplay-menu.jpg" alt="The Apple CarPlay menu in iDrive on an EntryNav2" width="70%">
+<img src="images/idrive-carplay-menu.svg" alt="Drawing of the Apple CarPlay menu in iDrive on an EntryNav2" width="70%">
 
 CarPlay on the same screen:
 
