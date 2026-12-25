@@ -197,6 +197,8 @@ public:
     void onSessionEnded();
     /// Thread-safe, for the status log only: an iAP2 message arrived (route guidance or another one).
     void noteIap2Message(bool route_guidance);
+    /// Thread-safe: an Ethernet cluster was found (KombiEthernetHud draws there); this one stays off from now on.
+    void noteEthernetCluster();
 
     // VmostPeer (invoked on EvoKnob's vMOST thread)
     virtual bool wants(const VmostMsgView& m) const;
@@ -274,6 +276,7 @@ private:
     uint32_t hold_ms_;            // how long a gap in the guidance keeps the display
     uint32_t guidance_msgs_;
     uint32_t other_msgs_;
+    bool ethernet_cluster_;
 
     Phase phase_;
     uint16_t hud_addr_;

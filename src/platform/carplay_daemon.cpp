@@ -159,6 +159,15 @@ bool readSmallTextFile(const std::string& path, std::string& out, size_t max_byt
     return true;
 }
 
+/// One setting for both kinds of cluster: the same switch and the same files.
+KombiEthernetConfig ethernetKombiConfig(KombiEthernetConfig cfg, const KombiMostConfig& most) {
+    cfg.enabled = most.enabled;
+    cfg.off_file = most.off_file;
+    cfg.marker_file = most.marker_file;
+    cfg.navigation_file = most.navigation_file;
+    return cfg;
+}
+
 }  // namespace
 
 CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
@@ -194,6 +203,7 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       input_bridge_(NULL),
       route_guidance_(),
       kombi_hud_(config.kombi_config),
+      kombi_eth_(ethernetKombiConfig(config.kombi_ethernet_config, config.kombi_config)),
       kombi_attached_(false),
       guidance_log_window_ms_(-1),
       guidance_log_lines_(0U),
@@ -556,6 +566,8 @@ bool CarPlayDaemon::start() {
         if (config_.kombi_config.enabled) {
             knob_.setPeer(&kombi_hud_);
             kombi_attached_ = true;
+            kombi_eth_.attachMost(&kombi_hud_);
+            kombi_eth_.start();
         }
         if (!knob_.start(config_.knob_config, NULL, NULL)) {
             CARPLAY_LOG_WARN("daemon", "CarPlayDaemon: EvoKnob unavailable");
@@ -780,6 +792,7 @@ void CarPlayDaemon::onProbeComplete(bool ok, const MfiChipInfo& info) {
 
 void CarPlayDaemon::stop() {
     stopping_ = true;
+    kombi_eth_.requestStop();  // its cancel runs while the rest stops
     media_press_.cancel();
     if (!config_.media_recall_file.empty()) {
         removeFile(config_.media_recall_file);
@@ -821,8 +834,10 @@ void CarPlayDaemon::stop() {
         knob_.setPeer(NULL);
         kombi_attached_ = false;
     }
+    kombi_eth_.stop();
     route_guidance_.reset();
     kombi_hud_.onSessionEnded();
+    kombi_eth_.onSessionEnded();
 
     if (input_bridge_ != NULL) {
         input_bridge_->setOwned(false);
@@ -1216,6 +1231,7 @@ void CarPlayDaemon::stepGuidanceWatch(int64_t now_ms) {
     if (hide) {
         // The tracker keeps its maneuvers: the phone sends each of them only once.
         kombi_hud_.updateGuidance(iap2::RouteGuidanceSnapshot());
+        kombi_eth_.updateGuidance(iap2::RouteGuidanceSnapshot());
     }
 }
 
@@ -1599,6 +1615,7 @@ void CarPlayDaemon::onSessionEnded(session::Session& /*session*/) {
     connectivity_.onAirPlaySessionEnded();
     route_guidance_.reset();
     kombi_hud_.onSessionEnded();
+    kombi_eth_.onSessionEnded();
     session_focus_initialized_ = false;
     bt_music_asked_ = false;
     last_modes_text_.clear();
@@ -1723,6 +1740,7 @@ void CarPlayDaemon::onIapMessage(const uint8_t* data, size_t len) {
                              snap.unit.c_str(),
                              snap.street.c_str());
             kombi_hud_.updateGuidance(snap);
+            kombi_eth_.updateGuidance(snap);
         }
     }
 }
@@ -1917,6 +1935,7 @@ void CarPlayDaemon::onIap2Frame(const iap2::Frame& frame) {
                              snap.unit.c_str(),
                              snap.street.c_str());
             kombi_hud_.updateGuidance(snap);
+            kombi_eth_.updateGuidance(snap);
         }
     }
 }

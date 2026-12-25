@@ -32,6 +32,7 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 - **Native controls:** the iDrive controller on F- and G-series, hard keys, touchscreen, and a short press on the steering wheel voice button for Siri.
 - **Fits into iDrive:** opens from **Media → Apple CarPlay**, steps aside for the reversing camera and parking sensors, and can be installed next to Android Auto.
 - **Cluster arrows:** turn arrows from Apple Maps in the instrument cluster on F-series cars with the 6WA display. Waze does not send the data this needs. Still being tested on the road. *Cluster navigation (experimental)* in the CarPlay menu turns them off and on.
+- **Cluster arrows on Ethernet clusters:** the same arrows for cars whose cluster is on the car's Ethernet, such as the F40, the F44 and the G-series. Not tested by us in a car yet. An arrow shows from one mile before the turn. A car without factory navigation also needs its cluster coded for navigation. On a DKOMBI5 cluster these are `NAVI_ENABLE`, `CB_NAVI`, `WIDGET_NAVI_ENABLE` and `CB_WIDGET_NAVI` in FDL coding 3000, and `PIA_KI_NAVI`, `PIA_KI_NAVI_PORTIERUNG`, `PIA_WIDGET_NAVI` and `PIA_WIDGET_NAVI_PORTIERUNG` in 3007. The compass in the cluster then always shows N.
 - **Updates from a USB stick:** from `v0.4.0` on, later versions install without a laptop.
 - **Logs on a USB stick:** copy logs from the iDrive menu, no laptop needed.
 - **Reversible:** the installer backs up every file it changes, and `uninstall.sh` puts them back.
@@ -178,6 +179,7 @@ flowchart LR
     end
     P -- USB iAP2 + CDC-NCM / BT + Wi-Fi --> D
     D -- MOST HUD_Terminal --> K[6WA Cluster]
+    D -- SOME/IP over Ethernet --> E[Ethernet Cluster]
 ```
 
 - **Protocol core** (`src/core/`, `include/carplay/`): C++11 (`-std=gnu++0x`, GCC 4.7 compatible) iAP2, USBMUX/Lockdown, HAP/AirPlay crypto (vendored Monocypher 4.0.3), RTSP/bplist/TLV8, HID, H.264 screen stream, and audio/NTP.
@@ -202,7 +204,7 @@ EntryNav2-CarPlay is free and open source. If it helped you and you would like t
 
 ## Acknowledgements
 
-- **[EntryNav2-Android-Auto](https://github.com/Jiraiya43/EntryNav2-Android-Auto)** by **Jiraiya43** (`PolyForm-Noncommercial-1.0.0`) — huge thanks for the foundational `HU_ENTRYNAV2` research and platform integration reference: RHMI HMI plugin ABI, Wayland/IVI Volume Pill overlay, vehicle coding auto-detection, safe-mode deployment guards, 6WA/KOMBI MOST navigation integration, and VMOST/ALPS/OMAP platform bindings.
+- **[EntryNav2-Android-Auto](https://github.com/Jiraiya43/EntryNav2-Android-Auto)** by **Jiraiya43** (`PolyForm-Noncommercial-1.0.0`) — huge thanks for the foundational `HU_ENTRYNAV2` research and platform integration reference: RHMI HMI plugin ABI, Wayland/IVI Volume Pill overlay, vehicle coding auto-detection, safe-mode deployment guards, 6WA/KOMBI MOST navigation integration, turn arrows on Ethernet clusters, and VMOST/ALPS/OMAP platform bindings.
   > Required Notice: Copyright (c) 2026 Jiraiya43 - EntryNav2 (EntryEvo) Android Auto
 - **[deathwalker80/entry-carplay](https://github.com/deathwalker80/entry-carplay)** and **[zukica/Entrynav2-wired-carplay-no-wifi-port](https://github.com/zukica/Entrynav2-wired-carplay-no-wifi-port)** — worked out how CarPlay sound reaches the car's speakers without the FSC. The code here is an independent implementation.
 - **[LIVI](https://github.com/f-io/LIVI)** by Lasse Heitgres (`GPL-3.0-or-later`) — the original CarPlay stack that the CarPlay protocol code here derives from.

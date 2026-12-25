@@ -113,6 +113,7 @@ library libdbus required any
   source src/platform/alps_spp.cpp
   source src/platform/bt_rfcomm.cpp
   source src/platform/compat_check.cpp
+  source src/platform/kombi_bmw_guidance.cpp
   soname libdbus-1.so.3
   soname libdbus-1.so
   symbol required dbus_threads_init_default
@@ -155,6 +156,10 @@ library libdbus required any
   symbol required dbus_message_iter_abandon_container
   symbol required dbus_message_iter_append_fixed_array
   symbol required dbus_validate_path
+  symbol optional dbus_connection_open_private
+  symbol optional dbus_bus_register
+  symbol optional dbus_connection_get_is_connected
+  symbol optional dbus_connection_pop_message
 
 # Partial sysroot gap: on HU_ENTRYNAV2, libevo_btappl.so lives under
 # /opt/app/usr/BTMedia/evolution/stack/lib/libevo_btappl.so via the absolute

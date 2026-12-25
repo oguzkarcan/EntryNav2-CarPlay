@@ -684,6 +684,7 @@ KombiMostHud::KombiMostHud(const KombiMostConfig& cfg)
       hold_ms_(0U),
       guidance_msgs_(0U),
       other_msgs_(0U),
+      ethernet_cluster_(false),
       phase_(kPhaseIdle),
       hud_addr_(0U),
       reg_shadowed_(false),
@@ -781,6 +782,11 @@ void KombiMostHud::updateGuidance(const iap2::RouteGuidanceSnapshot& snap) {
 void KombiMostHud::noteIap2Message(bool route_guidance) {
     LockGuard lock(input_mu_);
     ++(route_guidance ? guidance_msgs_ : other_msgs_);
+}
+
+void KombiMostHud::noteEthernetCluster() {
+    LockGuard lock(input_mu_);
+    ethernet_cluster_ = true;
 }
 
 void KombiMostHud::onSessionEnded() {
@@ -1082,6 +1088,13 @@ bool KombiMostHud::withoutNavigation() const {
 bool KombiMostHud::isAllowedNow(uint32_t now_ms) {
     if (!cfg_.enabled) {
         return false;
+    }
+    {
+        LockGuard lock(input_mu_);
+        if (ethernet_cluster_) {
+            allowed_ = false;
+            return false;
+        }
     }
     if (last_policy_check_ms_ != 0U &&
         static_cast<uint32_t>(now_ms - last_policy_check_ms_) < kPolicyRecheckMs) {

@@ -40,6 +40,7 @@
 #include "carplay/platform/evo_touch.hpp"
 #include "carplay/platform/evo_video.hpp"
 #include "carplay/platform/kombi_most.hpp"
+#include "carplay/platform/kombi_nav.hpp"
 #include "carplay/platform/media_engine.hpp"
 #include "carplay/platform/mfi_i2c.hpp"
 #include "carplay/platform/now_playing_log.hpp"
@@ -85,6 +86,8 @@ struct CarPlayDaemonConfig {
     uint32_t wireless_frame_pacing_ms;
     /// F-series 6WA MOST HUD_Terminal navigation arrow config.
     KombiMostConfig kombi_config;
+    /// The same arrows on a cluster that is on Ethernet. The switch and the files come from kombi_config.
+    KombiEthernetConfig kombi_ethernet_config;
     /// Optional flag set by a signal handler; polled on every tick (NULL = unused).
     const volatile sig_atomic_t* stop_flag;
 
@@ -177,6 +180,7 @@ struct CarPlayDaemonConfig {
           vehicle_model(),
           wireless_frame_pacing_ms(WirelessFramePacer::kDefaultIntervalMs),
           kombi_config(),
+          kombi_ethernet_config(),
           stop_flag(NULL),
           enable_video(true),
           enable_audio(true),
@@ -440,6 +444,7 @@ private:
     NowPlayingLog now_playing_log_;  // issue #49: what the iPhone says is playing
     iap2::RouteGuidanceTracker route_guidance_;
     KombiMostHud kombi_hud_;
+    KombiEthernetHud kombi_eth_;  // after kombi_hud_: its worker tells kombi_hud_ about the cluster
     bool kombi_attached_;
     int64_t guidance_log_window_ms_;
     unsigned guidance_log_lines_;

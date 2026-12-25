@@ -19,7 +19,8 @@ This program is distributed in the hope that it will be useful, but WITHOUT ANY 
 - **License:** PolyForm Noncommercial License 1.0.0
 - **Notice:**
   > Required Notice: Copyright (c) 2026 Jiraiya43 - EntryNav2 (EntryEvo) Android Auto
-- **Scope:** BMW `HU_ENTRYNAV2` platform/HAL integration patterns, RHMI HMI integration, Wayland/IVI Volume Pill overlay, safe-mode deployment guards, vehicle coding detection, 6WA/KOMBI MOST navigation integration, and VMOST/ALPS/OMAP bindings.
+- **Scope:** BMW `HU_ENTRYNAV2` platform/HAL integration patterns, RHMI HMI integration, Wayland/IVI Volume Pill overlay, safe-mode deployment guards, vehicle coding detection, 6WA/KOMBI MOST navigation integration, route guidance on Ethernet clusters (SOME/IP), and VMOST/ALPS/OMAP bindings.
+- **Derived files of the Ethernet cluster (from 1.2.0-rc.7):** `kombi_someip`, `kombi_client`, `kombi_offer`, `kombi_graph`, `kombi_display`, `kombi_guide`, `kombi_nav`, `kombi_bmw_guidance` (each `.hpp` in `include/carplay/platform/` and `.cpp` in `src/platform/`), `include/carplay/platform/kombi_graph_template.hpp`, and in `tests/`: `kombi_fake_kombi.hpp`, `kombi_golden_frames.hpp`, `test_kombi_client.cpp`, `test_kombi_offer.cpp`, `test_kombi_ethernet.cpp`.
 - **Method only (no code copied):** the fast head unit restart over vMOST in `head_unit_restart.cpp` and the loader check before a USB update follow the approach found and described by Jiraiya43; they are independent GPL-3.0-or-later implementations.
 
 ### entry-carplay and Entrynav2-wired-carplay-no-wifi-port
