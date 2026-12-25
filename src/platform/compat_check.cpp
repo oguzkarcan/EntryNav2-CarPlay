@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef _WIN32
@@ -39,6 +40,9 @@ namespace platform {
 namespace {
 
 static const uint32_t kExpectedPluginAppVtableBytes = 172U;
+
+// As in scripts/deploy/entry-carplay.service.
+static const char kServiceLibraryPath[] = "/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib";
 
 static const char* const kLibAsoundSonames[] = {"libasound.so.2"};
 static const char* const kLibAsoundSyms[] = {
@@ -373,6 +377,36 @@ const CompatLibGroupSpec* compatRuntimeLibGroups(size_t& count_out) {
 // PosixCompatSystemOps
 // ------------------------------------------------------------------------------------------------
 
+#ifndef _WIN32
+namespace {
+
+const size_t kOpenErrorMax = 120U;    // for one path
+const size_t kOpenErrorsMax = 1600U;  // for all of a library
+
+/// Adds "path: why" of a dlopen() that failed. dlerror() mostly starts with the path itself.
+void addOpenError(std::string& all, const std::string& path, const char* err) {
+    std::string why = err != NULL ? err : "dlopen failed";
+    if (why.compare(0U, path.size() + 2U, path + ": ") == 0) {
+        why.erase(0U, path.size() + 2U);
+    }
+    if (why.size() > kOpenErrorMax) {
+        why = why.substr(0U, kOpenErrorMax) + "...";
+    }
+    if (all.size() >= kOpenErrorsMax) {
+        return;
+    }
+    if (!all.empty()) {
+        all += "; ";
+    }
+    all += path + ": " + why;
+    if (all.size() > kOpenErrorsMax) {
+        all = all.substr(0U, kOpenErrorsMax) + "...";
+    }
+}
+
+}  // namespace
+#endif
+
 bool PosixCompatSystemOps::openLibrary(const char* const* sonames,
                                        size_t soname_count,
                                        const std::vector<std::string>& extra_dirs,
@@ -389,7 +423,7 @@ bool PosixCompatSystemOps::openLibrary(const char* const* sonames,
     error_out = "dlopen unsupported on Windows";
     return false;
 #else
-    std::string last_err;
+    std::string errors;
     for (size_t i = 0; i < soname_count; ++i) {
         if (sonames[i] == NULL) {
             continue;
@@ -401,11 +435,7 @@ bool PosixCompatSystemOps::openLibrary(const char* const* sonames,
             loaded_name_out = sonames[i];
             return true;
         }
-        const char* err = ::dlerror();
-        if (!last_err.empty()) {
-            last_err += "; ";
-        }
-        last_err += std::string(sonames[i]) + ": " + (err != NULL ? err : "dlopen failed");
+        addOpenError(errors, sonames[i], ::dlerror());
 
         for (size_t d = 0; d < extra_dirs.size(); ++d) {
             if (extra_dirs[d].empty()) {
@@ -419,9 +449,10 @@ bool PosixCompatSystemOps::openLibrary(const char* const* sonames,
                 loaded_name_out = full;
                 return true;
             }
+            addOpenError(errors, full, ::dlerror());
         }
     }
-    error_out = last_err.empty() ? std::string("no candidate soname") : last_err;
+    error_out = errors.empty() ? std::string("no candidate soname") : errors;
     return false;
 #endif
 }
@@ -997,6 +1028,12 @@ CompatReport runCompatChecks(const CompatCheckConfig& config, CompatSystemOps* o
     }
 
     // 2. Runtime shared library loadability (dlopen + dlsym across sysroot_symbols.txt groups)
+    const char* library_path = ::getenv("LD_LIBRARY_PATH");
+    if (library_path == NULL || *library_path == '\0') {
+        report.add(kCompatLineInfo, "library_path",
+                   std::string("LD_LIBRARY_PATH is not set here; the service uses ") +
+                       kServiceLibraryPath);
+    }
     size_t group_count = 0U;
     const CompatLibGroupSpec* groups = compatRuntimeLibGroups(group_count);
     for (size_t i = 0; i < group_count; ++i) {

@@ -777,6 +777,66 @@ TEST_CASE(compatRuntimeLibGroupTableCoversManifest) {
     CHECK_EQ(101U, total_req_syms);
 }
 
+#ifndef _WIN32
+// Issue #58: every path that was tried has to be in the message, not only the first.
+TEST_CASE(compatOpenLibraryListsEveryPathTried) {
+    plat::PosixCompatSystemOps ops;
+    const char* const names[2] = {"libentrycarplay-none.so.1", "libentrycarplay-none.so"};
+    std::vector<std::string> dirs;
+    dirs.push_back("/nonexistent-a");
+    dirs.push_back("/nonexistent-b");
+    void* handle = NULL;
+    std::string loaded;
+    std::string error;
+    CHECK(!ops.openLibrary(names, 2U, dirs, handle, loaded, error));
+    CHECK_EQ(0U, error.find("libentrycarplay-none.so.1: "));
+    CHECK(error.find("; /nonexistent-a/libentrycarplay-none.so.1: ") != std::string::npos);
+    CHECK(error.find("; /nonexistent-b/libentrycarplay-none.so.1: ") != std::string::npos);
+    CHECK(error.find("; libentrycarplay-none.so: ") != std::string::npos);
+    CHECK(error.find("; /nonexistent-b/libentrycarplay-none.so: ") != std::string::npos);
+    // The path is not said twice.
+    CHECK(error.find("libentrycarplay-none.so.1: libentrycarplay") == std::string::npos);
+
+    for (int i = 0; i < 100; ++i) {
+        dirs.push_back("/nonexistent-more");
+    }
+    CHECK(!ops.openLibrary(names, 2U, dirs, handle, loaded, error));
+    CHECK(error.size() <= 1603U);
+}
+
+TEST_CASE(compatSaysWhenLibraryPathIsNotSet) {
+    std::vector<uint8_t> raw;
+    REQUIRE(plat::readFileBounded("scripts/deploy/entry-carplay.service", 16384U, raw) ==
+            plat::kFileReadOk);
+    const std::string unit(raw.begin(), raw.end());
+    const std::string key = "Environment=LD_LIBRARY_PATH=";
+    const size_t at = unit.find(key);
+    REQUIRE(at != std::string::npos);
+    const size_t from = at + key.size();
+    const std::string value = unit.substr(from, unit.find('\n', from) - from);
+
+    const char* old = getenv("LD_LIBRARY_PATH");
+    const std::string saved = old != NULL ? old : "";
+    FakeCompatSystemOps ops;
+    plat::CompatCheckConfig cfg;
+    cfg.config_file.clear();
+    unsetenv("LD_LIBRARY_PATH");
+    const plat::CompatReport without = plat::runCompatChecks(cfg, &ops);
+    setenv("LD_LIBRARY_PATH", "/usr/lib", 1);
+    const plat::CompatReport with = plat::runCompatChecks(cfg, &ops);
+    if (old != NULL) {
+        setenv("LD_LIBRARY_PATH", saved.c_str(), 1);
+    } else {
+        unsetenv("LD_LIBRARY_PATH");
+    }
+    const plat::CompatLine* line = findLine(without, "library_path");
+    REQUIRE(line != NULL);
+    CHECK_EQ(static_cast<int>(plat::kCompatLineInfo), static_cast<int>(line->level));
+    CHECK_EQ("LD_LIBRARY_PATH is not set here; the service uses " + value, line->detail);
+    CHECK(findLine(with, "library_path") == NULL);
+}
+#endif
+
 TEST_CASE(compatDaemonBinaryCliSmoke) {
 #ifdef _WIN32
     return;

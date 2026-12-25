@@ -3909,7 +3909,8 @@ const char kUsualGets[] =
 const char kTouchGets[] =
     "e5.01.c41 e5.01.c42 e5.01.c43 e5.01.c44 e5.01.c45 "
     "e5.03.c41 e5.03.c42 e5.03.c43 e5.03.c44 e5.03.c45 ";
-const unsigned kKeptGets = 26U;  // both together
+const char kGearGets[] = "05.00.228 05.00.22c ";
+const unsigned kKeptGets = 28U;  // all three together
 const char kTouchAsked[] = "asked the controller for its touch functions (Keep logs is on, #54)";
 
 /// The payloads of the Sets that switch touch reports on, one per line; "?" for any other message
@@ -4009,12 +4010,12 @@ TEST_CASE(knobAsksTouchFunctionsOnlyWhileLogIsKept) {
     bridge.setKeyLog(true);
     waitFakeGets(fake, kKeptGets);
     sleepMs(350);
-    CHECK_EQ(std::string(kUsualGets) + kTouchGets, sentGets(fake));
+    CHECK_EQ(std::string(kUsualGets) + kTouchGets + kGearGets, sentGets(fake));
     bridge.setKeyLog(false);
     sleepMs(150);
     bridge.setKeyLog(true);
     sleepMs(350);
-    CHECK_EQ(std::string(kUsualGets) + kTouchGets, sentGets(fake));
+    CHECK_EQ(std::string(kUsualGets) + kTouchGets + kGearGets, sentGets(fake));
     knob.stop();
     CHECK_EQ(1, static_cast<int>(std::count(log.lines.begin(), log.lines.end(),
                                             std::string(kTouchAsked))));
@@ -4026,7 +4027,7 @@ TEST_CASE(knobAsksTouchFunctionsOnlyWhileLogIsKept) {
     REQUIRE(knob.start(fakeKnobConfig(), NULL, NULL));
     waitFakeGets(fake, kKeptGets);
     knob.stop();
-    CHECK_EQ(std::string(kUsualGets) + kTouchGets, sentGets(fake));
+    CHECK_EQ(std::string(kUsualGets) + kTouchGets + kGearGets, sentGets(fake));
     bridge.detach();
     plat::setLogSink(NULL, NULL);
     g_fake_vmost = NULL;
@@ -4046,7 +4047,7 @@ TEST_CASE(knobAsksTouchFunctionsOnceWhenLogIsKeptFromTheStart) {
     REQUIRE(knob.start(fakeKnobConfig(), NULL, NULL));
     waitFakeGets(fake, kKeptGets);
     sleepMs(350);
-    CHECK_EQ(std::string(kUsualGets) + kTouchGets, sentGets(fake));
+    CHECK_EQ(std::string(kUsualGets) + kTouchGets + kGearGets, sentGets(fake));
     CHECK_EQ(kKeptGets, knob.filterGetsSent());
     knob.stop();
     bridge.detach();
@@ -4068,7 +4069,7 @@ TEST_CASE(knobTouchFunctionErrorChangesNoInput) {
     knob.setHardKeyCallback(&KnobRecord::onHardKey, &rec);
     REQUIRE(knob.start(fakeKnobConfig(), &KnobRecord::onCcs, &rec));
     waitFakeGets(fake, kKeptGets);
-    CHECK_EQ(std::string(kUsualGets) + kTouchGets, sentGets(fake));
+    CHECK_EQ(std::string(kUsualGets) + kTouchGets + kGearGets, sentGets(fake));
 
     // The payloads would be a pressed key and a turn if they were read as such.
     const uint8_t error[7] = {0x03U, 0U, 1U, 1U, 0U, 0U, 1U};
@@ -4171,6 +4172,51 @@ TEST_CASE(knobSendsNothingNewWithoutKeptLog) {
     g_fake_vmost = NULL;
 }
 
+// Issue #58: with "Keep logs" the car is asked for its gear, and a missing answer is said once.
+TEST_CASE(knobAsksForTheGearWhileLogIsKept) {
+    for (int answered = 0; answered < 2; ++answered) {
+        FakeVmostServer fake;
+        REQUIRE(fake.init());
+        g_fake_vmost = &fake;
+        KnobLog log;
+        plat::setLogSink(&KnobLog::sink, &log);
+        plat::EvoKnob knob;
+        g_knob_log_ms = 0xFFFFFF00U;  // wraps while waiting
+        knob.setClockForTest(&knobLogClock);
+        knob.setLogKept(true);
+        REQUIRE(knob.start(fakeKnobConfig(), NULL, NULL));
+        waitFakeGets(fake, kKeptGets);
+        sleepMs(250);
+        CHECK_EQ(std::string(kUsualGets) + kTouchGets + kGearGets, sentGets(fake));
+        if (answered != 0) {
+            const uint8_t park[1] = {3U};
+            REQUIRE(fake.inject(0x05U, 0x00U, 0x228U, plat::kMostOpStatus, park, 1U));
+            waitFakeRead(fake);
+            sleepMs(50);
+        }
+        g_knob_log_ms += 9999U;
+        sleepMs(250);
+        {
+            plat::LockGuard lock(fake.mutex);
+            REQUIRE(fake.registered.size() == 7U);
+            CHECK_EQ(0x05U, static_cast<unsigned>(fake.registered[6].fblock));
+            CHECK_EQ(0x00U, static_cast<unsigned>(fake.registered[6].inst));
+        }
+        g_knob_log_ms += 1U;
+        sleepMs(250);
+        g_knob_log_ms += 20000U;
+        sleepMs(150);
+        knob.stop();
+        CHECK_EQ(1, countLines(log, "asked the car for its gear (Keep logs is on, #58)"));
+        CHECK_EQ(answered, countLines(log, "gear box: 3 (03)"));
+        CHECK_EQ(1 - answered, countLines(log, "the car did not answer the gear request"));
+        CHECK_EQ(std::string(kUsualGets) + kTouchGets + kGearGets, sentGets(fake));
+        CHECK_EQ(7U, fake.deregistered.size());
+        plat::setLogSink(NULL, NULL);
+        g_fake_vmost = NULL;
+    }
+}
+
 // A controller without a touch surface answers with errors, or not at all: it never gets the Set.
 TEST_CASE(knobNeverSwitchesTouchOnWithoutTouchSurface) {
     FakeVmostServer fake;
@@ -4192,7 +4238,7 @@ TEST_CASE(knobNeverSwitchesTouchOnWithoutTouchSurface) {
     knob.setOwned(true);
     sleepMs(250);
     knob.stop();
-    CHECK_EQ(std::string(kUsualGets) + kTouchGets, sentGets(fake));
+    CHECK_EQ(std::string(kUsualGets) + kTouchGets + kGearGets, sentGets(fake));
     g_fake_vmost = NULL;
 }
 
@@ -4329,6 +4375,50 @@ TEST_CASE(knobTouchGestureLogIsLimited) {
     // The next finger is shown again.
     knob.onMessage(msgView(0xE5U, 0x01U, 0xC43U, plat::kMostOpStatus, pan, 11U));
     CHECK_EQ(153U, log.lines.size());
+    plat::setLogSink(NULL, NULL);
+}
+
+// Issue #58: what the car says about its gear, for the log only.
+TEST_CASE(knobLogsTheGear) {
+    KnobRecord rec;
+    plat::EvoKnob knob;
+    knob.setClockForTest(&knobLogClock);
+    knob.setZbe3Callback(&KnobRecord::onZbe3, &rec);
+    knob.setHardKeyCallback(&KnobRecord::onHardKey, &rec);
+    knob.attachForTest(plat::kInputForward, &KnobRecord::onCcs, &rec);
+    knob.setOwned(true);
+    KnobLog log;
+    plat::setLogSink(&KnobLog::sink, &log);
+    const uint8_t reverse[2] = {2U, 0x10U};
+    const uint8_t other[1] = {15U};
+    const uint8_t error[1] = {0x03U};
+
+    knob.onMessage(msgView(0x05U, 0x00U, 0x228U, plat::kMostOpStatus, reverse, 1U));
+    CHECK(log.lines.empty());  // the log is not kept
+    knob.setLogKept(true);
+    knob.onMessage(msgView(0x05U, 0x00U, 0x228U, plat::kMostOpStatus, reverse, 1U));
+    knob.onMessage(msgView(0x05U, 0x00U, 0x22CU, plat::kMostOpStatus, reverse, 1U));
+    knob.onMessage(msgView(0x05U, 0x00U, 0x228U, plat::kMostOpStatus, other, 1U));
+    knob.onMessage(msgView(0x05U, 0x00U, 0x22CU, plat::kMostOpStatus, reverse, 2U));
+    knob.onMessage(msgView(0x05U, 0x00U, 0x22CU, plat::kMostOpStatus, NULL, 0U));
+    knob.onMessage(msgView(0x05U, 0x00U, 0x228U, plat::kMostOpError, error, 1U));
+    knob.onMessage(msgView(0x05U, 0x00U, 0x228U, plat::kMostOpError, error, 1U));
+    // Another function and another instance.
+    knob.onMessage(msgView(0x05U, 0x00U, 0x229U, plat::kMostOpStatus, reverse, 1U));
+    knob.onMessage(msgView(0x05U, 0x01U, 0x228U, plat::kMostOpStatus, reverse, 1U));
+    CHECK_EQ(6U, log.lines.size());
+    if (log.lines.size() == 6U) {
+        CHECK_EQ(std::string("gear box: reverse (02)"), log.lines[0]);
+        CHECK_EQ(std::string("reverse gear: engaged (02)"), log.lines[1]);
+        CHECK_EQ(std::string("gear box: 15 (0f)"), log.lines[2]);
+        CHECK_EQ(std::string("reverse gear: engaged (02 10)"), log.lines[3]);
+        CHECK_EQ(std::string("reverse gear: no value"), log.lines[4]);
+        CHECK_EQ(std::string("gear box: the car answered with an error, op 0xf, 1 bytes: 03"),
+                 log.lines[5]);
+    }
+    CHECK(rec.ccs.empty());
+    CHECK(rec.zbe3.empty());
+    CHECK(rec.hard_keys.empty());
     plat::setLogSink(NULL, NULL);
 }
 

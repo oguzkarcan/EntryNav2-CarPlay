@@ -43,6 +43,23 @@ const uint32_t kTouchLogWindowMs = 10000U;
 const size_t kLogPayloadMax = 16U;
 const unsigned kKeyNotAvailable = 3U;  // what a key reports at start-up, before it was pressed
 
+/// The gear, for #58: read only while the log is kept, and only logged. 2 is reverse in both.
+const uint8_t kVehicleFblock = 0x05U;
+const uint8_t kVehicleInstance = 0x00U;
+struct GearFunction {
+    uint16_t fkt;
+    const char* name;
+    const char* reverse;
+};
+const GearFunction kGearFunctions[] = {
+    {0x228U, "gear box", "reverse"},
+    {0x22CU, "reverse gear", "engaged"}
+};
+const size_t kGearFunctionCount = sizeof(kGearFunctions) / sizeof(kGearFunctions[0]);
+const uint8_t kGearReverse = 2U;
+const uint32_t kGearAnswerMs = 10000U;
+const unsigned kGearLogBurst = 10U;
+
 /// The functions of the radio panel and the steering wheel that are read, and the highest first
 /// byte that means something here (0xFF: any, the byte is part of a count).
 struct KeyFunction {
@@ -293,6 +310,11 @@ EvoKnob::EvoKnob()
       touch_reports_refused_(false),
       touch_counter_(1U),
       screen_logged_(false),
+      gear_asked_(false),
+      gear_registered_(false),
+      gear_waiting_(false),
+      gear_asked_ms_(0U),
+      gear_errors_(0U),
       other_protocol_logged_(false),
       tel_down_(false),
       tel_forwarded_(false),
@@ -312,7 +334,8 @@ EvoKnob::EvoKnob()
       controller_log_("controller messages not handled", kControllerLogBurst),
       key_log_("keys not known", kKeyLogBurst),
       roller_log_("wheel roller lines", kRollerLogBurst),
-      touch_log_("touch messages", kTouchLogBurst, kTouchLogWindowMs) {
+      touch_log_("touch messages", kTouchLogBurst, kTouchLogWindowMs),
+      gear_log_("gear lines", kGearLogBurst) {
     memset(registered_, 0, sizeof(registered_));
     memset(vol_registered_, 0, sizeof(vol_registered_));
     memset(push_prev_, 0, sizeof(push_prev_));
@@ -598,6 +621,7 @@ void EvoKnob::closeLogBursts(bool now) {
     closeLogBurst(key_log_, now);
     closeLogBurst(roller_log_, now);
     closeLogBurst(touch_log_, now);
+    closeLogBurst(gear_log_, now);
 }
 
 bool EvoKnob::mayLog(LogBurst& burst) {
@@ -664,6 +688,50 @@ bool EvoKnob::readTouchSurface(const VmostMsgView& m) {
                      touchGestureName(d[0]), touchStateName(d[5]), TouchDistanceText(d + 1).text,
                      TouchDistanceText(d + 3).text, fingers, payload.text);
     return true;
+}
+
+/// For the log only (#58): what the car says about its gear. The picture does not follow it.
+void EvoKnob::logGear(const VmostMsgView& m) {
+    if (m.inst != kVehicleInstance) {
+        return;
+    }
+    size_t i = 0;
+    while (i < kGearFunctionCount && kGearFunctions[i].fkt != m.fkt) {
+        ++i;
+    }
+    const bool error = m.op == kMostOpError || m.op == kMostOpErrorAck;
+    if (i == kGearFunctionCount || (!error && m.op != kMostOpStatus)) {
+        return;
+    }
+    gear_waiting_ = false;
+    {
+        detail::EvoStateLock lock(state_sync_);
+        if (!log_kept_) {
+            return;
+        }
+    }
+    const PayloadText payload(m);
+    if (error) {
+        if ((gear_errors_ & (1U << i)) == 0U) {
+            gear_errors_ |= 1U << i;
+            CARPLAY_LOG_INFO("knob", "%s: the car answered with an error, op 0x%x, %s",
+                             kGearFunctions[i].name, static_cast<unsigned>(m.op), payload.text);
+        }
+        return;
+    }
+    if (!mayLog(gear_log_)) {
+        return;
+    }
+    const char* bytes = strstr(payload.text, ": ");
+    if (bytes == NULL) {
+        CARPLAY_LOG_INFO("knob", "%s: no value", kGearFunctions[i].name);
+    } else if (m.data[0] == kGearReverse) {
+        CARPLAY_LOG_INFO("knob", "%s: %s (%s)", kGearFunctions[i].name, kGearFunctions[i].reverse,
+                         bytes + 2);
+    } else {
+        CARPLAY_LOG_INFO("knob", "%s: %u (%s)", kGearFunctions[i].name,
+                         static_cast<unsigned>(m.data[0]), bytes + 2);
+    }
 }
 
 /// For the log only: a function of the controller that is not decoded.
@@ -1056,6 +1124,11 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
                 mfl_rotary_press_slot_.exitLocked(tid, gen, state_sync_);
             }
         }
+        return;
+    }
+
+    if (m.fblock == kVehicleFblock) {
+        logGear(m);
         return;
     }
 
@@ -1460,6 +1533,42 @@ void EvoKnob::askTouchReports() {
                      static_cast<unsigned>(on[0]));
 }
 
+/// A probe for #58: where the iDrive plugin does not load, carplayd never learns that reverse is
+/// engaged. Asks the car itself, once per connection and only while the log is kept, to find out
+/// whether it answers; after the first answer it reports every change by itself.
+void EvoKnob::askGear() {
+    {
+        detail::EvoStateLock lock(state_sync_);
+        if (!log_kept_) {
+            return;
+        }
+    }
+    if (gear_asked_) {
+        if (gear_waiting_ && static_cast<uint32_t>(clock_() - gear_asked_ms_) >= kGearAnswerMs) {
+            gear_waiting_ = false;
+            CARPLAY_LOG_INFO("knob", "the car did not answer the gear request");
+        }
+        return;
+    }
+    gear_asked_ = true;
+    gear_registered_ = vmost_.shadowRegister(kVehicleFblock, kVehicleInstance) == 0;
+    static const uint8_t dummy[4] = {0U, 0U, 0U, 0U};
+    for (size_t i = 0; gear_registered_ && i < kGearFunctionCount; ++i) {
+        VmostMsgOut m;
+        buildVmostGet(m, kVehicleFblock, kVehicleInstance, kGearFunctions[i].fkt, dummy);
+        if (vmost_.send(&m) == 0) {
+            ++gets_;
+            gear_waiting_ = true;
+        }
+    }
+    if (!gear_waiting_) {
+        CARPLAY_LOG_INFO("knob", "could not ask the car for its gear (#58)");
+        return;
+    }
+    gear_asked_ms_ = clock_();
+    CARPLAY_LOG_INFO("knob", "asked the car for its gear (Keep logs is on, #58)");
+}
+
 void EvoKnob::run() {
     if (vmost_.connect(&EvoKnob::vmostCallback, this, 0) != 0) {
         CARPLAY_LOG_WARN("knob", "vmostd refused connection");
@@ -1470,6 +1579,10 @@ void EvoKnob::run() {
     touch_surface_ = false;
     touch_reports_asked_ = false;
     touch_reports_refused_ = false;
+    gear_asked_ = false;
+    gear_registered_ = false;
+    gear_waiting_ = false;
+    gear_errors_ = 0U;
 
     n_registered_ = 0;
     for (size_t i = 0; i < sizeof(kCcsInstances); ++i) {
@@ -1667,6 +1780,7 @@ void EvoKnob::run() {
             }
             askTouchFunctions();
             askTouchReports();
+            askGear();
             if (peer_ != NULL) {
                 peer_->tick(now_ms, peer_port);
             }
@@ -1683,6 +1797,10 @@ void EvoKnob::run() {
         if (level_registered_) {
             vmost_.shadowDeregister(kAudioMasterFblock, kAudioMasterInstance);
             level_registered_ = false;
+        }
+        if (gear_registered_) {
+            vmost_.shadowDeregister(kVehicleFblock, kVehicleInstance);
+            gear_registered_ = false;
         }
         for (int i = 0; i < n_vol_registered_; ++i) {
             vmost_.shadowDeregister(kVolumeFblock, vol_registered_[i]);

@@ -14,7 +14,7 @@
 //   Functions nobody asked for may be filtered out by vmostd and never get here.
 //   While the log is kept, the touch functions of E5.01 and E5.03 are asked for as well (#54), and a
 //   controller with a touch surface is told to report it while CarPlay has the screen; only to see
-//   the gestures in the log.
+//   the gestures in the log. The gear (05.00) is read and logged then, too (#58).
 
 #include <stddef.h>
 #include <stdint.h>
@@ -200,7 +200,8 @@ public:
     bool owned() const;
 
     /// The log is kept: ask the controller for its touch functions too, once per connection, and
-    /// switch its touch reports on when CarPlay takes the screen (#54). Off: nothing more is sent.
+    /// switch its touch reports on when CarPlay takes the screen (#54); ask the car for its gear, once
+    /// per connection (#58). Off: nothing more is sent.
     void setLogKept(bool kept);
 
     /// During an active iDrive phone call, COM, MFL telephone and the thumbwheel stay with iDrive.
@@ -247,6 +248,7 @@ private:
     void readOlderProtocol();
     void askTouchFunctions();
     void askTouchReports();
+    void askGear();
     void releaseHeldKeys(const char* why);
     void emitZbe3(const hid::Zbe3Event& hw);
     void noteDropped(const char* name, int delta, bool phone_key, const char* reason = NULL);
@@ -254,6 +256,7 @@ private:
     void closeLogBurst(LogBurst& burst, bool now);
     void closeLogBursts(bool now);
     bool readTouchSurface(const VmostMsgView& m);
+    void logGear(const VmostMsgView& m);
     void logUnhandledController(const VmostMsgView& m);
     void logUnknownKey(const VmostMsgView& m);
     void logWheelRoller(const VmostMsgView& m, Thumbwheel::Reading reading);
@@ -299,6 +302,12 @@ private:
     bool touch_reports_refused_;
     uint8_t touch_counter_;
     bool screen_logged_;
+    // The gear probe (#58), vMOST thread only, for one connection.
+    bool gear_asked_;
+    bool gear_registered_;
+    bool gear_waiting_;
+    uint32_t gear_asked_ms_;
+    unsigned gear_errors_;  // a bit per function that answered with an error
 
     uint8_t push_prev_[8];
     CcsDecoder decoder_;
@@ -328,6 +337,7 @@ private:
     LogBurst key_log_;
     LogBurst roller_log_;
     LogBurst touch_log_;
+    LogBurst gear_log_;
 };
 
 }  // namespace platform
