@@ -12,8 +12,9 @@
 //   Gets are sent immediately on connect; otherwise they are sent after CcsProtocol::kSilenceMs
 //   (2000 ms) of silence from E5.03. CcsProtocol locks onto the first protocol that answers.
 //   Functions nobody asked for may be filtered out by vmostd and never get here.
-//   While the log is kept, the touch functions of E5.01 and E5.03 are asked for as well (#54), only
-//   to see them in the log.
+//   While the log is kept, the touch functions of E5.01 and E5.03 are asked for as well (#54), and a
+//   controller with a touch surface is told to report it while CarPlay has the screen; only to see
+//   the gestures in the log.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -198,8 +199,8 @@ public:
     void setOwned(bool owned);
     bool owned() const;
 
-    /// The log is kept: ask the controller for its touch functions too, once per connection, so that
-    /// they show up as "controller message not handled" (#54). Off: nothing more is sent.
+    /// The log is kept: ask the controller for its touch functions too, once per connection, and
+    /// switch its touch reports on when CarPlay takes the screen (#54). Off: nothing more is sent.
     void setLogKept(bool kept);
 
     /// During an active iDrive phone call, COM, MFL telephone and the thumbwheel stay with iDrive.
@@ -224,17 +225,18 @@ private:
     EvoKnob(const EvoKnob&) = delete;
     EvoKnob& operator=(const EvoKnob&) = delete;
 
-    /// Limits one kind of log line to `max_lines` a second. vMOST receive thread only.
+    /// Limits one kind of log line to `max_lines` in `window_ms`. vMOST receive thread only.
     struct LogBurst {
         const char* what;
         unsigned max_lines;
+        uint32_t window_ms;
         bool open;
         uint32_t since_ms;
         unsigned lines;
         unsigned skipped;
 
-        LogBurst(const char* name, unsigned max)
-            : what(name), max_lines(max), open(false), since_ms(0U), lines(0U), skipped(0U) {}
+        LogBurst(const char* name, unsigned max, uint32_t window = 1000U)
+            : what(name), max_lines(max), window_ms(window), open(false), since_ms(0U), lines(0U), skipped(0U) {}
     };
 
     static void threadEntry(void* self);
@@ -244,12 +246,14 @@ private:
     bool load();
     void readOlderProtocol();
     void askTouchFunctions();
+    void askTouchReports();
     void releaseHeldKeys(const char* why);
     void emitZbe3(const hid::Zbe3Event& hw);
     void noteDropped(const char* name, int delta, bool phone_key, const char* reason = NULL);
     bool mayLog(LogBurst& burst);
     void closeLogBurst(LogBurst& burst, bool now);
     void closeLogBursts(bool now);
+    bool readTouchSurface(const VmostMsgView& m);
     void logUnhandledController(const VmostMsgView& m);
     void logUnknownKey(const VmostMsgView& m);
     void logWheelRoller(const VmostMsgView& m, Thumbwheel::Reading reading);
@@ -276,6 +280,7 @@ private:
     bool owned_;
     bool phone_to_idrive_;
     bool log_kept_;
+    bool touch_reports_due_;  // CarPlay took the screen, the controller was not told yet
 
     bool started_;
     Thread thread_;
@@ -287,7 +292,13 @@ private:
     uint8_t vol_registered_[2];
     int n_vol_registered_;
     bool level_registered_;
-    bool touch_asked_;  // vMOST thread only
+    // The touch probe (#54), vMOST thread only. The first four are for one connection.
+    bool touch_asked_;
+    bool touch_surface_;
+    bool touch_reports_asked_;
+    bool touch_reports_refused_;
+    uint8_t touch_counter_;
+    bool screen_logged_;
 
     uint8_t push_prev_[8];
     CcsDecoder decoder_;
@@ -316,6 +327,7 @@ private:
     LogBurst controller_log_;
     LogBurst key_log_;
     LogBurst roller_log_;
+    LogBurst touch_log_;
 };
 
 }  // namespace platform

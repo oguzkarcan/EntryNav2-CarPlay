@@ -26,6 +26,7 @@
 namespace carplay {
 namespace platform {
 
+static const uint32_t kMostOpSet = 0x0U;
 static const uint32_t kMostOpGet = 0x1U;
 static const uint32_t kMostOpStartResult = 0x2U;
 static const uint32_t kMostOpStartResultAck = 0x6U;
@@ -67,7 +68,7 @@ struct VmostMsgOut {
     uint8_t inst;
     uint16_t fkt;
     uint16_t reserved;
-    uint32_t op;  // 1 = Get
+    uint32_t op;  // 0 = Set, 1 = Get
     uint16_t len;
     uint16_t reserved2;
     const uint8_t* data;
@@ -81,6 +82,14 @@ void buildVmostGet(VmostMsgOut& m,
                    uint16_t fkt,
                    const uint8_t* data,
                    uint16_t len = 0);
+
+/// Populates a MOST Set (OpType 0, addr 0xFFFF).
+void buildVmostSet(VmostMsgOut& m,
+                   uint8_t fblock,
+                   uint8_t inst,
+                   uint16_t fkt,
+                   const uint8_t* data,
+                   uint16_t len);
 
 /// Populates a MOST StartResultAck (OpType 6, addr 0xFFFF).
 void buildVmostStartResultAck(VmostMsgOut& m,

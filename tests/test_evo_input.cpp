@@ -3907,9 +3907,55 @@ const char kUsualGets[] =
     "15.0c.c01 15.0c.c04 15.0c.c07 "
     "15.02.401 15.02.400 15.02.512 15.02.513 15.02.511 15.02.c30 15.02.c31 20.00.c08 ";
 const char kTouchGets[] =
-    "e5.01.c30 e5.01.c41 e5.01.c42 e5.01.c43 e5.01.c44 e5.01.c45 "
-    "e5.03.c30 e5.03.c41 e5.03.c42 e5.03.c43 e5.03.c44 e5.03.c45 ";
+    "e5.01.c41 e5.01.c42 e5.01.c43 e5.01.c44 e5.01.c45 "
+    "e5.03.c41 e5.03.c42 e5.03.c43 e5.03.c44 e5.03.c45 ";
+const unsigned kKeptGets = 26U;  // both together
 const char kTouchAsked[] = "asked the controller for its touch functions (Keep logs is on, #54)";
+
+/// The payloads of the Sets that switch touch reports on, one per line; "?" for any other message
+/// that is not a read-only Get.
+std::string sentTouchSets(FakeVmostServer& fake) {
+    plat::LockGuard lock(fake.mutex);
+    std::string out;
+    for (size_t i = 0; i < fake.sent_gets.size(); ++i) {
+        const FakeVmostServer::SentMsg& s = fake.sent_gets[i];
+        if (s.op == plat::kMostOpGet) {
+            continue;
+        }
+        if (s.op != 0U || s.addr != 0xFFFFU || s.fblock != 0xE5U || s.inst != 0x01U ||
+            s.fkt != 0xC41U) {
+            out += "?";
+            continue;
+        }
+        for (size_t j = 0; j < s.data.size(); ++j) {
+            char one[8];
+            snprintf(one, sizeof(one), "%02x", s.data[j]);
+            out += one;
+        }
+        out += "\n";
+    }
+    return out;
+}
+
+/// What a controller with a touch surface answers while nothing touches it.
+const uint8_t kNoTouch[13] = {0xFFU, 0x0FU, 0xFFU, 0x0FU, 0xFFU, 0x0FU, 0x0FU,
+                              0xFFU, 0xFFU, 0x03U, 0x0FU, 0xFFU, 0xFFU};
+
+/// Until the reader has taken every message; the last one may still be in work.
+void waitFakeRead(FakeVmostServer& fake) {
+    const int64_t deadline = plat::monotonicMillis() + 3000;
+    pollfd left;
+    left.fd = fake.fds[0];
+    left.events = POLLIN;
+    do {
+        sleepMs(5);
+        left.revents = 0;
+    } while (poll(&left, 1, 0) > 0 && plat::monotonicMillis() < deadline);
+}
+
+int countLines(const KnobLog& log, const std::string& line) {
+    return static_cast<int>(std::count(log.lines.begin(), log.lines.end(), line));
+}
 
 /// A bridge with no phone behind it.
 struct BridgeForKnob {
@@ -3961,7 +4007,7 @@ TEST_CASE(knobAsksTouchFunctionsOnlyWhileLogIsKept) {
 
     // The way the daemon turns it on.
     bridge.setKeyLog(true);
-    waitFakeGets(fake, 28U);
+    waitFakeGets(fake, kKeptGets);
     sleepMs(350);
     CHECK_EQ(std::string(kUsualGets) + kTouchGets, sentGets(fake));
     bridge.setKeyLog(false);
@@ -3978,7 +4024,7 @@ TEST_CASE(knobAsksTouchFunctionsOnlyWhileLogIsKept) {
         fake.sent_gets.clear();
     }
     REQUIRE(knob.start(fakeKnobConfig(), NULL, NULL));
-    waitFakeGets(fake, 28U);
+    waitFakeGets(fake, kKeptGets);
     knob.stop();
     CHECK_EQ(std::string(kUsualGets) + kTouchGets, sentGets(fake));
     bridge.detach();
@@ -3998,10 +4044,10 @@ TEST_CASE(knobAsksTouchFunctionsOnceWhenLogIsKeptFromTheStart) {
     bridge.setKeyLog(true);
     bridge.attach(&knob, NULL);
     REQUIRE(knob.start(fakeKnobConfig(), NULL, NULL));
-    waitFakeGets(fake, 28U);
+    waitFakeGets(fake, kKeptGets);
     sleepMs(350);
     CHECK_EQ(std::string(kUsualGets) + kTouchGets, sentGets(fake));
-    CHECK_EQ(28U, knob.filterGetsSent());
+    CHECK_EQ(kKeptGets, knob.filterGetsSent());
     knob.stop();
     bridge.detach();
     g_fake_vmost = NULL;
@@ -4021,7 +4067,7 @@ TEST_CASE(knobTouchFunctionErrorChangesNoInput) {
     knob.setZbe3Callback(&KnobRecord::onZbe3, &rec);
     knob.setHardKeyCallback(&KnobRecord::onHardKey, &rec);
     REQUIRE(knob.start(fakeKnobConfig(), &KnobRecord::onCcs, &rec));
-    waitFakeGets(fake, 28U);
+    waitFakeGets(fake, kKeptGets);
     CHECK_EQ(std::string(kUsualGets) + kTouchGets, sentGets(fake));
 
     // The payloads would be a pressed key and a turn if they were read as such.
@@ -4029,15 +4075,7 @@ TEST_CASE(knobTouchFunctionErrorChangesNoInput) {
     REQUIRE(fake.inject(0xE5U, 0x01U, 0xC43U, plat::kMostOpError, error, 1U));
     REQUIRE(fake.inject(0xE5U, 0x01U, 0xC30U, plat::kMostOpError, error, 7U));
     REQUIRE(fake.inject(0xE5U, 0x03U, 0xC43U, plat::kMostOpError, error, 7U));
-    // Wait until the reader has taken all three; stop() then lets it finish the last one.
-    const int64_t deadline = plat::monotonicMillis() + 3000;
-    pollfd left;
-    left.fd = fake.fds[0];
-    left.events = POLLIN;
-    do {
-        sleepMs(5);
-        left.revents = 0;
-    } while (poll(&left, 1, 0) > 0 && plat::monotonicMillis() < deadline);
+    waitFakeRead(fake);  // stop() then lets the reader finish the last one
     knob.stop();
 
     CHECK_EQ(3U, knob.e5MessagesReceived());
@@ -4056,9 +4094,245 @@ TEST_CASE(knobTouchFunctionErrorChangesNoInput) {
     plat::setLogSink(NULL, NULL);
     g_fake_vmost = NULL;
 }
+
+// Issue #54: a controller with a touch surface is told to report it, once each time CarPlay takes the
+// screen, with a counter that runs from 0 to 14 and never with an "off".
+TEST_CASE(knobSwitchesTouchReportsOnWhenCarPlayTakesTheScreen) {
+    FakeVmostServer fake;
+    REQUIRE(fake.init());
+    g_fake_vmost = &fake;
+    KnobLog log;
+    plat::setLogSink(&KnobLog::sink, &log);
+    plat::EvoKnob knob;
+    knob.setLogKept(true);
+    knob.setOwned(true);
+    REQUIRE(knob.start(fakeKnobConfig(), NULL, NULL));
+    waitFakeGets(fake, kKeptGets);
+    sleepMs(250);
+    CHECK_EQ(std::string(), sentTouchSets(fake));  // not known yet to have a touch surface
+
+    REQUIRE(fake.inject(0xE5U, 0x01U, 0xC43U, plat::kMostOpStatus, kNoTouch, 11U));
+    waitFakeGets(fake, kKeptGets + 1U);
+    knob.setOwned(true);  // not a new take
+    sleepMs(350);
+    std::string expected = "0100ff000000bf01\n";
+    CHECK_EQ(expected, sentTouchSets(fake));
+
+    for (unsigned i = 0; i < 16U; ++i) {
+        knob.setOwned(false);
+        if (i == 0U) {
+            sleepMs(250);  // leaving the screen sends nothing
+            CHECK_EQ(expected, sentTouchSets(fake));
+        }
+        knob.setOwned(true);
+        waitFakeGets(fake, kKeptGets + 2U + i);
+        char one[24];
+        snprintf(one, sizeof(one), "%02x00ff000000bf01\n", (i + 2U) % 15U);
+        expected += one;
+    }
+    CHECK_EQ(expected, sentTouchSets(fake));
+
+    // "Keep logs" is turned off: no more of them.
+    knob.setLogKept(false);
+    knob.setOwned(false);
+    knob.setOwned(true);
+    sleepMs(250);
+    knob.stop();
+    CHECK_EQ(expected, sentTouchSets(fake));
+    CHECK_EQ(1, countLines(log, "the controller has a touch surface: status of E5.01 fkt 0xc43 (#54)"));
+    CHECK_EQ(2, countLines(log, "asked the controller to report touch (counter 1; Keep logs is on, #54)"));
+    CHECK_EQ(1, countLines(log, "asked the controller to report touch (counter 0; Keep logs is on, #54)"));
+    CHECK_EQ(1, countLines(log, "CarPlay left the screen"));
+    CHECK_EQ(2, countLines(log, "CarPlay has the screen"));
+    plat::setLogSink(NULL, NULL);
+    g_fake_vmost = NULL;
+}
+
+// Without "Keep logs" not one message more or different goes out, whatever the controller reports.
+TEST_CASE(knobSendsNothingNewWithoutKeptLog) {
+    FakeVmostServer fake;
+    REQUIRE(fake.init());
+    g_fake_vmost = &fake;
+    plat::EvoKnob knob;
+    REQUIRE(knob.start(fakeKnobConfig(), NULL, NULL));
+    waitFakeGets(fake, 16U);
+    REQUIRE(fake.inject(0xE5U, 0x01U, 0xC43U, plat::kMostOpStatus, kNoTouch, 11U));
+    REQUIRE(fake.inject(0xE5U, 0x01U, 0xC44U, plat::kMostOpStatus, kNoTouch, 13U));
+    waitFakeRead(fake);
+    knob.setOwned(true);
+    sleepMs(250);
+    knob.setOwned(false);
+    knob.setOwned(true);
+    sleepMs(250);
+    knob.stop();
+    CHECK_EQ(std::string(kUsualGets), sentGets(fake));
+    CHECK_EQ(6U, fake.registered.size());
+    CHECK_EQ(6U, fake.deregistered.size());
+    g_fake_vmost = NULL;
+}
+
+// A controller without a touch surface answers with errors, or not at all: it never gets the Set.
+TEST_CASE(knobNeverSwitchesTouchOnWithoutTouchSurface) {
+    FakeVmostServer fake;
+    REQUIRE(fake.init());
+    g_fake_vmost = &fake;
+    plat::EvoKnob knob;
+    knob.setLogKept(true);
+    knob.setOwned(true);
+    REQUIRE(knob.start(fakeKnobConfig(), NULL, NULL));
+    waitFakeGets(fake, kKeptGets);
+    const uint8_t error[1] = {0x03U};
+    REQUIRE(fake.inject(0xE5U, 0x01U, 0xC43U, plat::kMostOpError, error, 1U));
+    REQUIRE(fake.inject(0xE5U, 0x01U, 0xC44U, plat::kMostOpError, error, 1U));
+    REQUIRE(fake.inject(0xE5U, 0x01U, 0xC44U, plat::kMostOpStatus, NULL, 0U));
+    REQUIRE(fake.inject(0xE5U, 0x01U, 0xC42U, plat::kMostOpStatus, kNoTouch, 13U));
+    REQUIRE(fake.inject(0xE5U, 0x03U, 0xC43U, plat::kMostOpStatus, kNoTouch, 11U));
+    waitFakeRead(fake);
+    knob.setOwned(false);
+    knob.setOwned(true);
+    sleepMs(250);
+    knob.stop();
+    CHECK_EQ(std::string(kUsualGets) + kTouchGets, sentGets(fake));
+    g_fake_vmost = NULL;
+}
+
+// The controller refuses the Set: said once, and not sent again before the next connection.
+TEST_CASE(knobStopsAskingForTouchReportsAfterAnError) {
+    FakeVmostServer fake;
+    REQUIRE(fake.init());
+    g_fake_vmost = &fake;
+    KnobLog log;
+    plat::setLogSink(&KnobLog::sink, &log);
+    plat::EvoKnob knob;
+    knob.setLogKept(true);
+    knob.setOwned(true);
+    REQUIRE(knob.start(fakeKnobConfig(), NULL, NULL));
+    waitFakeGets(fake, kKeptGets);
+    const uint8_t error[1] = {0x04U};
+    // The answer to the Get of the same function, before the Set: not a refusal of the Set.
+    REQUIRE(fake.inject(0xE5U, 0x01U, 0xC41U, plat::kMostOpError, error, 1U));
+    REQUIRE(fake.inject(0xE5U, 0x01U, 0xC44U, plat::kMostOpStatus, kNoTouch, 13U));
+    waitFakeGets(fake, kKeptGets + 1U);
+    CHECK_EQ(std::string("0100ff000000bf01\n"), sentTouchSets(fake));
+    sleepMs(50);  // the reader notes the Set right after it was sent
+
+    REQUIRE(fake.inject(0xE5U, 0x01U, 0xC41U, plat::kMostOpError, error, 1U));
+    REQUIRE(fake.inject(0xE5U, 0x01U, 0xC41U, plat::kMostOpError, error, 1U));
+    waitFakeRead(fake);
+    sleepMs(50);
+    for (int i = 0; i < 3; ++i) {
+        knob.setOwned(false);
+        knob.setOwned(true);
+        sleepMs(150);
+    }
+    CHECK_EQ(std::string("0100ff000000bf01\n"), sentTouchSets(fake));
+    knob.stop();
+    CHECK_EQ(1, countLines(log, "the controller refused to report touch, not asked again: op 0xf, "
+                                "1 bytes: 04"));
+
+    // A new connection: one more try.
+    {
+        plat::LockGuard lock(fake.mutex);
+        fake.sent_gets.clear();
+    }
+    REQUIRE(knob.start(fakeKnobConfig(), NULL, NULL));
+    waitFakeGets(fake, kKeptGets);
+    REQUIRE(fake.inject(0xE5U, 0x01U, 0xC43U, plat::kMostOpStatus, kNoTouch, 11U));
+    waitFakeGets(fake, kKeptGets + 1U);
+    knob.stop();
+    CHECK_EQ(std::string("0200ff000000bf01\n"), sentTouchSets(fake));
+    plat::setLogSink(NULL, NULL);
+    g_fake_vmost = NULL;
+}
 #endif  // !_WIN32
 
-// A finger moving on the touch surface: ten lines a second, then the number left out.
+// Issue #54: the gestures of the touch surface, in words and as they came. Nothing goes to the iPhone.
+TEST_CASE(knobLogsTouchGestures) {
+    KnobRecord rec;
+    plat::EvoKnob knob;
+    knob.setZbe3Callback(&KnobRecord::onZbe3, &rec);
+    knob.setHardKeyCallback(&KnobRecord::onHardKey, &rec);
+    knob.attachForTest(plat::kInputForward, &KnobRecord::onCcs, &rec);
+    knob.setOwned(true);
+    knob.setLogKept(true);
+    KnobLog log;
+    plat::setLogSink(&KnobLog::sink, &log);
+    const uint8_t pan[11] = {0x03U, 0x07U, 0xCFU, 0x07U, 0xE3U, 0x02U, 0U, 0U, 0U, 0U, 0x01U};
+    const uint8_t swipe[11] = {0x04U, 0x07U, 0x87U, 0x08U, 0x23U, 0x04U, 0U, 0U, 0U, 0U, 0x02U};
+    const uint8_t none[11] = {0xFFU, 0x0FU, 0xFFU, 0x0FU, 0xFFU, 0x0FU, 0x0FU, 0xFFU, 0xFFU, 0x03U,
+                              0x0FU};
+    const uint8_t odd[11] = {0x2AU, 0x07U, 0xFFU, 0x07U, 0xFFU, 0x03U, 0U, 0U, 0U, 0U, 0U};
+    uint8_t position[13];
+    for (size_t i = 0; i < sizeof(position); ++i) {
+        position[i] = static_cast<uint8_t>(i);
+    }
+    knob.onMessage(msgView(0xE5U, 0x01U, 0xC43U, plat::kMostOpStatus, pan, 11U));
+    knob.onMessage(msgView(0xE5U, 0x01U, 0xC43U, plat::kMostOpStatus, swipe, 11U));
+    knob.onMessage(msgView(0xE5U, 0x01U, 0xC43U, plat::kMostOpStatus, none, 11U));
+    knob.onMessage(msgView(0xE5U, 0x01U, 0xC43U, plat::kMostOpStatus, odd, 11U));
+    knob.onMessage(msgView(0xE5U, 0x01U, 0xC44U, plat::kMostOpStatus, position, 13U));
+    knob.onMessage(msgView(0xE5U, 0x01U, 0xC43U, plat::kMostOpStatus, pan, 10U));  // too short
+    CHECK_EQ(7U, log.lines.size());
+    if (log.lines.size() == 7U) {
+        CHECK_EQ(std::string("the controller has a touch surface: status of E5.01 fkt 0xc43 (#54)"),
+                 log.lines[0]);
+        CHECK_EQ(std::string("touch gesture: pan, state move, dx -48, dy -28, 1 finger; "
+                             "11 bytes: 03 07 cf 07 e3 02 00 00 00 00 01"), log.lines[1]);
+        CHECK_EQ(std::string("touch gesture: swipe, state end, dx -120, dy +36, 2 fingers; "
+                             "11 bytes: 04 07 87 08 23 04 00 00 00 00 02"), log.lines[2]);
+        CHECK_EQ(std::string("touch gesture: none, state none, dx none, dy none, no fingers; "
+                             "11 bytes: ff 0f ff 0f ff 0f 0f ff ff 03 0f"), log.lines[3]);
+        CHECK_EQ(std::string("touch gesture: not known, state not known, dx +0, dy +0, 0 fingers; "
+                             "11 bytes: 2a 07 ff 07 ff 03 00 00 00 00 00"), log.lines[4]);
+        CHECK_EQ(std::string("touch position: 13 bytes: 00 01 02 03 04 05 06 07 08 09 0a 0b 0c"),
+                 log.lines[5]);
+        CHECK_EQ(std::string("controller message not handled: E5.01 fkt 0xc43 op 0xc, "
+                             "10 bytes: 03 07 cf 07 e3 02 00 00 00 00"), log.lines[6]);
+    }
+    // Without "Keep logs" they are what they were before.
+    log.lines.clear();
+    knob.setLogKept(false);
+    knob.onMessage(msgView(0xE5U, 0x01U, 0xC43U, plat::kMostOpStatus, pan, 11U));
+    CHECK_EQ(1U, log.lines.size());
+    CHECK_EQ(std::string("controller message not handled: E5.01 fkt 0xc43 op 0xc, "
+                         "11 bytes: 03 07 cf 07 e3 02 00 00 00 00 01"),
+             log.lines.empty() ? std::string() : log.lines.back());
+    CHECK(rec.ccs.empty());
+    CHECK(rec.zbe3.empty());
+    CHECK(rec.hard_keys.empty());
+    plat::setLogSink(NULL, NULL);
+}
+
+// Six seconds of a moving finger are shown whole; a finger that never stops is not.
+TEST_CASE(knobTouchGestureLogIsLimited) {
+    plat::EvoKnob knob;
+    knob.setClockForTest(&knobLogClock);
+    knob.attachForTest(plat::kInputForward, NULL, NULL);
+    knob.setLogKept(true);
+    KnobLog log;
+    const uint8_t pan[13] = {0x03U, 0x07U, 0xCFU, 0x07U, 0xE3U, 0x02U, 0U, 0U, 0U, 0U, 0x01U, 0U, 0U};
+    g_knob_log_ms = 0xFFFFF000U;  // the clock wraps on the way
+    knob.onMessage(msgView(0xE5U, 0x01U, 0xC42U, plat::kMostOpStatus, pan, 1U));
+    plat::setLogSink(&KnobLog::sink, &log);
+    for (int i = 0; i < 100; ++i) {  // both functions, every 80 ms, for 8 s
+        knob.onMessage(msgView(0xE5U, 0x01U, 0xC43U, plat::kMostOpStatus, pan, 11U));
+        knob.onMessage(msgView(0xE5U, 0x01U, 0xC44U, plat::kMostOpStatus, pan, 13U));
+        g_knob_log_ms += 80U;
+    }
+    CHECK_EQ(151U, log.lines.size());  // and the line about the touch surface
+    g_knob_log_ms += 2000U;
+    knob.pollTurnForTest();
+    knob.pollTurnForTest();
+    CHECK_EQ(152U, log.lines.size());
+    CHECK_EQ(std::string("touch messages: 50 more not shown"),
+             log.lines.empty() ? std::string() : log.lines.back());
+    // The next finger is shown again.
+    knob.onMessage(msgView(0xE5U, 0x01U, 0xC43U, plat::kMostOpStatus, pan, 11U));
+    CHECK_EQ(153U, log.lines.size());
+    plat::setLogSink(NULL, NULL);
+}
+
+// Any other function of the controller: ten lines a second, then the number left out.
 TEST_CASE(knobUnhandledControllerLogIsLimited) {
     plat::EvoKnob knob;
     knob.setClockForTest(&knobLogClock);

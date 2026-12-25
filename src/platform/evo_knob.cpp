@@ -21,15 +21,25 @@ const uint8_t kCcsInstances[] = {0x01U, 0x03U, 0x05U};
 const uint16_t kCcs35upFunctions[] = {0xC46U, 0xC47U, 0xC4FU};
 const uint16_t kOlderCcsFunctions[] = {0xC10U, 0xC20U};
 
-/// A probe for #54, asked for only while the log is kept and only logged. Seen on E5.01 of a 2019
-/// F20 while iDrive's own map was on the screen, never while CarPlay was: 0xC43 (11 bytes, looks like
-/// finger X/Y) and 0xC30 (4 bytes). The others are the neighbours of 0xC43, not seen in a car yet.
-const uint16_t kTouchProbeFunctions[] = {0xC30U, 0xC41U, 0xC42U, 0xC43U, 0xC44U, 0xC45U};
+/// A probe for #54, active only while the log is kept, and only logged. A controller with a touch
+/// surface reports gestures (0xC43) and the finger's position (0xC44) on E5.01, but only while touch
+/// control (0xC41) is switched on; a 2019 F20 did so with iDrive's own map on the screen and never
+/// with CarPlay. The others are their neighbours.
+const uint16_t kTouchControlFkt = 0xC41U;
+const uint16_t kTouchGestureFkt = 0xC43U;
+const uint16_t kTouchPositionFkt = 0xC44U;
+const uint16_t kTouchProbeFunctions[] = {kTouchControlFkt, 0xC42U, kTouchGestureFkt,
+                                         kTouchPositionFkt, 0xC45U};
+const size_t kTouchGestureLen = 11U;
+const size_t kTouchPositionLen = 13U;
+const uint8_t kTouchCounters = 15U;  // the counter of the 0xC41 Set runs from 0 to 14
 
-const uint32_t kLogBurstMs = 1000U;
-const unsigned kControllerLogBurst = 10U;  // enough to see a swipe
+const unsigned kControllerLogBurst = 10U;
 const unsigned kKeyLogBurst = 5U;
 const unsigned kRollerLogBurst = 5U;
+// Both touch functions come every 80 ms while a finger moves, 25 lines a second: six seconds of that.
+const unsigned kTouchLogBurst = 150U;
+const uint32_t kTouchLogWindowMs = 10000U;
 const size_t kLogPayloadMax = 16U;
 const unsigned kKeyNotAvailable = 3U;  // what a key reports at start-up, before it was pressed
 
@@ -74,6 +84,46 @@ struct PayloadText {
         }
         if (m.len > kLogPayloadMax) {
             snprintf(text + at, sizeof(text) - at, " ...");
+        }
+    }
+};
+
+const char* touchGestureName(uint8_t gesture) {
+    switch (gesture) {
+        case 1U: return "tap";
+        case 2U: return "long press";
+        case 3U: return "pan";
+        case 4U: return "swipe";
+        case 5U: return "spread";
+        case 6U: return "pinch";
+        case 7U: return "scroll";
+        case 8U: return "double tap";
+        case 9U: return "rotate";
+        case 0xFFU: return "none";
+        default: return "not known";
+    }
+}
+
+const char* touchStateName(uint8_t state) {
+    switch (state) {
+        case 1U: return "start";
+        case 2U: return "move";
+        case 4U: return "end";
+        case 0xFU: return "none";
+        default: return "not known";
+    }
+}
+
+/// A distance from where the finger was put down: "+36", or "none".
+struct TouchDistanceText {
+    char text[12];
+
+    explicit TouchDistanceText(const uint8_t* be) {
+        const int raw = (be[0] << 8) | be[1];
+        if (raw == 0x0FFF) {
+            snprintf(text, sizeof(text), "none");
+        } else {
+            snprintf(text, sizeof(text), "%+d", raw - 0x7FF);
         }
     }
 };
@@ -231,12 +281,18 @@ EvoKnob::EvoKnob()
       owned_(false),
       phone_to_idrive_(false),
       log_kept_(false),
+      touch_reports_due_(false),
       started_(false),
       connected_(false),
       n_registered_(0),
       n_vol_registered_(0),
       level_registered_(false),
       touch_asked_(false),
+      touch_surface_(false),
+      touch_reports_asked_(false),
+      touch_reports_refused_(false),
+      touch_counter_(1U),
+      screen_logged_(false),
       other_protocol_logged_(false),
       tel_down_(false),
       tel_forwarded_(false),
@@ -255,7 +311,8 @@ EvoKnob::EvoKnob()
       clock_(&monoMs32),
       controller_log_("controller messages not handled", kControllerLogBurst),
       key_log_("keys not known", kKeyLogBurst),
-      roller_log_("wheel roller lines", kRollerLogBurst) {
+      roller_log_("wheel roller lines", kRollerLogBurst),
+      touch_log_("touch messages", kTouchLogBurst, kTouchLogWindowMs) {
     memset(registered_, 0, sizeof(registered_));
     memset(vol_registered_, 0, sizeof(vol_registered_));
     memset(push_prev_, 0, sizeof(push_prev_));
@@ -352,6 +409,9 @@ void EvoKnob::setPeer(VmostPeer* peer) {
 
 void EvoKnob::setOwned(bool owned) {
     detail::EvoStateLock lock(state_sync_);
+    if (owned != owned_) {
+        touch_reports_due_ = owned;
+    }
     owned_ = owned;
 }
 
@@ -519,10 +579,10 @@ void EvoKnob::noteDropped(const char* name, int delta, bool phone_key, const cha
     }
 }
 
-/// Says how many lines were left out once the burst is a second old, or right `now`.
+/// Says how many lines were left out once the burst's window is over, or right `now`.
 void EvoKnob::closeLogBurst(LogBurst& burst, bool now) {
     if (!burst.open ||
-        (!now && static_cast<uint32_t>(clock_() - burst.since_ms) < kLogBurstMs)) {
+        (!now && static_cast<uint32_t>(clock_() - burst.since_ms) < burst.window_ms)) {
         return;
     }
     if (burst.skipped > 0U) {
@@ -537,6 +597,7 @@ void EvoKnob::closeLogBursts(bool now) {
     closeLogBurst(controller_log_, now);
     closeLogBurst(key_log_, now);
     closeLogBurst(roller_log_, now);
+    closeLogBurst(touch_log_, now);
 }
 
 bool EvoKnob::mayLog(LogBurst& burst) {
@@ -553,7 +614,59 @@ bool EvoKnob::mayLog(LogBurst& burst) {
     return true;
 }
 
-/// For the log only: a function of the controller that is not decoded, such as a touch surface (#54).
+/// The touch probe (#54): notes that the controller has a touch surface and what it says to the Set
+/// of askTouchReports(), and logs the gestures while the log is kept. True: the message is logged.
+bool EvoKnob::readTouchSurface(const VmostMsgView& m) {
+    if (m.inst != CcsDecoder::kCcsInstance) {
+        return false;
+    }
+    if (m.fkt == kTouchControlFkt && (m.op == kMostOpError || m.op == kMostOpErrorAck) &&
+        touch_reports_asked_ && !touch_reports_refused_) {
+        touch_reports_refused_ = true;
+        const PayloadText payload(m);
+        CARPLAY_LOG_INFO("knob", "the controller refused to report touch, not asked again: op 0x%x, %s",
+                         static_cast<unsigned>(m.op), payload.text);
+        return true;
+    }
+    const bool gesture = m.fkt == kTouchGestureFkt && m.len >= kTouchGestureLen;
+    const bool position = m.fkt == kTouchPositionFkt && m.len >= kTouchPositionLen;
+    if (m.op != kMostOpStatus || m.data == NULL || (!gesture && !position)) {
+        return false;
+    }
+    {
+        detail::EvoStateLock lock(state_sync_);
+        if (!log_kept_) {
+            return false;
+        }
+    }
+    if (!touch_surface_) {
+        touch_surface_ = true;
+        CARPLAY_LOG_INFO("knob", "the controller has a touch surface: status of E5.%02x fkt 0x%03x (#54)",
+                         m.inst, m.fkt);
+    }
+    if (!mayLog(touch_log_)) {
+        return true;
+    }
+    const PayloadText payload(m);
+    if (position) {
+        CARPLAY_LOG_INFO("knob", "touch position: %s", payload.text);
+        return true;
+    }
+    const uint8_t* d = m.data;
+    char fingers[24];
+    if (d[10] == 0x0FU || d[10] == 0xFFU) {
+        snprintf(fingers, sizeof(fingers), "no fingers");
+    } else {
+        snprintf(fingers, sizeof(fingers), "%u finger%s", static_cast<unsigned>(d[10]),
+                 d[10] == 1U ? "" : "s");
+    }
+    CARPLAY_LOG_INFO("knob", "touch gesture: %s, state %s, dx %s, dy %s, %s; %s",
+                     touchGestureName(d[0]), touchStateName(d[5]), TouchDistanceText(d + 1).text,
+                     TouchDistanceText(d + 3).text, fingers, payload.text);
+    return true;
+}
+
+/// For the log only: a function of the controller that is not decoded.
 void EvoKnob::logUnhandledController(const VmostMsgView& m) {
     if (CcsProtocol::of(m.inst, m.fkt) != CcsProtocol::kUnknown || !mayLog(controller_log_)) {
         return;
@@ -950,7 +1063,9 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
         return;
     }
     ++e5_messages_;
-    logUnhandledController(m);
+    if (!readTouchSurface(m)) {
+        logUnhandledController(m);
+    }
 
     if (m.op == kMostOpStatus) {
         const bool chosen = (protocol_.kind() != CcsProtocol::kUnknown);
@@ -1265,7 +1380,7 @@ void EvoKnob::readOlderProtocol() {
 }
 
 /// Opens vmostd's filter for the touch functions (#54), once per connection and only while the log is
-/// kept. The answers are not decoded: logUnhandledController() shows them.
+/// kept. readTouchSurface() and logUnhandledController() show the answers.
 void EvoKnob::askTouchFunctions() {
     if (touch_asked_) {
         return;
@@ -1298,6 +1413,53 @@ void EvoKnob::askTouchFunctions() {
     }
 }
 
+/// An experiment for #54: tells a controller with a touch surface to report it, once each time CarPlay
+/// takes the screen, only while the log is kept. It is the message iDrive sends when one of its own
+/// screens wants touch. Without an answer to the Get of 0xC43 or 0xC44 nothing is sent, so a controller
+/// without a touch surface never gets it.
+///
+/// It is never switched off from here: iDrive remembers its own last setting and does not send the
+/// same one again, so an "off" from carplayd could leave iDrive's map without touch until iDrive
+/// changes the mode. Left on, nothing happens: iDrive ignores the gestures while its own mode is off.
+void EvoKnob::askTouchReports() {
+    bool on_screen = false;
+    bool screen_changed = false;
+    bool ask = false;
+    {
+        detail::EvoStateLock lock(state_sync_);
+        if (!log_kept_) {
+            return;
+        }
+        on_screen = owned_;
+        screen_changed = on_screen != screen_logged_;
+        if (touch_reports_due_ && mode_ == kInputForward && touch_surface_ &&
+            !touch_reports_refused_) {
+            touch_reports_due_ = false;
+            ask = true;
+        }
+    }
+    if (screen_changed) {
+        screen_logged_ = on_screen;
+        CARPLAY_LOG_INFO("knob", "CarPlay %s the screen", on_screen ? "has" : "left");
+    }
+    if (!ask) {
+        return;
+    }
+    // Counter, character mode, character set, gesture mask (32 bit, big-endian), position on.
+    const uint8_t on[8] = {touch_counter_, 0x00U, 0xFFU, 0x00U, 0x00U, 0x00U, 0xBFU, 0x01U};
+    touch_counter_ = static_cast<uint8_t>((touch_counter_ + 1U) % kTouchCounters);
+    VmostMsgOut m;
+    buildVmostSet(m, kControllerFblock, CcsDecoder::kCcsInstance, kTouchControlFkt, on, sizeof(on));
+    if (vmost_.send(&m) != 0) {
+        CARPLAY_LOG_INFO("knob", "could not ask the controller to report touch (#54)");
+        return;
+    }
+    touch_reports_asked_ = true;
+    CARPLAY_LOG_INFO("knob",
+                     "asked the controller to report touch (counter %u; Keep logs is on, #54)",
+                     static_cast<unsigned>(on[0]));
+}
+
 void EvoKnob::run() {
     if (vmost_.connect(&EvoKnob::vmostCallback, this, 0) != 0) {
         CARPLAY_LOG_WARN("knob", "vmostd refused connection");
@@ -1305,6 +1467,9 @@ void EvoKnob::run() {
     }
     connected_ = true;
     touch_asked_ = false;
+    touch_surface_ = false;
+    touch_reports_asked_ = false;
+    touch_reports_refused_ = false;
 
     n_registered_ = 0;
     for (size_t i = 0; i < sizeof(kCcsInstances); ++i) {
@@ -1501,6 +1666,7 @@ void EvoKnob::run() {
                 readOlderProtocol();
             }
             askTouchFunctions();
+            askTouchReports();
             if (peer_ != NULL) {
                 peer_->tick(now_ms, peer_port);
             }

@@ -29,7 +29,6 @@ const uint8_t kDiagFblock = 0xFDU;
 const uint8_t kDiagInstance = 0x04U;
 const uint8_t kDiagReplyInstance = 0x41U;
 const uint16_t kDiagFunction = 0xC00U;
-const uint32_t kMostOpSet = 0x0U;
 
 const uint8_t kTester = 0xF4U;
 const uint8_t kUnit = 0x63U;

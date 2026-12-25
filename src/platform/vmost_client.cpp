@@ -130,6 +130,16 @@ void buildVmostGet(VmostMsgOut& m,
     m.channel = 0U;
 }
 
+void buildVmostSet(VmostMsgOut& m,
+                   uint8_t fblock,
+                   uint8_t inst,
+                   uint16_t fkt,
+                   const uint8_t* data,
+                   uint16_t len) {
+    buildVmostGet(m, fblock, inst, fkt, data, len);
+    m.op = kMostOpSet;
+}
+
 void buildVmostStartResultAck(VmostMsgOut& m,
                               uint8_t fblock,
                               uint8_t inst,
