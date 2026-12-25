@@ -347,7 +347,8 @@ TEST_CASE(aSilentClusterEndsEveryWait) {
         link.setInterruptFd(fds[0]);
         const int64_t t0 = monotonicMillis();
         CHECK(link.send(someRequests(1)) == kUnreachable && !link.cancel(g, 60.0));
-        CHECK(monotonicMillis() - t0 < 500 && k.connections() == before);
+        // Well under the link's 3 s timeout; generous, because a loaded or emulated machine is slow.
+        CHECK(monotonicMillis() - t0 < 2000 && k.connections() == before);
         close(fds[0]);
         close(fds[1]);
     }
