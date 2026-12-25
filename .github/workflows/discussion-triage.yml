@@ -33,7 +33,7 @@ jobs:
             }
 
             const body =
-              `Please read the [README](https://github.com/oguzkarcan/EntryNav2-CarPlay#readme) before asking here.\n\n` +
+              `Please read [Is my car supported?](https://github.com/oguzkarcan/EntryNav2-CarPlay/blob/main/docs/COMPATIBILITY.md) and the [README](https://github.com/oguzkarcan/EntryNav2-CarPlay#readme) before asking here.\n\n` +
               `Everything needed to check whether your head unit is compatible (including the read-only \`carplayd --compat\` check and the difference between units with and without Wi-Fi) is already documented there. ` +
               `Please run \`carplayd --compat\` on your unit instead of asking for manual confirmation.\n\n` +
               `*(Automated response — closing this discussion.)*`;

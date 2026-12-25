@@ -3,7 +3,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        **Please read the [README](https://github.com/oguzkarcan/EntryNav2-CarPlay#readme) before posting.**
+        **Please read [Is my car supported?](https://github.com/oguzkarcan/EntryNav2-CarPlay/blob/main/docs/COMPATIBILITY.md) and the [README](https://github.com/oguzkarcan/EntryNav2-CarPlay#readme) before posting.**
         - **Compatibility questions without `carplayd --compat` output are closed automatically.** Run the read-only `carplayd --compat` check from the README on your head unit and paste the full output below.
         - **SSH unlock** instructions or tools are not provided here.
   - type: textarea
