@@ -77,6 +77,17 @@ size_t ntbPaddedLength(size_t len, size_t max_ntb);
 /// `ffs_do_descs` matching (requiring a single unique match).
 bool patchGffsModuleBuffer(std::vector<uint8_t>& bytes, std::string& error_out);
 
+/// For the log when g_ffs cannot be unloaded (issue #72). Linux only; they only read.
+/// Use count of a module in the text of /proc/modules, or "not loaded".
+std::string moduleUseCount(const std::string& proc_modules, const std::string& name);
+/// errno values of repeated calls (0 = success) as "ok x1, Invalid argument x29".
+std::string summarizeErrnos(const std::vector<int>& results);
+/// One line each: use count, modules using it and controller state; the FunctionFS mounts of the
+/// own and of every other mount namespace; the processes with a file or directory of it open.
+/// `proc` and `sys` are "/proc" and "/sys" except in tests.
+std::vector<std::string> describeGffsUse(const std::string& proc, const std::string& sys,
+                                         const std::string& ffs_dir);
+
 }  // namespace role_swap
 
 /// `carplayd --role-swap-helper CTL IAP NCM DATA_DIR [FFS_DIR]`. FFS_DIR: FunctionFS already

@@ -215,6 +215,182 @@ bool patchGffsModuleBuffer(std::vector<uint8_t>& b, std::string& error_out) {
 
 namespace carplay {
 namespace platform {
+namespace role_swap {
+
+// ---- why g_ffs cannot be unloaded (read-only) ---------------------------------------------------
+
+namespace {
+
+const size_t kMaxUseLines = 8U;  // each of: mount namespaces, open files
+
+std::string readProcFile(const std::string& path) {
+    std::string out;
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    char b[4096];
+    ssize_t n = 0;
+    while (fd >= 0 && out.size() < 256U * 1024U && (n = read(fd, b, sizeof(b))) > 0) {
+        out.append(b, static_cast<size_t>(n));
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    return out;
+}
+
+std::string firstLine(const std::string& text) { return text.substr(0U, text.find('\n')); }
+
+std::string linkTarget(const std::string& path) {
+    char b[512];
+    const ssize_t n = readlink(path.c_str(), b, sizeof(b));
+    return n > 0 ? std::string(b, static_cast<size_t>(n)) : std::string();
+}
+
+std::vector<std::string> entryNames(const std::string& dir) {
+    std::vector<std::string> out;
+    DIR* d = opendir(dir.c_str());
+    if (d == NULL) {
+        return out;
+    }
+    for (struct dirent* e = readdir(d); e != NULL; e = readdir(d)) {
+        if (e->d_name[0] != '.') {
+            out.push_back(e->d_name);
+        }
+    }
+    closedir(d);
+    return out;
+}
+
+bool isUnder(const std::string& path, const std::string& dir) {
+    return path.compare(0U, dir.size(), dir) == 0 &&
+           (path.size() == dir.size() || path[dir.size()] == '/' || path[dir.size()] == ' ');
+}
+
+/// Also "/ep0" and the like: what the kernel shows for a file on a mount that was detached.
+bool isFfsPath(const std::string& path, const std::string& ffs_dir) {
+    if (isUnder(path, ffs_dir)) {
+        return true;
+    }
+    const size_t slash = path.rfind('/');
+    return slash != std::string::npos && path.compare(slash, 3U, "/ep") == 0 &&
+           path.size() > slash + 3U && path[slash + 3U] >= '0' && path[slash + 3U] <= '9';
+}
+
+/// FunctionFS mounts, and anything mounted below ffs_dir, of one /proc/<pid>/mountinfo.
+std::string ffsMounts(const std::string& mountinfo, const std::string& ffs_dir) {
+    std::string out;
+    for (size_t pos = 0U; pos < mountinfo.size();) {
+        size_t end = mountinfo.find('\n', pos);
+        end = end == std::string::npos ? mountinfo.size() : end;
+        const std::string line = mountinfo.substr(pos, end - pos);
+        pos = end + 1U;
+        char dev[24], dir[256], type[32];
+        const size_t sep = line.find(" - ");
+        if (sep == std::string::npos ||
+            sscanf(line.c_str(), "%*s %*s %23s %*s %255s", dev, dir) != 2 ||
+            sscanf(line.c_str() + sep, " - %31s", type) != 1 ||
+            (strcmp(type, "functionfs") != 0 && !isUnder(dir, ffs_dir))) {
+            continue;
+        }
+        out += std::string(out.empty() ? "" : ", ") + type + " " + dev + " on " + dir;
+    }
+    return out.empty() ? std::string("no functionfs") : out;
+}
+
+}  // namespace
+
+std::string moduleUseCount(const std::string& proc_modules, const std::string& name) {
+    const std::string text = "\n" + proc_modules;
+    const size_t at = text.find("\n" + name + " ");
+    char count[16];
+    if (at == std::string::npos ||
+        sscanf(text.c_str() + at + 1U, "%*s %*s %15s", count) != 1) {
+        return "not loaded";
+    }
+    return count;
+}
+
+std::string summarizeErrnos(const std::vector<int>& results) {
+    std::string out;
+    unsigned runs = 0U;
+    for (size_t i = 0U; i < results.size();) {
+        size_t end = i;
+        while (end < results.size() && results[end] == results[i]) {
+            ++end;
+        }
+        if (++runs > 6U) {
+            return out + ", ...";
+        }
+        char times[16];
+        snprintf(times, sizeof(times), " x%u", static_cast<unsigned>(end - i));
+        out += std::string(out.empty() ? "" : ", ") +
+               (results[i] == 0 ? "ok" : strerror(results[i])) + times;
+        i = end;
+    }
+    return out;
+}
+
+std::vector<std::string> describeGffsUse(const std::string& proc, const std::string& sys,
+                                         const std::string& ffs_dir) {
+    std::vector<std::string> out;
+    std::string holders;
+    const std::vector<std::string> mods = entryNames(sys + "/module/g_ffs/holders");
+    for (size_t i = 0U; i < mods.size(); ++i) {
+        holders += " " + mods[i];
+    }
+    const std::string udc = firstLine(readProcFile(sys + "/class/udc/48890000.usb/state"));
+    out.push_back("g_ffs use count " + moduleUseCount(readProcFile(proc + "/modules"), "g_ffs") +
+                  ", modules using it:" + (holders.empty() ? " none" : holders) +
+                  ", USB device controller: " + (udc.empty() ? "unknown" : udc));
+
+    // The module stays in use while its FunctionFS is mounted in any mount namespace.
+    const std::string own_ns = linkTarget(proc + "/self/ns/mnt");
+    out.push_back("own mount namespace " + own_ns + ": " +
+                  ffsMounts(readProcFile(proc + "/self/mountinfo"), ffs_dir));
+    std::vector<std::string> seen(1U, own_ns);
+    std::vector<std::string> files;
+    size_t other_ns = 0U;
+    const std::vector<std::string> pids = entryNames(proc);
+    for (size_t i = 0U; i < pids.size(); ++i) {
+        if (pids[i][0] < '0' || pids[i][0] > '9') {
+            continue;
+        }
+        const std::string base = proc + "/" + pids[i];
+        const std::string who = "pid " + pids[i] + " " + firstLine(readProcFile(base + "/comm"));
+        const std::string ns = linkTarget(base + "/ns/mnt");
+        bool known = ns.empty();
+        for (size_t k = 0U; k < seen.size() && !known; ++k) {
+            known = seen[k] == ns;
+        }
+        if (!known) {
+            seen.push_back(ns);
+            const std::string mounts = ffsMounts(readProcFile(base + "/mountinfo"), ffs_dir);
+            if (mounts != "no functionfs" && ++other_ns <= kMaxUseLines) {
+                out.push_back("other mount namespace " + ns + " (" + who + "): " + mounts);
+            }
+        }
+        std::vector<std::string> links = entryNames(base + "/fd");
+        for (size_t k = 0U; k < links.size(); ++k) {
+            links[k] = "fd/" + links[k];
+        }
+        links.push_back("cwd");
+        links.push_back("root");
+        for (size_t k = 0U; k < links.size(); ++k) {
+            const std::string target = linkTarget(base + "/" + links[k]);
+            if (isFfsPath(target, ffs_dir)) {
+                files.push_back(who + ": " + links[k] + " -> " + target);
+            }
+        }
+    }
+    if (files.empty()) {
+        out.push_back("no process has a file or directory of " + ffs_dir + " open");
+    }
+    for (size_t i = 0U; i < files.size() && i < kMaxUseLines; ++i) {
+        out.push_back(files[i]);
+    }
+    return out;
+}
+
+}  // namespace role_swap
 
 using namespace role_swap;
 
@@ -419,14 +595,26 @@ bool runModprobeGffs() {
 // The car's udev rules mount/unmount /dev/ffs-carlife on module add/remove; unmount first because a
 // mount holds a module reference.
 bool removeModule() {
+    const std::string before = moduleUseCount(readProcFile("/proc/modules"), "g_ffs");
+    std::vector<int> umounts;
+    int err = 0;
     for (int i = 0; i < 30; ++i) {
-        umount(kStockFfsDir);
+        umounts.push_back(umount(kStockFfsDir) == 0 ? 0 : errno);
         if (syscall(__NR_delete_module, "g_ffs", O_NONBLOCK) == 0 || errno == ENOENT) {
+            note("g_ffs unloaded (use count before: %s; umount: %s)", before.c_str(),
+                 summarizeErrnos(umounts).c_str());
             return true;
         }
+        err = errno;
         sleepMs(100);
     }
-    note("cannot unload g_ffs: %s", strerror(errno));
+    note("cannot unload g_ffs: %s", strerror(err));
+    note("umount %s: %s; g_ffs use count before: %s", kStockFfsDir,
+         summarizeErrnos(umounts).c_str(), before.c_str());
+    const std::vector<std::string> use = describeGffsUse("/proc", "/sys", kStockFfsDir);
+    for (size_t i = 0; i < use.size(); ++i) {
+        note("%s", use[i].c_str());
+    }
     return false;
 }
 
