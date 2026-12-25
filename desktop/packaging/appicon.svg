@@ -1,18 +1,37 @@
-<!-- Source of appicon.png and windows/icon.ico. After a change, in this folder:
-       rsvg-convert -w 512 -h 512 appicon.svg -o appicon.png
-     then delete windows/icon.ico, run "wails build -platform windows/amd64 -s -m -skipbindings"
-     in desktop/ and commit the new windows/icon.ico. -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#23415f"/>
-      <stop offset="1" stop-color="#101e30"/>
+      <stop offset="0%" stop-color="#272e37"/>
+      <stop offset="100%" stop-color="#0c0f14"/>
     </linearGradient>
+    <linearGradient id="chrome" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f5f8fc"/>
+      <stop offset="100%" stop-color="#667080"/>
+    </linearGradient>
+    <linearGradient id="bezel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#303740"/>
+      <stop offset="100%" stop-color="#090a0d"/>
+    </linearGradient>
+    <linearGradient id="blue" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#2d8bf5"/>
+      <stop offset="100%" stop-color="#0b55c3"/>
+    </linearGradient>
+    <linearGradient id="white" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#fdfeff"/>
+      <stop offset="100%" stop-color="#e0e6ec"/>
+    </linearGradient>
+    <clipPath id="quad"><circle cx="512" cy="512" r="198"/></clipPath>
   </defs>
-  <rect x="32" y="32" width="448" height="448" rx="100" fill="url(#bg)"/>
-  <!-- wide car screen with its stand -->
-  <rect x="80" y="220" width="352" height="160" rx="26" fill="#0a121d" stroke="#dfe9f3" stroke-width="16"/>
-  <path d="M212 384h88l16 40H196z" fill="#dfe9f3"/>
-  <!-- arrow going down into the screen -->
-  <path d="M232 92h48v140h52l-76 88-76-88h52z" fill="#37d39a"/>
+  <rect x="90" y="90" width="844" height="844" rx="190" fill="url(#bg)" stroke="#ffffff" stroke-opacity="0.14" stroke-width="4"/>
+  <circle cx="512" cy="512" r="316" fill="url(#chrome)"/>
+  <circle cx="512" cy="512" r="293" fill="url(#bezel)"/>
+  <circle cx="512" cy="512" r="212" fill="url(#chrome)"/>
+  <g clip-path="url(#quad)">
+    <rect x="314" y="314" width="198" height="198" fill="url(#blue)"/>
+    <rect x="512" y="314" width="198" height="198" fill="url(#white)"/>
+    <rect x="314" y="512" width="198" height="198" fill="url(#white)"/>
+    <rect x="512" y="512" width="198" height="198" fill="url(#blue)"/>
+    <rect x="506" y="314" width="12" height="396" fill="url(#chrome)"/>
+    <rect x="314" y="506" width="396" height="12" fill="url(#chrome)"/>
+  </g>
 </svg>
