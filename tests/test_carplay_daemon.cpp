@@ -2406,6 +2406,7 @@ struct DaemonMockHal {
     int vmost_fds[2];
     plat::VmostCallback vmost_cb;
     void* vmost_user;
+    std::string vehicle_calls;  // what went to the car's fblock 0x05
 
     DaemonMockHal()
         : xsv_opened(false),
@@ -2575,16 +2576,56 @@ int mockVmostConnect(plat::VmostCallback cb, void* user, int) {
     g_hal->vmost_user = user;
     return 0;
 }
-int mockVmostReg(uint8_t, uint8_t) { return 0; }
+int mockVmostReg(uint8_t fblock, uint8_t) {
+    if (g_hal && fblock == 0x05U) {
+        plat::LockGuard lock(g_hal->mu);
+        g_hal->vehicle_calls += "reg ";
+    }
+    return 0;
+}
 int mockVmostDereg(uint8_t, uint8_t) { return 0; }
 int mockVmostFd(int* fd) {
     if (!g_hal || !fd) return -1;
     *fd = g_hal->vmost_fds[0];
     return (*fd >= 0) ? 0 : -1;
 }
-int mockVmostProc() { return 0; }
+/// One message of the car's gear, as DaemonMockHal's pipe carries it.
+struct GearWire {
+    uint16_t fkt;
+    uint8_t value;
+};
+int mockVmostProc() {
+#ifndef _WIN32
+    GearWire w;
+    if (!g_hal || read(g_hal->vmost_fds[0], &w, sizeof(w)) != static_cast<ssize_t>(sizeof(w))) {
+        return -1;
+    }
+    plat::VmostCallback cb = NULL;
+    void* user = NULL;
+    {
+        plat::LockGuard lock(g_hal->mu);
+        cb = g_hal->vmost_cb;
+        user = g_hal->vmost_user;
+    }
+    plat::VmostMsgOut m;  // same layout as a received message
+    plat::buildVmostGet(m, 0x05U, 0x00U, w.fkt, &w.value, 1U);
+    m.op = plat::kMostOpStatus;
+    cb(&m, user);
+#endif
+    return 0;
+}
 int mockVmostDisc() { return 0; }
-int mockVmostSend(void*) { return 0; }
+int mockVmostSend(void* msg) {
+    const plat::VmostMsgOut* m = static_cast<const plat::VmostMsgOut*>(msg);
+    if (g_hal && m->fblock == 0x05U) {
+        char one[32];
+        snprintf(one, sizeof(one), "%03x.op%u ", static_cast<unsigned>(m->fkt),
+                 static_cast<unsigned>(m->op));
+        plat::LockGuard lock(g_hal->mu);
+        g_hal->vehicle_calls += one;
+    }
+    return 0;
+}
 
 // ---- Simulated iPhone Helpers ----
 
@@ -2860,6 +2901,44 @@ private:
     std::vector<std::pair<bool, uint16_t> > calls_;
 };
 
+#ifndef _WIN32
+/// The car reports its gear; carplayd's vMOST thread reads it.
+void carGear(DaemonMockHal& hal, uint16_t fkt, uint8_t value) {
+    GearWire w;
+    memset(&w, 0, sizeof(w));
+    w.fkt = fkt;
+    w.value = value;
+    CHECK(write(hal.vmost_fds[1], &w, sizeof(w)) == static_cast<ssize_t>(sizeof(w)));
+}
+
+std::string vehicleCalls(DaemonMockHal& hal) {
+    plat::LockGuard lock(hal.mu);
+    return hal.vehicle_calls;
+}
+
+void pumpFor(plat::CarPlayDaemon& daemon, SimPhone& phone, int ms) {
+    const int64_t dl = plat::monotonicMillis() + ms;
+    while (plat::monotonicMillis() < dl) {
+        daemon.reactor().runOnce(10);
+        phone.pumpEventChannel();
+    }
+}
+
+/// Until the picture is there and has the input, or neither.
+bool pumpUntilShown(plat::CarPlayDaemon& daemon, SimPhone& phone, bool shown) {
+    const int64_t dl = plat::monotonicMillis() + 3000;
+    while (plat::monotonicMillis() < dl) {
+        if (daemon.isPictureShown() == shown && daemon.inputBridge()->owned() == shown &&
+            daemon.isReverseGear() == !shown) {
+            return true;
+        }
+        daemon.reactor().runOnce(10);
+        phone.pumpEventChannel();
+    }
+    return false;
+}
+#endif
+
 TEST_CASE(testCarPlayDaemonEndToEndIntegration) {
 #ifdef _WIN32
     return;
@@ -2960,6 +3039,7 @@ TEST_CASE(testCarPlayDaemonEndToEndIntegration) {
     cfg.test_touch_udp_port = 0U;
     cfg.tick_interval_ms = 50;
     cfg.server_config.ntp_request_interval_ms = 0;
+    cfg.camera_hold_ms = 400;
 
     cfg.video_config.ilm_ctl_path = ilm_script;
     cfg.video_config.compositor_conf_path = comp_conf;
@@ -3312,6 +3392,34 @@ TEST_CASE(testCarPlayDaemonEndToEndIntegration) {
     CHECK(daemon.isNightMode());
     CHECK(phone.event_commands.size() > cmds_before_dn);
 
+    // Issue #58: the car is asked for its gear only while the log is kept.
+    pumpFor(daemon, phone, 300);
+    CHECK_EQ(std::string(), vehicleCalls(hal));
+    const std::string asked = "reg 228.op1 22c.op1 ";
+    const int64_t ask_dl = plat::monotonicMillis() + 3000;
+    while (plat::monotonicMillis() < ask_dl && vehicleCalls(hal) != asked) {
+        daemon.inputBridge()->setKeyLog(true);  // the 5 s log check turns it off: no kept log here
+        pumpFor(daemon, phone, 20);
+    }
+    CHECK_EQ(asked, vehicleCalls(hal));
+    // No plugin has sent a gear, the car itself reports reverse. Either function does.
+    static const uint16_t kGearFkts[2] = {0x22CU, 0x228U};
+    for (int i = 0; i < 2; ++i) {
+        carGear(hal, kGearFkts[i], 2U);
+        CHECK(pumpUntilShown(daemon, phone, false));
+        CHECK_EQ(0, plat::readServiceStateFile(state_file.c_str(), ctrl_name).overlay);
+        carGear(hal, kGearFkts[1 - i], 1U);  // the other one disagrees
+        daemon.inputBridge()->setKeyLog(false);  // must not leave CarPlay hidden
+        pumpFor(daemon, phone, 600);
+        CHECK(!daemon.isPictureShown());
+        // Reverse is left: BMW still shows the camera for a moment.
+        const int64_t left_ms = plat::monotonicMillis();
+        carGear(hal, kGearFkts[i], 1U);
+        CHECK(pumpUntilShown(daemon, phone, true));
+        CHECK(plat::monotonicMillis() - left_ms >= 400);
+        CHECK_EQ(1, plat::readServiceStateFile(state_file.c_str(), ctrl_name).overlay);
+    }
+
     // Send "gear 2" (reverse camera) -> surface hides immediately & touch is released
     CHECK(plat::sendControl(ctrl_name, "gear 2"));
     const int64_t gear_dl = plat::monotonicMillis() + 2000;
@@ -3341,6 +3449,25 @@ TEST_CASE(testCarPlayDaemonEndToEndIntegration) {
     CHECK(!daemon.isReverseGear());
     CHECK(daemon.isPictureShown());
     CHECK(daemon.inputBridge()->owned());
+
+    // Both sources: reverse wins, whichever says it.
+    CHECK(plat::sendControl(ctrl_name, "gear 2"));
+    CHECK(pumpUntilShown(daemon, phone, false));
+    carGear(hal, 0x22CU, 2U);
+    carGear(hal, 0x22CU, 1U);
+    pumpFor(daemon, phone, 600);
+    CHECK(!daemon.isPictureShown());  // the car says no, the plugin yes
+    CHECK_EQ(0, plat::readServiceStateFile(state_file.c_str(), ctrl_name).overlay);
+    carGear(hal, 0x22CU, 2U);
+    pumpFor(daemon, phone, 100);
+    CHECK(plat::sendControl(ctrl_name, "gear 0"));
+    pumpFor(daemon, phone, 600);
+    CHECK(!daemon.isPictureShown());  // the plugin says no, the car yes
+    CHECK(!daemon.inputBridge()->owned());
+    // The plugin reads there what follows from its own gear, or it would open a menu.
+    CHECK_EQ(1, plat::readServiceStateFile(state_file.c_str(), ctrl_name).overlay);
+    carGear(hal, 0x22CU, 1U);
+    CHECK(pumpUntilShown(daemon, phone, true));
 
     // Press BACK key -> writes appkey file while staying on screen
     daemon.inputBridge()->handleHardKey(plat::kCcsKeyBack, true, "BACK");
@@ -4369,6 +4496,53 @@ plat::CarPlayDaemonConfig quietDaemonConfig(const std::string& dir) {
 }
 
 }  // namespace
+
+// Issue #58: every order of up to six events, against the rule written out once more.
+TEST_CASE(reverseGearHidesWhileEitherSourceSaysReverse) {
+    enum { kPlugin2, kPlugin0, kCar2, kCar0, kShortWait, kLongWait, kEvents };
+    const int64_t hold = plat::ReverseGear::kCameraHoldMs;
+    unsigned wrong = 0U;
+    unsigned total = 1U;
+    for (int length = 0; length <= 6; ++length, total *= kEvents) {
+        for (unsigned code = 0; code < total; ++code) {
+            plat::ReverseGear gear;
+            int64_t now = 1000;
+            bool plugin_seen = false;
+            bool plugin = false;
+            bool car = false;
+            bool car_seen = false;
+            int64_t left_at = -1;  // the car left reverse without the plugin
+            unsigned rest = code;
+            for (int i = 0; i < length; ++i, rest /= kEvents) {
+                switch (rest % kEvents) {
+                    case kPlugin2: gear.plugin(true); plugin = plugin_seen = true; break;
+                    case kPlugin0: gear.plugin(false); plugin = false; plugin_seen = true; break;
+                    case kCar2: gear.car(true, now); car = car_seen = true; break;
+                    case kCar0:
+                        gear.car(false, now);
+                        if (car && !plugin_seen) {
+                            left_at = now;
+                        }
+                        car = false;
+                        car_seen = true;
+                        break;
+                    case kShortWait: now += hold - 1; break;
+                    default: now += hold; break;
+                }
+                const bool waits = left_at >= 0 && now - left_at < hold;
+                const bool aside = gear.aside(now);
+                wrong += aside != (plugin || car || waits) ? 1U : 0U;
+                wrong += plugin && !aside ? 1U : 0U;              // never shown where it was hidden before
+                wrong += !car_seen && aside != plugin ? 1U : 0U;  // the car never answers: as before
+                wrong += gear.asideForStateFile(now) != (plugin_seen ? plugin : aside) ? 1U : 0U;
+            }
+        }
+    }
+    CHECK_EQ(0U, wrong);
+    // The car's gear has its own command, and nobody can send it over the control channel.
+    plat::ControlCommand cmd;
+    CHECK(!plat::parseControlCommand("cargear 0", 9, cmd));
+}
 
 TEST_CASE(daemonBoundsTheRamLogOnlyWhenStderrIsThatFile) {
     const std::string dir = makeTempDir("daemon_ram_log");

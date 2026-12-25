@@ -25,6 +25,9 @@ namespace {
 /// How long the phone may take to open its screen stream again before CarPlay counts as gone.
 const int64_t kStreamRestartMs = 4000;
 
+/// The gear as the car reports it, in the command queue: 1 is reverse.
+const char kCarGearVerb[] = "cargear";
+
 bool isHexDigit(char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
@@ -236,6 +239,7 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       focus_(true),
       await_show_(false),
       asking_(false),
+      gear_sources_(config.camera_hold_ms),
       reverse_gear_(false),
       pdc_active_(false),
       in_call_(false),
@@ -569,6 +573,7 @@ bool CarPlayDaemon::start() {
             kombi_eth_.attachMost(&kombi_hud_);
             kombi_eth_.start();
         }
+        knob_.setGearCallback(&CarPlayDaemon::gearThunk, this);
         if (!knob_.start(config_.knob_config, NULL, NULL)) {
             CARPLAY_LOG_WARN("daemon", "CarPlayDaemon: EvoKnob unavailable");
         }
@@ -815,9 +820,10 @@ void CarPlayDaemon::stop() {
         delete ddp_handoff_;
         ddp_handoff_ = NULL;
     }
-    // Join the control thread first: it posts onPostedCommands(this), and
-    // Reactor::cancelPosted requires posting threads to have stopped.
+    // Join the control thread first and wait for the gear callback: both post
+    // onPostedCommands(this), and Reactor::cancelPosted requires posting threads to have stopped.
     control_.stop();
+    knob_.setGearCallback(NULL, NULL);
     reactor_.cancelPosted(&CarPlayDaemon::onPostedCommands, this);
     {
         LockGuard lock(cmd_mu_);
@@ -944,6 +950,7 @@ void CarPlayDaemon::stepVisibility() {
 
     const int64_t now_mono_ms = monotonicMillis();
     const uint32_t now_ms = static_cast<uint32_t>(now_mono_ms);
+    stepReverseGear(now_mono_ms);  // the wait for the camera ends here
     const bool active = hasActiveSession();
     const bool peer_busy = peerProjectionOnScreen(now_mono_ms);
     const bool video_grace =
@@ -956,7 +963,8 @@ void CarPlayDaemon::stepVisibility() {
     }
     const bool video_ok =
         !config_.enable_video || video_running_ || splash_.visible() || video_grace;
-    const bool on_screen = active && focus_ && !reverse_gear_ && !pdc_active_ && !peer_busy && video_ok;
+    const bool wanted = active && focus_ && !pdc_active_ && !peer_busy && video_ok;
+    const bool on_screen = wanted && !reverse_gear_;
     const bool asks = active && asking_ && !focus_ && !peer_busy;
 
     PeekTiming::Picture pic = peek_.turn(now_ms, on_screen);
@@ -1007,7 +1015,8 @@ void CarPlayDaemon::stepVisibility() {
     }
 
     if (config_.enable_control && control_.running()) {
-        const int overlay = on_screen ? 1 : (asks ? 2 : 0);
+        const bool reported = wanted && !gear_sources_.asideForStateFile(now_mono_ms);
+        const int overlay = reported ? 1 : (asks ? 2 : 0);
         const char* state_str = active
                                     ? "connected"
                                     : (connectivity_.wiredTrustPromptActive()
@@ -1025,6 +1034,16 @@ void CarPlayDaemon::onWiredTrustPromptChanged(bool /*required*/) {
 }
 
 void CarPlayDaemon::controlThunk(const ControlCommand& cmd, void* user) {
+    static_cast<CarPlayDaemon*>(user)->submitControlCommand(cmd);
+}
+
+/// vMOST receive thread. Queued like the plugin's commands, so the order is kept; the control channel
+/// itself does not accept this verb.
+void CarPlayDaemon::gearThunk(bool reverse, void* user) {
+    ControlCommand cmd;
+    cmd.verb = kCarGearVerb;
+    cmd.arg = reverse ? 1 : 0;
+    cmd.has_arg = true;
     static_cast<CarPlayDaemon*>(user)->submitControlCommand(cmd);
 }
 
@@ -1060,11 +1079,25 @@ void CarPlayDaemon::drainControlQueue() {
     }
 }
 
+/// True: CarPlay has to step aside for the camera now, or no longer has to.
+bool CarPlayDaemon::stepReverseGear(int64_t now_ms) {
+    const bool aside = gear_sources_.aside(now_ms);
+    if (aside == reverse_gear_) {
+        return false;
+    }
+    reverse_gear_ = aside;
+    media_press_.cancel();
+    if (!config_.media_recall_file.empty()) {
+        removeFile(config_.media_recall_file);
+    }
+    return true;
+}
+
 void CarPlayDaemon::handleControlCommand(const ControlCommand& cmd) {
-    const uint32_t now_ms = static_cast<uint32_t>(monotonicMillis());
+    const int64_t now_mono_ms = monotonicMillis();
+    const uint32_t now_ms = static_cast<uint32_t>(now_mono_ms);
     if (cmd.verb == "show" || cmd.verb == "hide" || cmd.verb == "await" || cmd.verb == "quit" ||
         (cmd.verb == "call" && (cmd.arg != 0) != in_call_) ||
-        (cmd.verb == "gear" && (cmd.arg == 2) != reverse_gear_) ||
         (cmd.verb == "pdc" && (cmd.arg != 0) != pdc_active_)) {
         media_press_.cancel();
         if (!config_.media_recall_file.empty()) {
@@ -1095,9 +1128,15 @@ void CarPlayDaemon::handleControlCommand(const ControlCommand& cmd) {
             stepVisibility();
         }
     } else if (cmd.verb == "gear") {
-        const bool rev = (cmd.arg == 2);
-        if (rev != reverse_gear_) {
-            reverse_gear_ = rev;
+        const bool reported = gear_sources_.asideForStateFile(now_mono_ms);
+        gear_sources_.plugin(cmd.arg == 2);
+        if (stepReverseGear(now_mono_ms) ||
+            reported != gear_sources_.asideForStateFile(now_mono_ms)) {
+            stepVisibility();
+        }
+    } else if (cmd.verb == kCarGearVerb) {
+        gear_sources_.car(cmd.arg != 0, now_mono_ms);
+        if (stepReverseGear(now_mono_ms)) {
             stepVisibility();
         }
     } else if (cmd.verb == "pdc") {

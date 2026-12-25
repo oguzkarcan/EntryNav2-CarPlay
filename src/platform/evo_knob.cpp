@@ -43,7 +43,7 @@ const uint32_t kTouchLogWindowMs = 10000U;
 const size_t kLogPayloadMax = 16U;
 const unsigned kKeyNotAvailable = 3U;  // what a key reports at start-up, before it was pressed
 
-/// The gear, for #58: read only while the log is kept, and only logged. 2 is reverse in both.
+/// The gear, for #58: asked for only while the log is kept. 2 is reverse in both.
 const uint8_t kVehicleFblock = 0x05U;
 const uint8_t kVehicleInstance = 0x00U;
 struct GearFunction {
@@ -315,6 +315,7 @@ EvoKnob::EvoKnob()
       gear_waiting_(false),
       gear_asked_ms_(0U),
       gear_errors_(0U),
+      gear_reverse_(0U),
       other_protocol_logged_(false),
       tel_down_(false),
       tel_forwarded_(false),
@@ -411,6 +412,11 @@ void EvoKnob::setAudioButtonCallback(AudioButtonCallback cb, void* user) {
 void EvoKnob::setDroppedCallback(DroppedCallback cb, void* user) {
     detail::EvoStateLock lock(state_sync_);
     dropped_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
+}
+
+void EvoKnob::setGearCallback(GearCallback cb, void* user) {
+    detail::EvoStateLock lock(state_sync_);
+    gear_slot_.setAndWaitLocked(cb, user, detail::currentCallbackThreadId(), state_sync_);
 }
 
 void EvoKnob::setQueryOlderImmediately(bool immediate) {
@@ -690,8 +696,9 @@ bool EvoKnob::readTouchSurface(const VmostMsgView& m) {
     return true;
 }
 
-/// For the log only (#58): what the car says about its gear. The picture does not follow it.
-void EvoKnob::logGear(const VmostMsgView& m) {
+/// What the car says about its gear (#58). While it changes, its two functions can disagree for a
+/// moment: either of them is enough for reverse. An error or a status without a value changes nothing.
+void EvoKnob::readGear(const VmostMsgView& m) {
     if (m.inst != kVehicleInstance) {
         return;
     }
@@ -704,6 +711,12 @@ void EvoKnob::logGear(const VmostMsgView& m) {
         return;
     }
     gear_waiting_ = false;
+    const unsigned bit = 1U << i;
+    // Also when the log is no longer kept: the car goes on reporting, and a reverse that nobody took
+    // back would keep CarPlay off the screen.
+    if (!error && m.data != NULL && m.len > 0U) {
+        setGearReverse(m.data[0] == kGearReverse ? (gear_reverse_ | bit) : (gear_reverse_ & ~bit));
+    }
     {
         detail::EvoStateLock lock(state_sync_);
         if (!log_kept_) {
@@ -712,8 +725,8 @@ void EvoKnob::logGear(const VmostMsgView& m) {
     }
     const PayloadText payload(m);
     if (error) {
-        if ((gear_errors_ & (1U << i)) == 0U) {
-            gear_errors_ |= 1U << i;
+        if ((gear_errors_ & bit) == 0U) {
+            gear_errors_ |= bit;
             CARPLAY_LOG_INFO("knob", "%s: the car answered with an error, op 0x%x, %s",
                              kGearFunctions[i].name, static_cast<unsigned>(m.op), payload.text);
         }
@@ -731,6 +744,29 @@ void EvoKnob::logGear(const VmostMsgView& m) {
     } else {
         CARPLAY_LOG_INFO("knob", "%s: %u (%s)", kGearFunctions[i].name,
                          static_cast<unsigned>(m.data[0]), bytes + 2);
+    }
+}
+
+void EvoKnob::setGearReverse(unsigned reverse) {
+    const bool was = gear_reverse_ != 0U;
+    const bool now = reverse != 0U;
+    gear_reverse_ = reverse;
+    if (now == was) {
+        return;
+    }
+    GearCallback cb = NULL;
+    void* user = NULL;
+    uint64_t gen = 0U;
+    const detail::CallbackThreadId tid = detail::currentCallbackThreadId();
+    bool entered = false;
+    {
+        detail::EvoStateLock lock(state_sync_);
+        entered = gear_slot_.tryEnterLocked(tid, cb, user, gen);
+    }
+    if (entered) {
+        cb(now, user);
+        detail::EvoStateLock lock(state_sync_);
+        gear_slot_.exitLocked(tid, gen, state_sync_);
     }
 }
 
@@ -1128,7 +1164,7 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
     }
 
     if (m.fblock == kVehicleFblock) {
-        logGear(m);
+        readGear(m);
         return;
     }
 
@@ -1533,9 +1569,9 @@ void EvoKnob::askTouchReports() {
                      static_cast<unsigned>(on[0]));
 }
 
-/// A probe for #58: where the iDrive plugin does not load, carplayd never learns that reverse is
-/// engaged. Asks the car itself, once per connection and only while the log is kept, to find out
-/// whether it answers; after the first answer it reports every change by itself.
+/// Where the iDrive plugin does not load, nobody else tells carplayd that reverse is engaged (#58).
+/// Asks the car itself, once per connection and only while the log is kept; after the first answer it
+/// reports every change by itself.
 void EvoKnob::askGear() {
     {
         detail::EvoStateLock lock(state_sync_);
@@ -1792,6 +1828,7 @@ void EvoKnob::run() {
     }
 
     releaseHeldKeys("controller stopped");
+    setGearReverse(0U);  // nobody would take a reverse back any more
     closeLogBursts(true);
     if (connected_) {
         if (level_registered_) {

@@ -4217,6 +4217,67 @@ TEST_CASE(knobAsksForTheGearWhileLogIsKept) {
     }
 }
 
+namespace {
+
+struct GearRecord {
+    plat::Mutex mutex;
+    std::string seen;  // R: reverse, d: not
+    static void cb(bool reverse, void* user) {
+        GearRecord* self = static_cast<GearRecord*>(user);
+        plat::LockGuard lock(self->mutex);
+        self->seen += reverse ? 'R' : 'd';
+    }
+    std::string get() {
+        plat::LockGuard lock(mutex);
+        return seen;
+    }
+    bool wait(const std::string& expected) {
+        const int64_t dl = plat::monotonicMillis() + 3000;
+        while (get() != expected && plat::monotonicMillis() < dl) {
+            sleepMs(5);
+        }
+        return get() == expected;
+    }
+};
+
+}  // namespace
+
+// Issue #58: the log is no longer kept while the car is in reverse. The car is still listened to, so
+// reverse ends when the car says so, or with the connection; it never stays for good.
+TEST_CASE(knobFollowsTheGearUntilTheConnectionEnds) {
+    FakeVmostServer fake;
+    REQUIRE(fake.init());
+    g_fake_vmost = &fake;
+    GearRecord rec;
+    plat::EvoKnob knob;
+    knob.setGearCallback(&GearRecord::cb, &rec);
+    knob.setLogKept(true);
+    REQUIRE(knob.start(fakeKnobConfig(), NULL, NULL));
+    waitFakeGets(fake, kKeptGets);
+    const uint8_t reverse[1] = {2U};
+    const uint8_t drive[1] = {5U};
+    REQUIRE(fake.inject(0x05U, 0x00U, 0x22CU, plat::kMostOpStatus, reverse, 1U));
+    CHECK(rec.wait("R"));
+    knob.setLogKept(false);
+    sleepMs(250);
+    CHECK_EQ(std::string("R"), rec.get());
+    {
+        plat::LockGuard lock(fake.mutex);
+        CHECK_EQ(0U, fake.deregistered.size());
+    }
+    REQUIRE(fake.inject(0x05U, 0x00U, 0x22CU, plat::kMostOpStatus, drive, 1U));
+    CHECK(rec.wait("Rd"));
+    REQUIRE(fake.inject(0x05U, 0x00U, 0x22CU, plat::kMostOpStatus, reverse, 1U));
+    CHECK(rec.wait("RdR"));
+    close(fake.fds[1]);  // vmostd is gone
+    fake.fds[1] = -1;
+    CHECK(rec.wait("RdRd"));
+    knob.stop();
+    CHECK_EQ(std::string("RdRd"), rec.get());
+    CHECK_EQ(std::string(kUsualGets) + kTouchGets + kGearGets, sentGets(fake));
+    g_fake_vmost = NULL;
+}
+
 // A controller without a touch surface answers with errors, or not at all: it never gets the Set.
 TEST_CASE(knobNeverSwitchesTouchOnWithoutTouchSurface) {
     FakeVmostServer fake;
@@ -4378,7 +4439,48 @@ TEST_CASE(knobTouchGestureLogIsLimited) {
     plat::setLogSink(NULL, NULL);
 }
 
-// Issue #58: what the car says about its gear, for the log only.
+#ifndef _WIN32
+// Issue #58: either function is enough for reverse; one call per change.
+TEST_CASE(knobReportsReverseWhenEitherGearFunctionDoes) {
+    const uint8_t rev[1] = {2U};
+    const uint8_t park[1] = {3U};
+    const uint8_t none[1] = {15U};
+    const struct {
+        uint8_t inst;
+        uint16_t fkt;
+        uint32_t op;
+        const uint8_t* data;
+        const char* seen;
+    } steps[] = {
+        {0U, 0x22CU, plat::kMostOpStatus, park, ""},
+        {0U, 0x22CU, plat::kMostOpStatus, rev, "R"},     // the other one has never answered
+        {0U, 0x22CU, plat::kMostOpStatus, rev, "R"},
+        {0U, 0x228U, plat::kMostOpStatus, rev, "R"},
+        {0U, 0x22CU, plat::kMostOpStatus, park, "R"},    // they disagree
+        {0U, 0x228U, plat::kMostOpStatus, NULL, "R"},    // no value: nothing new
+        {0U, 0x228U, plat::kMostOpError, park, "R"},
+        {0U, 0x229U, plat::kMostOpStatus, park, "R"},    // another function, another instance
+        {1U, 0x228U, plat::kMostOpStatus, park, "R"},
+        {0U, 0x228U, plat::kMostOpStatus, none, "Rd"},
+        {0U, 0x228U, plat::kMostOpError, rev, "Rd"},
+        {0U, 0x228U, plat::kMostOpStatus, rev, "RdR"},   // on its own
+        {0U, 0x22CU, plat::kMostOpStatus, park, "RdR"},
+        {0U, 0x228U, plat::kMostOpStatus, park, "RdRd"}
+    };
+    GearRecord rec;
+    plat::EvoKnob knob;
+    knob.attachForTest(plat::kInputForward, NULL, NULL);
+    knob.setGearCallback(&GearRecord::cb, &rec);
+    knob.setLogKept(true);
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+        knob.onMessage(msgView(0x05U, steps[i].inst, steps[i].fkt, steps[i].op, steps[i].data,
+                               steps[i].data != NULL ? 1U : 0U));
+        CHECK_EQ(std::string(steps[i].seen), rec.get());
+    }
+}
+#endif
+
+// Issue #58: what the car says about its gear, in the log.
 TEST_CASE(knobLogsTheGear) {
     KnobRecord rec;
     plat::EvoKnob knob;

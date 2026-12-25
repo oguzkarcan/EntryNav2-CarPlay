@@ -14,7 +14,8 @@
 //   Functions nobody asked for may be filtered out by vmostd and never get here.
 //   While the log is kept, the touch functions of E5.01 and E5.03 are asked for as well (#54), and a
 //   controller with a touch surface is told to report it while CarPlay has the screen; only to see
-//   the gestures in the log. The gear (05.00) is read and logged then, too (#58).
+//   the gestures in the log. The gear (05.00) is asked for then, too, so that CarPlay can step aside
+//   for the reversing camera where the iDrive plugin does not load (#58).
 
 #include <stddef.h>
 #include <stdint.h>
@@ -168,6 +169,11 @@ public:
     /// passed on, and why. `name` and `why` are string literals.
     typedef void (*DroppedCallback)(const char* name, int delta, const char* why, void* user);
 
+    /// What the car says about its gear changed (#58): `reverse` while either of its two gear
+    /// functions reports reverse. On the vMOST receive thread. Once asked for, the gear is followed
+    /// until the connection ends, also when the log is no longer kept.
+    typedef void (*GearCallback)(bool reverse, void* user);
+
     EvoKnob();
     ~EvoKnob();
 
@@ -184,6 +190,7 @@ public:
     void setVolumeLevelCallback(VolumeLevelCallback cb, void* user);
     void setAudioButtonCallback(AudioButtonCallback cb, void* user);
     void setDroppedCallback(DroppedCallback cb, void* user);
+    void setGearCallback(GearCallback cb, void* user);
 
     void setQueryOlderImmediately(bool immediate);
     void setApiOverride(const VmostApi* api);
@@ -256,7 +263,8 @@ private:
     void closeLogBurst(LogBurst& burst, bool now);
     void closeLogBursts(bool now);
     bool readTouchSurface(const VmostMsgView& m);
-    void logGear(const VmostMsgView& m);
+    void readGear(const VmostMsgView& m);
+    void setGearReverse(unsigned reverse);
     void logUnhandledController(const VmostMsgView& m);
     void logUnknownKey(const VmostMsgView& m);
     void logWheelRoller(const VmostMsgView& m, Thumbwheel::Reading reading);
@@ -277,6 +285,7 @@ private:
     detail::EvoCallbackSlot<VolumeLevelCallback> level_slot_;
     detail::EvoCallbackSlot<AudioButtonCallback> audio_btn_slot_;
     detail::EvoCallbackSlot<DroppedCallback> dropped_slot_;
+    detail::EvoCallbackSlot<GearCallback> gear_slot_;
 
     mutable detail::EvoStateSync state_sync_;
     bool running_;
@@ -302,12 +311,13 @@ private:
     bool touch_reports_refused_;
     uint8_t touch_counter_;
     bool screen_logged_;
-    // The gear probe (#58), vMOST thread only, for one connection.
+    // The gear (#58), vMOST thread only, for one connection.
     bool gear_asked_;
     bool gear_registered_;
     bool gear_waiting_;
     uint32_t gear_asked_ms_;
-    unsigned gear_errors_;  // a bit per function that answered with an error
+    unsigned gear_errors_;   // a bit per function that answered with an error
+    unsigned gear_reverse_;  // a bit per function whose latest value is reverse
 
     uint8_t push_prev_[8];
     CcsDecoder decoder_;

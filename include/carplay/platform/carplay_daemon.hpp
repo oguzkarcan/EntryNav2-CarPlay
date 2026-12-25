@@ -49,6 +49,7 @@
 #include "carplay/platform/pairing_storage.hpp"
 #include "carplay/platform/peek_timing.hpp"
 #include "carplay/platform/reactor.hpp"
+#include "carplay/platform/reverse_gear.hpp"
 #include "carplay/platform/service_contract.hpp"
 #include "carplay/platform/session_server.hpp"
 #include "carplay/platform/thread.hpp"
@@ -131,6 +132,8 @@ struct CarPlayDaemonConfig {
     int64_t log_max_bytes;
     /// How often the longest reactor callback is considered for an INFO line (only if over 20 ms).
     int64_t stall_report_interval_ms;
+    /// Without the plugin: how long CarPlay stays aside after the car left reverse (reverse_gear.hpp).
+    int64_t camera_hold_ms;
     int64_t request_ui_settle_ms;      // "requestUI" is ignored until the screen stream is open this long
 
     StorageOptions storage_options;
@@ -205,6 +208,7 @@ struct CarPlayDaemonConfig {
           ram_log_path(contract::kServiceLog),
           log_max_bytes(512 * 1024),
           stall_report_interval_ms(60000),
+          camera_hold_ms(ReverseGear::kCameraHoldMs),
           request_ui_settle_ms(3000),
           storage_options(),
           video_config(),
@@ -396,9 +400,11 @@ private:
 
     static void controlThunk(const ControlCommand& cmd, void* user);
     static void onPostedCommands(void* ctx);
+    static void gearThunk(bool reverse, void* user);
     static void appKeyThunk(CcsKey key, bool keep_carplay, const char* name, void* user);
 
     void drainControlQueue();
+    bool stepReverseGear(int64_t now_ms);
     void applyDayNight(int val);
     void activateSessionFocus();
     bool ensureVideoStarted();
@@ -482,7 +488,8 @@ private:
     bool focus_;
     bool await_show_;
     bool asking_;
-    bool reverse_gear_;
+    ReverseGear gear_sources_;
+    bool reverse_gear_;  // gear_sources_.aside() as of the last stepReverseGear()
     bool pdc_active_;
     bool in_call_;
     bool night_mode_;
