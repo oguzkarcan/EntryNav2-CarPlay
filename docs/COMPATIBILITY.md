@@ -28,7 +28,13 @@ flowchart TD
 
 ## 2. What an EntryNav2 looks like
 
-These photos are from the reference car, a 2017 BMW F20 with the 6.5-inch screen.
+The **home menu** is a row of tiles: *Media/Radio*, *Communication*, *My Vehicle* and more to the right. The selected tile has an orange-red header. A sketch of it:
+
+<img src="images/entrynav2-home-menu.svg" alt="Sketch of the EntryNav2 home menu: three tiles, Media/Radio, Communication and My Vehicle" width="70%">
+
+An EntryNav2 has this menu with or without navigation, on the 6.5-inch and the wider screens. A car whose home menu is a plain list of words instead of tiles has an older unit.
+
+The photos below are from the reference car, a 2017 BMW F20 with the 6.5-inch screen.
 
 iDrive's **Media/Radio** menu. Lists are white text on black with one orange-red bar on the selected line. After the install, *Apple CarPlay* is one of the entries:
 

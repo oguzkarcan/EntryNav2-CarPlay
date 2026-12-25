@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 300" role="img" aria-labelledby="t d">
+  <title id="t">Home menu of an EntryNav2 head unit, drawn as a sketch</title>
+  <desc id="d">A wide screen with a status line at the top and three tiles side by side: Media/Radio, Communication and My Vehicle. The selected tile has an orange-red header.</desc>
+  <rect width="800" height="300" rx="18" fill="#2b2f33"/>
+  <rect x="28" y="22" width="744" height="256" rx="6" fill="#0b0d0f"/>
+  <!-- status line -->
+  <text x="748" y="50" font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#d8dde2" text-anchor="end">12:50</text>
+  <rect x="640" y="37" width="34" height="14" rx="3" fill="none" stroke="#d8dde2" stroke-width="2"/>
+  <rect x="644" y="41" width="20" height="6" fill="#d8dde2"/>
+  <!-- tile 1 -->
+  <rect x="60" y="72" width="212" height="180" rx="4" fill="#1b2026" stroke="#39424b"/>
+  <rect x="60" y="72" width="212" height="34" rx="4" fill="#2a323a"/>
+  <text x="74" y="95" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#e9edf0">Media/Radio</text>
+  <rect x="74" y="122" width="130" height="10" rx="2" fill="#6f7a84"/>
+  <rect x="74" y="142" width="160" height="10" rx="2" fill="#4f5962"/>
+  <rect x="126" y="170" width="80" height="64" rx="3" fill="#33404b"/>
+  <circle cx="166" cy="202" r="18" fill="none" stroke="#7d8a95" stroke-width="3"/>
+  <!-- tile 2, selected -->
+  <rect x="294" y="72" width="212" height="180" rx="4" fill="#1b2026" stroke="#c8452b" stroke-width="2"/>
+  <rect x="294" y="72" width="212" height="34" rx="4" fill="#c8452b"/>
+  <text x="308" y="95" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#ffffff">Communication</text>
+  <text x="318" y="170" font-family="Helvetica, Arial, sans-serif" font-size="46" fill="#e9edf0">16</text>
+  <rect x="384" y="140" width="90" height="10" rx="2" fill="#6f7a84"/>
+  <rect x="384" y="160" width="60" height="10" rx="2" fill="#4f5962"/>
+  <rect x="318" y="214" width="120" height="10" rx="2" fill="#6f7a84"/>
+  <!-- tile 3 -->
+  <rect x="528" y="72" width="212" height="180" rx="4" fill="#1b2026" stroke="#39424b"/>
+  <rect x="528" y="72" width="212" height="34" rx="4" fill="#2a323a"/>
+  <text x="542" y="95" font-family="Helvetica, Arial, sans-serif" font-size="17" fill="#e9edf0">My Vehicle</text>
+  <rect x="542" y="122" width="110" height="10" rx="2" fill="#6f7a84"/>
+  <rect x="542" y="142" width="90" height="10" rx="2" fill="#4f5962"/>
+  <path d="M566 214 q10 -30 46 -32 h44 q30 2 44 32 z" fill="#33404b"/>
+  <circle cx="596" cy="218" r="11" fill="#0b0d0f" stroke="#7d8a95" stroke-width="3"/>
+  <circle cx="672" cy="218" r="11" fill="#0b0d0f" stroke="#7d8a95" stroke-width="3"/>
+  <!-- more to the right -->
+  <path d="M752 150 l10 12 l-10 12" fill="none" stroke="#c8452b" stroke-width="3"/>
+</svg>
