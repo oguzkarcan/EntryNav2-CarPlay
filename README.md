@@ -1,17 +1,17 @@
 <div align="center">
 
+[![Download for Windows](https://img.shields.io/badge/Download-Windows-2272c4?style=for-the-badge)](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/download/installer-v0.1.0-beta.2/EntryNav2-CarPlay-Installer-0.1.0-beta.2-windows-amd64.exe)
+[![Download for macOS](https://img.shields.io/badge/Download-macOS-2272c4?style=for-the-badge)](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/download/installer-v0.1.0-beta.2/EntryNav2-CarPlay-Installer-0.1.0-beta.2-macos-universal.dmg)
+[![Download for Linux](https://img.shields.io/badge/Download-Linux-2272c4?style=for-the-badge)](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/download/installer-v0.1.0-beta.2/EntryNav2-CarPlay-Installer-0.1.0-beta.2-linux-amd64.AppImage)
+
+<sub>Desktop app that installs CarPlay over an ENET cable. Needs open SSH access. Not tested in a car yet: [read this first](#desktop-app-not-tested-in-a-car-yet).</sub>
+
 <img src="docs/images/carplay-live.jpg" alt="Apple CarPlay running natively on a BMW F20 EntryNav2 iDrive screen" width="90%">
 
 # Apple CarPlay for BMW and MINI (EntryNav2 / EntryEvo)
 
 **Apple CarPlay for BMW and MINI cars with the EntryNav2 (`HU_ENTRYNAV2`) head unit, over USB or wireless.**<br>
 No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`EntryNav2-Android-Auto`](https://github.com/Jiraiya43/EntryNav2-Android-Auto).
-
-[![Download for Windows](https://img.shields.io/badge/Download-Windows-2272c4?style=for-the-badge)](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/download/installer-v0.1.0-beta.2/EntryNav2-CarPlay-Installer-0.1.0-beta.2-windows-amd64.exe)
-[![Download for macOS](https://img.shields.io/badge/Download-macOS-2272c4?style=for-the-badge)](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/download/installer-v0.1.0-beta.2/EntryNav2-CarPlay-Installer-0.1.0-beta.2-macos-universal.dmg)
-[![Download for Linux](https://img.shields.io/badge/Download-Linux-2272c4?style=for-the-badge)](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/download/installer-v0.1.0-beta.2/EntryNav2-CarPlay-Installer-0.1.0-beta.2-linux-amd64.AppImage)
-
-<sub>Desktop app that installs CarPlay over an ENET cable. Needs open SSH access. Not tested in a car yet: [read this first](#desktop-app-not-tested-in-a-car-yet).</sub>
 
 [![CI](https://github.com/oguzkarcan/EntryNav2-CarPlay/actions/workflows/ci.yml/badge.svg)](https://github.com/oguzkarcan/EntryNav2-CarPlay/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/oguzkarcan/EntryNav2-CarPlay?sort=semver)](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases)
