@@ -1508,13 +1508,13 @@ TEST_CASE(testEvoInputBridgeE2eOverEncryptedEventChannel) {
     REQUIRE(fake.inject(0xE5U, 0x01U, 0xC10U, 0xCU, r_base, 7U));
     REQUIRE(fake.inject(0xE5U, 0x01U, 0xC10U, 0xCU, r_plus2, 7U));
 
-    // 2. E5.01 COM button press/release -> telephony press (1) + release (0) = 2 reports
+    // 2. E5.01 COM button press/release -> requestUI mobilephone:, no telephony report
     const uint8_t com_dn[7] = {0, 0, 1, 1, 0, 0x00U, 0x40U};
     const uint8_t com_up[7] = {0, 0, 2, 0, 0, 0x00U, 0x00U};
     REQUIRE(fake.inject(0xE5U, 0x01U, 0xC20U, 0xCU, com_dn, 7U));
     REQUIRE(fake.inject(0xE5U, 0x01U, 0xC20U, 0xCU, com_up, 7U));
 
-    // 3. E5.01 MEDIA button press/release -> media press (3) + release (0) = 2 reports
+    // 3. E5.01 MEDIA button press/release -> requestUI nowplaying:, no media report
     const uint8_t med_dn[7] = {0, 0, 3, 1, 0, 0x00U, 0x08U};
     const uint8_t med_up[7] = {0, 0, 4, 0, 0, 0x00U, 0x00U};
     REQUIRE(fake.inject(0xE5U, 0x01U, 0xC20U, 0xCU, med_dn, 7U));
@@ -1544,17 +1544,18 @@ TEST_CASE(testEvoInputBridgeE2eOverEncryptedEventChannel) {
     REQUIRE(touch_sender.sendTo(tframe, sizeof(tframe),
                                 plat::Address::ipv4Loopback(touch.boundUdpPort())) == plat::kIoOk);
 
-    // Expect 10 commands on encrypted EventChannel:
-    //   2 knob (wheel +2, 0), 2 telephony (1, 0), 2 media (3, 0),
+    // Expect 8 commands on encrypted EventChannel:
+    //   2 knob (wheel +2, 0), 2 requestUI (Phone, Now Playing),
     //   2 requestSiri (siriAction 2, 3), 2 touch (down, up)
     std::vector<bplist::Value> cmds;
-    REQUIRE(phone.readEventCommands(10U, cmds, 3000));
+    REQUIRE(phone.readEventCommands(8U, cmds, 3000));
 
     int knob_cnt = 0;
     int tel_cnt = 0;
     int media_cnt = 0;
     int touch_cnt = 0;
     int siri_cnt = 0;
+    std::string apps;
     std::vector<int64_t> siri_actions;
     bool saw_wheel_plus2 = false;
     bool saw_touch_down_321_222 = false;
@@ -1567,6 +1568,10 @@ TEST_CASE(testEvoInputBridgeE2eOverEncryptedEventChannel) {
             const bplist::Value* p = cmds[i].find("params");
             REQUIRE(p != NULL);
             siri_actions.push_back(intAt(*p, "siriAction"));
+        } else if (type == "requestUI") {
+            const bplist::Value* p = cmds[i].find("params");
+            REQUIRE(p != NULL);
+            apps += strAt(*p, "url") + " ";
         } else if (type == "hidSendReport") {
             const std::string uid = strAt(cmds[i], "uuid");
             const bplist::Value* rep = cmds[i].find("hidReport");
@@ -1600,8 +1605,9 @@ TEST_CASE(testEvoInputBridgeE2eOverEncryptedEventChannel) {
 
     CHECK_EQ(2, knob_cnt);
     CHECK(saw_wheel_plus2);
-    CHECK_EQ(2, tel_cnt);
-    CHECK_EQ(2, media_cnt);
+    CHECK_EQ(0, tel_cnt);
+    CHECK_EQ(0, media_cnt);
+    CHECK_EQ(std::string("mobilephone: nowplaying: "), apps);
     CHECK_EQ(2, siri_cnt);
     REQUIRE(siri_actions.size() == 2U);
     CHECK_EQ(static_cast<int64_t>(2), siri_actions[0]);
@@ -1615,8 +1621,9 @@ TEST_CASE(testEvoInputBridgeE2eOverEncryptedEventChannel) {
     hid::Zbe3Event com_ev;
     com_ev.button_mask = hid::zbe3::kBtnCom;
     bridge.handleZbe3(com_ev);
+    bridge.handleHardKey(plat::kCcsKeyCom, true, "COM");
     bridge.handleMflTelephone(true);
-    CHECK_EQ(2ULL, bridge.telephonyReportsSent());  // unchanged!
+    CHECK_EQ(0ULL, bridge.telephonyReportsSent());
     CHECK_EQ(0U, ui_listener.tel_keys);
 
     // Hold MENU and Touch down, then setOwned(false) -> sends zero knob + touch up on wire
@@ -3687,6 +3694,20 @@ TEST_CASE(keyLogEdgesOnlyAndTurnsAddedUp) {
                      kInCall,
                  log.take());
 
+        // The keys that open an app are logged once each, too.
+        bridge.setPhoneToIdrive(false);
+        const uint8_t app_keys[] = {plat::kCcsBtnMap, plat::kCcsBtnNav, plat::kCcsBtnMedia, plat::kCcsBtnCom};
+        for (size_t i = 0; i < sizeof(app_keys); ++i) {
+            const uint8_t n = static_cast<uint8_t>(20U + 2U * i);
+            const uint8_t dn[7] = {0U, 0U, n, 1U, 0U, 0x00U, app_keys[i]};
+            const uint8_t up[7] = {0U, 0U, static_cast<uint8_t>(n + 1U), 0U, 0U, 0x00U, 0U};
+            knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, dn, 7U));
+            knob.onMessage(msgView(plat::kControllerFblock, 0x01U, 0xC20U, plat::kMostOpStatus, up, 7U));
+        }
+        pumpMs(reactor, 20);
+        CHECK_EQ(std::string("MAP") + kNoPhone + "NAV" + kNoPhone + "MEDIA" + kNoPhone + "COM" + kNoPhone,
+                 log.take());
+
         // Without the screen every key is dropped, and says so.
         bridge.setOwned(false);
         const uint8_t push_dn[7] = {0U, 0U, 7U, 1U, 0U, 0x1EU, 0x01U};
@@ -3823,6 +3844,79 @@ TEST_CASE(hidMediaKeyLogging) {
         CHECK_EQ(std::string(), log.take());
     }
     plat::setLogSink(NULL, NULL);
+}
+
+TEST_CASE(controllerKeysOpenCarPlayApps) {
+    plat::Reactor reactor;
+    REQUIRE(reactor.init());
+    DetRng rng("evo-shortcuts");
+    pairing::Identity identity;
+    REQUIRE(pairing::generateIdentity(rng, identity));
+    pairing::InMemoryPairingStore store;
+    LoopbackPhone phone(reactor, "phone-shortcuts-ltsk", "11223344-5566-4777-8888-99AABBCCDDEE");
+    phone.acc_id = identity.pairing_id;
+    phone.acc_ltpk.assign(identity.keys.public_key, identity.keys.public_key + 32);
+    REQUIRE(store.save(phone.id, phone.ltsk.public_key));
+
+    session::SessionListener sess_listener;
+    session::MediaHandler media_handler;
+    plat::SessionServerConfig srv_cfg;
+    srv_cfg.control_port = 0;
+    srv_cfg.ntp_request_interval_ms = 0;
+    plat::SessionServer server(reactor, info::bmwEntryNav2_800x480(true), identity, store, rng,
+                               sess_listener, media_handler, NULL, srv_cfg);
+    REQUIRE(server.start(plat::Address::ipv4Loopback(0)));
+    REQUIRE(phone.connectControl(plat::Address::ipv4Loopback(server.controlPort())));
+    REQUIRE(phone.pairVerify());
+    plat::UdpSocket phone_timing;
+    REQUIRE(phone_timing.open(plat::Address::ipv4Loopback(0)));
+    int64_t srv_event_port = 0;
+    REQUIRE(phone.setupSession(phone_timing.port(), srv_event_port));
+    REQUIRE(phone.connectEvent(plat::Address::ipv4Loopback(static_cast<uint16_t>(srv_event_port))));
+    REQUIRE(server.hasEventConnection());
+
+    plat::EvoInputBridgeConfig br_cfg;
+    br_cfg.menu_to_carplay = false;
+    plat::EvoInputBridge bridge(reactor, server, br_cfg);
+    // Nothing is sent while CarPlay is hidden or has no picture yet, for COM in a call through the
+    // car's Bluetooth, and for MENU and OPTION.
+    bridge.handleHardKey(plat::kCcsKeyNav, true, "NAV");
+    bridge.setOwned(true);
+    bridge.setPictureStarted(false);
+    bridge.handleHardKey(plat::kCcsKeyMedia, true, "MEDIA");
+    bridge.setPictureStarted(true);
+    bridge.setPhoneToIdrive(true);
+    bridge.handleHardKey(plat::kCcsKeyCom, true, "COM");
+    bridge.setPhoneToIdrive(false);
+    bridge.handleHardKey(plat::kCcsKeyMenu, true, "MENU");
+    bridge.handleHardKey(plat::kCcsKeyOption, true, "OPTION");
+
+    const plat::CcsKey keys[] = {plat::kCcsKeyMap, plat::kCcsKeyNav, plat::kCcsKeyMedia, plat::kCcsKeyCom};
+    const char* const urls[] = {"maps:", "maps:", "nowplaying:", "mobilephone:"};
+    for (size_t i = 0; i < 4U; ++i) {
+        bridge.handleHardKey(keys[i], true, "KEY");
+        bridge.handleHardKey(keys[i], false, "KEY");
+    }
+    // The controller's own report of MEDIA and COM adds no play/pause and no hook switch.
+    hid::Zbe3Event ev;
+    ev.button_mask = static_cast<uint8_t>(hid::zbe3::kBtnMedia | hid::zbe3::kBtnCom);
+    bridge.handleZbe3(ev);
+    ev.button_mask = hid::zbe3::kBtnBack;
+    bridge.handleZbe3(ev);
+
+    std::vector<bplist::Value> cmds;
+    REQUIRE(phone.readEventCommands(5U, cmds, 3000));
+    REQUIRE(cmds.size() == 5U);
+    for (size_t i = 0; i < 4U; ++i) {
+        CHECK_EQ(std::string("requestUI"), strAt(cmds[i], "type"));
+        const bplist::Value* params = cmds[i].find("params");
+        REQUIRE(params != NULL);
+        CHECK_EQ(std::string(urls[i]), strAt(*params, "url"));
+    }
+    CHECK_EQ(std::string("hidSendReport"), strAt(cmds[4], "type"));  // BACK
+    CHECK_EQ(0ULL, bridge.mediaReportsSent());
+    CHECK_EQ(0ULL, bridge.telephonyReportsSent());
+    server.stop();
 }
 
 namespace {

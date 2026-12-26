@@ -52,10 +52,11 @@ struct ServiceState {
     char state[24];
     int pid;
     int overlay;
+    bool picture;  // CarPlay's picture is really on top; with overlay 1 it can step aside for a moment
 
-    ServiceState() : pid(0), overlay(0) { strcpy(state, "idle"); }
+    ServiceState() : pid(0), overlay(0), picture(false) { strcpy(state, "idle"); }
     ServiceState(const char* name, int process_id, int on_screen)
-        : pid(process_id), overlay(on_screen) {
+        : pid(process_id), overlay(on_screen), picture(on_screen == 1) {
         strncpy(state, name ? name : "idle", sizeof(state) - 1);
         state[sizeof(state) - 1] = '\0';
     }
@@ -65,7 +66,7 @@ struct ServiceState {
     bool asks() const { return pid > 0 && overlay == 2; }
 };
 
-/// Pure parser for a state file line ("<state> <pid> [<overlay>]").
+/// Pure parser for a state file line ("<state> <pid> [<overlay> [<picture>]]").
 bool parseServiceStateLine(const char* line, ServiceState& out);
 
 /// Reads `state_file` and checks if `pid` is alive (or falls back to control socket ping if `control_name` is non-NULL).
@@ -100,9 +101,10 @@ public:
 
     bool running() const { return started_; }
 
-    /// Atomically writes "<state> <pid> <overlay>\n" to `state_file` when changed or after 5 s.
-    void writeState(const char* state, int overlay);
-    void writeStateWithPid(const char* state, int pid, int overlay);
+    /// Atomically writes "<state> <pid> <overlay> <picture>\n" to `state_file` when changed or after 5 s.
+    void writeState(const char* state, int overlay) { writeState(state, overlay, overlay == 1); }
+    void writeState(const char* state, int overlay, bool picture);
+    void writeStateWithPid(const char* state, int pid, int overlay, bool picture);
 
 private:
     EvoControl(const EvoControl&) = delete;

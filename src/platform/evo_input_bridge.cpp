@@ -19,6 +19,17 @@ const char kDropNoSkip[] = "dropped: the car plays the music itself (no Car spea
 
 const char* sentOrNot(bool sent) { return sent ? kSent : kNotSent; }
 
+/// The CarPlay app a hard key opens, NULL = none.
+const char* appUrl(CcsKey key) {
+    switch (key) {
+        case kCcsKeyMap:
+        case kCcsKeyNav: return "maps:";
+        case kCcsKeyMedia: return "nowplaying:";
+        case kCcsKeyCom: return "mobilephone:";
+        default: return NULL;
+    }
+}
+
 }  // namespace
 
 EvoInputBridge::EvoInputBridge(Reactor& reactor,
@@ -41,8 +52,6 @@ EvoInputBridge::EvoInputBridge(Reactor& reactor,
       nudging_(false),
       tilt_held_ms_(0U),
       nudge_timer_(Reactor::kNoTimer),
-      media_down_(false),
-      tel_down_(false),
       mfl_tel_down_(false),
       call_answered_(false),
       mfl_ptt_down_(false),
@@ -205,8 +214,7 @@ void EvoInputBridge::logKey(const char* what, const char* outcome) {
 }
 
 /// Logs what is pressed in `hw` and was not in the event before; the arguments say what became of it.
-void EvoInputBridge::logZbe3Presses(const hid::Zbe3Event& hw, const char* knob, const char* menu,
-                                    const char* media, const char* com) {
+void EvoInputBridge::logZbe3Presses(const hid::Zbe3Event& hw, const char* knob, const char* menu) {
     const uint8_t buttons = static_cast<uint8_t>(hw.button_mask & ~logged_buttons_);
     if (hw.center_pressed && !logged_push_) {
         logKey("PUSH", knob);
@@ -216,12 +224,6 @@ void EvoInputBridge::logZbe3Presses(const hid::Zbe3Event& hw, const char* knob, 
     }
     if ((buttons & hid::zbe3::kBtnBack) != 0U) {
         logKey("BACK", knob);
-    }
-    if ((buttons & hid::zbe3::kBtnMedia) != 0U) {
-        logKey("MEDIA", media);
-    }
-    if ((buttons & hid::zbe3::kBtnCom) != 0U) {
-        logKey("COM", com);
     }
     logged_push_ = hw.center_pressed;
     logged_buttons_ = hw.button_mask;
@@ -306,8 +308,6 @@ void EvoInputBridge::releaseHeldInputs(bool send_hid) {
         }
         last_knob_state_ = zero;
     }
-    media_down_ = false;
-    tel_down_ = false;
     mfl_tel_down_ = false;
     if (mfl_ptt_down_) {
         logKey("wheel VOICE", "dropped: CarPlay lost the screen or the iPhone while it was held");
@@ -599,7 +599,7 @@ void EvoInputBridge::onTimer(uint32_t timer_id) {
 
 void EvoInputBridge::handleZbe3(const hid::Zbe3Event& hw) {
     if (!owned_) {
-        logZbe3Presses(hw, kDropNoScreen, kDropNoScreen, kDropNoScreen, kDropNoScreen);
+        logZbe3Presses(hw, kDropNoScreen, kDropNoScreen);
         logged_dirs_ = 0U;  // the knob does not report the end of a tilt now
         logTurn(kTurnController, hw.rotary_delta, kDropNoScreen);
         return;
@@ -608,6 +608,9 @@ void EvoInputBridge::handleZbe3(const hid::Zbe3Event& hw) {
     if (!config_.menu_to_carplay) {
         effective.button_mask = static_cast<uint8_t>(effective.button_mask & ~hid::zbe3::kBtnMenu);
     }
+    // MEDIA and COM open a CarPlay app instead (handleHardKey): no play/pause and no hook switch.
+    effective.button_mask = static_cast<uint8_t>(effective.button_mask &
+                                                 ~(hid::zbe3::kBtnMedia | hid::zbe3::kBtnCom));
 
     hid::KnobState mapped;
     int32_t media_idx = hid::MEDIA_NONE;
@@ -615,8 +618,6 @@ void EvoInputBridge::handleZbe3(const hid::Zbe3Event& hw) {
     hid::mapZbe3ToCarPlay(effective, mapped, media_idx, tel_idx);
 
     bool knob_sent = false;
-    bool media_sent = false;
-    bool tel_sent = false;
     if (mapped.wheel != 0) {
         cancelNudge();
         const hid::ReportSequence seq = hid::zbe3KnobReports(mapped);
@@ -644,37 +645,8 @@ void EvoInputBridge::handleZbe3(const hid::Zbe3Event& hw) {
         }
     }
 
-    if (media_idx != hid::MEDIA_NONE) {
-        if (!media_down_) {
-            media_down_ = true;
-            const hid::ReportSequence seq = hid::mediaPressReports(media_idx);
-            media_sent = server_.sendHidReports(hid::kUidMedia, seq);
-            if (media_sent) {
-                media_reports_sent_ += seq.size();
-            }
-        }
-    } else {
-        media_down_ = false;
-    }
-
-    if (tel_idx != hid::TELEPHONY_NONE) {
-        if (!tel_down_) {
-            tel_down_ = true;
-            if (!config_.phone_to_idrive) {
-                const hid::ReportSequence seq = hid::telephonyPressReports(tel_idx);
-                tel_sent = server_.sendHidReports(hid::kUidTelephony, seq);
-                if (tel_sent) {
-                    telephony_reports_sent_ += seq.size();
-                }
-            }
-        }
-    } else {
-        tel_down_ = false;
-    }
     logZbe3Presses(hw, sentOrNot(knob_sent),
-                   config_.menu_to_carplay ? sentOrNot(knob_sent) : kDropMenu,
-                   sentOrNot(media_sent),
-                   config_.phone_to_idrive ? kDropCall : sentOrNot(tel_sent));
+                   config_.menu_to_carplay ? sentOrNot(knob_sent) : kDropMenu);
 }
 
 void EvoInputBridge::handleMflTelephone(bool pressed) {
@@ -845,6 +817,20 @@ void EvoInputBridge::handleHardKey(CcsKey key, bool pressed, const char* name) {
     if (listener_ != NULL) {
         listener_->onUiKey(key, pressed, name);
     }
+    const char* const url = appUrl(key);
+    if (url == NULL || !pressed || !owned_ || (key == kCcsKeyCom && config_.phone_to_idrive)) {
+        return;
+    }
+    if (!picture_started_) {
+        logKey(name, kDropNoScreen);
+        return;
+    }
+    bplist::Value params = bplist::Value::makeDict();
+    params.set("url", bplist::Value::makeString(url));
+    bplist::Value command = bplist::Value::makeDict();
+    command.set("type", bplist::Value::makeString("requestUI"));
+    command.set("params", params);
+    logKey(name, sentOrNot(server_.sendEventCommand(command)));
 }
 
 void EvoInputBridge::touchThunk(const TouchEventOut& ev, void* user) {

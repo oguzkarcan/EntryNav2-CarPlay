@@ -115,9 +115,9 @@ struct CarPlayDaemonConfig {
     int32_t display_width_mm;   // 0 = auto from display profile
     int32_t display_height_mm;  // 0 = auto from display profile
     bool touch_enabled;
-    /// When true (default on vehicle), pressing physical MENU / MAP / OPTIONS while CarPlay is on
+    /// When true (default on vehicle), pressing physical MENU / OPTION while CarPlay is on
     /// screen steps the CarPlay surface aside and returns focus to iDrive (while BACK, MEDIA, NAV,
-    /// COM stay in CarPlay and write `kAppKeyFile`).
+    /// MAP, COM stay in CarPlay and write `kAppKeyFile`).
     bool menu_exits_to_idrive;
 
     /// Test hook: start EvoTouch on a localhost UDP socket instead of AF_PACKET.

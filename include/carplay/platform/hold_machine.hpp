@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 
 #ifndef _WIN32
 #include <signal.h>
@@ -270,6 +271,8 @@ static const int kOurScreensFrom = 50000;
 static const int kRadioStationScreen = 523;
 // hmi.graphicalContext visibleContext of iDrive's Media/Radio menu (auto-raised when audio leaves FM).
 static const int kMediaMenuScreen = 20;
+// iDrive's audio source popup after a MEDIA press. It takes the controller, CarPlay stays visible under it.
+static const int kMediaPopupScreen = 2026;
 // iDrive's incoming call popup (answer / decline), drawn over our blank state (issue #12).
 static const int kIncomingCallScreen = 510;
 // iDrive's "Active calls" page. While it has the focus a controller press ends the call (issue #24).
@@ -277,6 +280,25 @@ static const int kActiveCallsScreen = 508;
 // iDrive's "Phone not connected" warning. The wheel's telephone key raises it over CarPlay, because
 // iDrive gets the key as well and the phone is not paired with the car (F20 log of 2026-12-22).
 static const int kPhoneWarningScreen = 666;
+
+/// Whether a press of iDrive's key `code` (vehicle_coding.hpp) is CarPlay's alone while CarPlay's
+/// picture is on top: carplayd opens an app with it. BACK is handled on its own (onIdriveGoBack).
+inline bool opensCarPlayApp(unsigned code, bool in_call) {
+    switch (code) {
+        case 4: case 5: case 15: return true;  // MEDIA
+        case 7: case 17: return true;          // NAV, MAP
+        case 6: return !in_call;               // COM: iDrive's during a call over the car's Bluetooth
+        default: return false;                 // MENU, OPTION and the tilts stay as they are
+    }
+}
+
+/// carplayd's note about a key makes iDrive's next page give way to CarPlay, because it came from that
+/// key. Not when iDrive never got the key: then the page is the driver's own wish. MEDIA counts
+/// anyway, its popup can open by itself.
+inline bool noteIsForNothing(const std::string& note, bool kept_from_idrive) {
+    return kept_from_idrive && (note == "appkey BACK\n" || note == "appkey NAV\n" ||
+                                note == "appkey MAP\n" || note == "appkey COM\n");
+}
 
 class HoldIo {
 public:
@@ -286,6 +308,7 @@ public:
     virtual void log(const char* line) = 0;
     virtual ServiceState readService() = 0;
     virtual bool appKeyAge(long* seconds) = 0;
+    virtual bool appKeyIsMedia() { return false; }
     virtual void removeAppKey() = 0;
     virtual bool hardKeyAge(long* seconds) {
         (void)seconds;
@@ -363,7 +386,15 @@ public:
 
     // 1 Hz status poll
     void tellService(const ServiceState& service);
-    void poll(const ServiceState& service, long now);
+    void poll(const ServiceState& service, long now, int64_t now_ms = -1);
+
+    /// iDrive's MEDIA popup is asked to give the controller back: once by poll(), then by this, called
+    /// every kMediaRetryMs while mediaRetryPending(). The CarPlay picture hides the popup meanwhile and
+    /// a press would reach it unseen, so after kMediaWindowMs the popup is shown instead.
+    static const unsigned kMediaRetryMs = 500U;
+    static const unsigned kMediaWindowMs = 1000U;
+    bool mediaRetryPending() const { return media_deadline_ms_ != 0; }
+    void retryMediaFocus(const ServiceState& service, int64_t now_ms);
 
     bool holding() const { return holding_; }
     bool blankShown() const { return cp_visible_ && !menu_focused_; }
@@ -409,7 +440,10 @@ private:
     void bringIdrive(const ServiceState& service, long now);
     void say(const char* fmt, ...);
 
+    bool mediaPopupCovers(const ServiceState& service) const;
+
     HoldIo& io_;
+    int64_t media_deadline_ms_;  // 0 = no MEDIA popup is being asked to go
     PopupPeek popup_;
     long popup_since_;
     bool popup_lapsed_;

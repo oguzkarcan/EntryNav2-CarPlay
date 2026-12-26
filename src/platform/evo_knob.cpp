@@ -1471,7 +1471,10 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
                 event_slot_.exitLocked(tid, egen, state_sync_);
             }
         }
-        if (ev[i].down && !emit_zbe3) {
+        // MAP and NAV have no HID report; the hard key callback opens Maps with them.
+        const bool opens_maps =
+            h_entered && (ev[i].key == kCcsKeyMap || ev[i].key == kCcsKeyNav);
+        if (ev[i].down && !emit_zbe3 && !opens_maps) {
             noteDropped(ev[i].name, 0, ev[i].key == kCcsKeyCom);
         }
     }

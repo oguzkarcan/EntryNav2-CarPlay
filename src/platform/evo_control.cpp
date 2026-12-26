@@ -129,11 +129,15 @@ bool parseServiceStateLine(const char* line, ServiceState& out) {
     char st[24] = "";
     int pid = 0;
     int ov = 0;
-    const int n = sscanf(line, "%23s %d %d", st, &pid, &ov);
+    int picture = 0;
+    const int n = sscanf(line, "%23s %d %d %d", st, &pid, &ov, &picture);
     if (n < 2) {
         return false;
     }
     out = ServiceState(st, pid, (n >= 3) ? ov : 0);
+    if (n >= 4) {
+        out.picture = picture != 0;
+    }
     return true;
 }
 
@@ -335,17 +339,18 @@ void EvoControl::stop() {
     last_line_.clear();
 }
 
-void EvoControl::writeState(const char* state, int overlay) {
-    writeStateWithPid(state, currentPid(), overlay);
+void EvoControl::writeState(const char* state, int overlay, bool picture) {
+    writeStateWithPid(state, currentPid(), overlay, picture);
 }
 
-void EvoControl::writeStateWithPid(const char* state, int pid, int overlay) {
+void EvoControl::writeStateWithPid(const char* state, int pid, int overlay, bool picture) {
     LockGuard lock(write_mu_);
     if (state_file_.empty() || !state || !state[0]) {
         return;
     }
-    char line[64];
-    const int n = snprintf(line, sizeof(line), "%s %d %d\n", state, pid, overlay);
+    char line[80];
+    const int n = snprintf(line, sizeof(line), "%s %d %d %d\n", state, pid, overlay,
+                           picture ? 1 : 0);
     if (n <= 0 || static_cast<size_t>(n) >= sizeof(line)) {
         return;
     }

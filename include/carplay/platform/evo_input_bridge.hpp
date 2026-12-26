@@ -215,8 +215,7 @@ private:
         TurnLog() : right(0U), left(0U), outcome(NULL) {}
     };
     void logKey(const char* what, const char* outcome);
-    void logZbe3Presses(const hid::Zbe3Event& hw, const char* knob, const char* menu,
-                        const char* media, const char* com);
+    void logZbe3Presses(const hid::Zbe3Event& hw, const char* knob, const char* menu);
     void logTurn(TurnSource source, int delta, const char* outcome);
     void flushTurnLog();
 
@@ -240,8 +239,6 @@ private:
     bool nudging_;  // the axis is at its end right now
     uint32_t tilt_held_ms_;
     uint32_t nudge_timer_;
-    bool media_down_;
-    bool tel_down_;
     bool mfl_tel_down_;
     bool call_answered_;
     bool mfl_ptt_down_;
