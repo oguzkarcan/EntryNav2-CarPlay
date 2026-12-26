@@ -96,9 +96,13 @@ The development history is in [PROGRESS.md](PROGRESS.md).
 
 Park the car and leave the ignition on until the head unit has restarted.
 
-### Desktop app (in development)
+### Desktop app (not tested in a car yet)
 
-An app for Windows, macOS and Linux that installs CarPlay over the ENET cable without a terminal is in the works. It has not been tested in a car yet, so please use the steps below for now. See [docs/DESKTOP_INSTALLER.md](docs/DESKTOP_INSTALLER.md).
+An app for Windows, macOS and Linux that installs, updates and removes CarPlay over the ENET cable, without a terminal. It needs root SSH access that already works.
+
+**[Download Desktop installer 0.1.0-beta.2](https://github.com/oguzkarcan/EntryNav2-CarPlay/releases/tag/installer-v0.1.0-beta.2)** · [Guide](docs/DESKTOP_INSTALLER.md)
+
+Nobody has tried it in a car yet. The steps below are the proven way.
 
 ### First install
 
