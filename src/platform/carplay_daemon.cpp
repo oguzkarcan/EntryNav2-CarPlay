@@ -203,6 +203,7 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       bt_music_asked_(false),
       knob_(),
       touch_(),
+      touch_firewall_(NULL),
       input_bridge_(NULL),
       route_guidance_(),
       kombi_hud_(config.kombi_config),
@@ -590,6 +591,12 @@ bool CarPlayDaemon::start() {
                 : touch_.start(kInputForward, NULL, NULL);
         if (!touch_ok) {
             CARPLAY_LOG_WARN("daemon", "CarPlayDaemon: EvoTouch unavailable");
+        } else if (config_.touch_firewall_config.enabled && config_.touch_enabled) {
+            touch_firewall_ = new WiredFirewall(reactor_, config_.touch_firewall_config);
+            if (!touch_firewall_->start()) {
+                delete touch_firewall_;
+                touch_firewall_ = NULL;
+            }
         }
     }
 
@@ -837,6 +844,11 @@ void CarPlayDaemon::stop() {
         cmd_post_pending_ = false;
     }
 
+    if (touch_firewall_ != NULL) {
+        touch_firewall_->stopSync(4000);
+        delete touch_firewall_;
+        touch_firewall_ = NULL;
+    }
     touch_.setOwned(false);
     knob_.setOwned(false);
     knob_.setAppKeyCallback(NULL, NULL);
@@ -1018,6 +1030,13 @@ void CarPlayDaemon::stepVisibility() {
         const bool owned = pic.shown && picture_up;
         input_bridge_->setPictureStarted(picture_started);
         input_bridge_->setOwned(owned);
+        if (touch_firewall_ != NULL) {
+            if (owned) {
+                touch_firewall_->requestOpen("CarPlay on screen");
+            } else {
+                touch_firewall_->requestClose("CarPlay not on screen", 0);
+            }
+        }
     }
 
     if (config_.enable_control && control_.running()) {

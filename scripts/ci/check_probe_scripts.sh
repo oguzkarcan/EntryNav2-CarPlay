@@ -884,6 +884,9 @@ cp "$FW_STATE" "$FW_DIR/bmw_only"
     echo '-A OUTPUT -j ENTRYCARPLAY_OUT'
     echo '-A ENTRYCARPLAY_IN -i carplay0 -j ACCEPT'
     echo '-A ENTRYCARPLAY_OUT -o carplay0 -j ACCEPT'
+    echo '-N ENTRYCARPLAY_TOUCH'
+    echo '-A INPUT -j ENTRYCARPLAY_TOUCH'
+    echo '-A ENTRYCARPLAY_TOUCH -p udp --dport 30567 -j DROP'
 } >> "$FW_STATE"
 cp "$FW_STATE" "$FW_DIR/with_hole"
 sh scripts/deploy/install.sh --root "$FAKE_ROOT" --stage "$STAGE_DIR" >/dev/null
@@ -904,7 +907,7 @@ fi
 sh scripts/deploy/install.sh --root "$FAKE_ROOT" --stage "$STAGE_DIR" >/dev/null
 FWNONE_OUT=$(FAKE_FW_STATE="$FW_STATE" CARPLAY_IP6TABLES="$FAKE_IP6T" \
     sh "$FAKE_ROOT/var/local/data/CarPlay/.install-backup/uninstall.sh" --root "$FAKE_ROOT")
-printf '%s\n' "$FWNONE_OUT" | grep -q "no ENTRYCARPLAY_IN/OUT/WIN/WOUT chains"
+printf '%s\n' "$FWNONE_OUT" | grep -q "no ENTRYCARPLAY_IN/OUT/WIN/WOUT/TOUCH chains"
 cmp -s "$FW_STATE" "$FW_DIR/bmw_only"
 rm -rf "$FW_DIR"
 echo "[PASS] uninstall.sh wired firewall cleanup (ENTRYCARPLAY_IN/OUT only, BMW rules untouched)"

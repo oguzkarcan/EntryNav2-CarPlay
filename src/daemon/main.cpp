@@ -641,7 +641,10 @@ int main(int argc, char** argv) {
         wfw_cfg.ip6tables_path = fw_file_cfg.wired_firewall_ip6tables;
         carplay::platform::WiredFirewall wfw(fw_reactor, wfw_cfg);
         const bool wireless_ok = wfw.cleanupSync(6000);
-        return (wired_ok && wireless_ok) ? 0 : 1;
+        carplay::platform::WiredFirewall tfw(
+            fw_reactor, carplay::platform::makeTouchFirewallConfig(carplay::platform::kTouchPort));
+        const bool touch_ok = tfw.cleanupSync(6000);
+        return (wired_ok && wireless_ok && touch_ok) ? 0 : 1;
     }
 
     if (cli.compat_mode) {
@@ -827,6 +830,11 @@ int main(int argc, char** argv) {
     }
     // iDrive menu "USB cable instead of wireless" checkbox writes <data_dir>/usb.
     // Honor it when explicit CLI --wired/--wireless flags were not supplied.
+    if (cli.without_menu) {
+        // Our plugin is what switches iDrive's touchscreen off, and it is not loaded here (#110).
+        cfg.touch_firewall_config =
+            carplay::platform::makeTouchFirewallConfig(carplay::platform::kTouchPort);
+    }
     if (!cli.has_wired && !cli.has_wireless) {
         const std::string usb_flag = carplay::platform::joinPath(cfg.data_dir, "usb");
         if (carplay::platform::pathExists(usb_flag)) {

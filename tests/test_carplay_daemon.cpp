@@ -3193,6 +3193,20 @@ TEST_CASE(testCarPlayDaemonEndToEndIntegration) {
     cfg.video_config.ilm_ctl_path = ilm_script;
     cfg.video_config.compositor_conf_path = comp_conf;
 
+    // #110: an iptables that keeps a file while iDrive's touch packets would be dropped.
+    const std::string touch_blocked = dir + "/touch_blocked";
+    const std::string fake_iptables = dir + "/iptables.sh";
+    {
+        const std::string script = "#!/bin/sh\ncase \"$1 $2\" in\n"
+            "'-I INPUT') : > '" + touch_blocked + "' ;;\n"
+            "'-D INPUT') rm '" + touch_blocked + "' 2>/dev/null || exit 1 ;;\nesac\nexit 0\n";
+        REQUIRE(plat::writeFileAtomic(fake_iptables, reinterpret_cast<const uint8_t*>(script.data()),
+                                      script.size()));
+        chmod(fake_iptables.c_str(), 0755);
+    }
+    cfg.touch_firewall_config = plat::makeTouchFirewallConfig(plat::kTouchPort);
+    cfg.touch_firewall_config.iptables_path = fake_iptables;
+
     cfg.knob_config.mode = plat::kInputForward;
     cfg.knob_config.query_older_immediately = true;
     cfg.knob_config.use_api_override = true;
@@ -3446,6 +3460,8 @@ TEST_CASE(testCarPlayDaemonEndToEndIntegration) {
     CHECK(daemon.video().firstFrameSeen());
     REQUIRE(daemon.inputBridge() != NULL);
     CHECK(daemon.inputBridge()->owned());
+    pumpFor(daemon, phone, 800);
+    CHECK(plat::pathExists(touch_blocked));  // on screen: iDrive gets no touches
 
     // Wait for ALSA worker thread to write the audio frames
     const int64_t audio_dl = plat::monotonicMillis() + 2000;
@@ -3604,6 +3620,8 @@ TEST_CASE(testCarPlayDaemonEndToEndIntegration) {
     CHECK(daemon.isReverseGear());
     CHECK(!daemon.isPictureShown());
     CHECK(!daemon.inputBridge()->owned());
+    pumpFor(daemon, phone, 800);
+    CHECK(!plat::pathExists(touch_blocked));  // the camera: iDrive has its touchscreen back
     plat::ServiceState st_rev = plat::readServiceStateFile(state_file.c_str(), ctrl_name);
     CHECK_EQ(0, st_rev.overlay);
 
@@ -3683,7 +3701,10 @@ TEST_CASE(testCarPlayDaemonEndToEndIntegration) {
     CHECK(daemon.isPictureShown());
 
     // Clean stop gives 0x315 back (BMW radio/BT audio returns without a reboot).
+    pumpFor(daemon, phone, 800);
+    CHECK(!daemon.inputBridge()->owned() || plat::pathExists(touch_blocked));
     daemon.stop();
+    CHECK(!plat::pathExists(touch_blocked));
     CHECK(!daemon.isStarted());
     CHECK(!plat::pathExists(state_file));
     CHECK(daemon.audioRoutes() == NULL);

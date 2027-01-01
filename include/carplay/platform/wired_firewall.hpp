@@ -47,6 +47,7 @@ static const char* const kDefaultInterface = "carplay0";
 // hostapd). Separate chains so the wired and wireless holes never clobber each other.
 static const char* const kWirelessChainIn = "ENTRYCARPLAY_WIN";
 static const char* const kWirelessChainOut = "ENTRYCARPLAY_WOUT";
+static const char* const kTouchChain = "ENTRYCARPLAY_TOUCH";
 }  // namespace wired_firewall
 
 /// alpha.9: defaults for the wireless AP hole (enabled, IPv6 + IPv4, ENTRYCARPLAY_WIN/WOUT, no
@@ -56,6 +57,11 @@ static const char* const kWirelessChainOut = "ENTRYCARPLAY_WOUT";
 /// from ip_local_port_range (32768..), and the hostapd backend's udhcpd needs DHCP (UDP 67).
 struct WiredFirewallConfig;
 WiredFirewallConfig makeWirelessFirewallConfig();
+
+/// The other way round: a rule that drops the touchscreen's packets before iDrive gets them, while CarPlay has the
+/// screen. EvoTouch reads them from an AF_PACKET socket, which is served first. Only for a car without our menu
+/// (#110); with it, the plugin switches iDrive's touchscreen off itself (idrive_touch.hpp).
+WiredFirewallConfig makeTouchFirewallConfig(uint16_t touch_port);
 
 enum FirewallCmdKind {
     kFwCmdMustSucceed = 0,   // non-zero exit fails the sequence (retried a bounded number of times)
@@ -82,6 +88,7 @@ struct WiredFirewallConfig {
     std::string interface_name;      // default "carplay0"
     std::string chain_in;            // default ENTRYCARPLAY_IN
     std::string chain_out;           // default ENTRYCARPLAY_OUT
+    uint16_t drop_udp_port;          // not 0: chain_in drops this port on every interface, nothing else
     int command_timeout_ms;          // per command (default 3000)
     int poll_interval_ms;            // child poll period (default 20)
     int must_succeed_retries;        // extra attempts for a failed must-succeed command (default 2)

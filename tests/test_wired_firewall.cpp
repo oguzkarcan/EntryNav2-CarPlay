@@ -103,6 +103,26 @@ TEST_CASE(setupAndTeardownCommandsAreScopedAndIdempotent) {
     }
 }
 
+TEST_CASE(touchFirewallDropsOnlyTheTouchscreenPort) {
+    const plat::WiredFirewallConfig cfg = plat::makeTouchFirewallConfig(30567U);
+    CHECK(cfg.enabled);
+    CHECK(!cfg.ipv6);
+    CHECK(cfg.ipv4);
+    const std::vector<plat::FirewallCommand> up = plat::buildFirewallSetupCommands(cfg, "/x/iptables");
+    REQUIRE(up.size() == 5U);
+    CHECK_EQ(std::string("/x/iptables -N ENTRYCARPLAY_TOUCH"), up[0].toString());
+    CHECK_EQ(std::string("/x/iptables -F ENTRYCARPLAY_TOUCH"), up[1].toString());
+    CHECK_EQ(std::string("/x/iptables -A ENTRYCARPLAY_TOUCH -p udp --dport 30567 -j DROP"), up[2].toString());
+    CHECK_EQ(std::string("/x/iptables -D INPUT -j ENTRYCARPLAY_TOUCH"), up[3].toString());
+    CHECK_EQ(std::string("/x/iptables -I INPUT 1 -j ENTRYCARPLAY_TOUCH"), up[4].toString());
+    const std::vector<plat::FirewallCommand> down = plat::buildFirewallTeardownCommands(cfg, "/x/iptables");
+    REQUIRE(down.size() == 4U);
+    CHECK_EQ(std::string("/x/iptables -F ENTRYCARPLAY_TOUCH"), down[0].toString());
+    CHECK_EQ(std::string("/x/iptables -D INPUT -j ENTRYCARPLAY_TOUCH"), down[1].toString());
+    CHECK_EQ(std::string("/x/iptables -F ENTRYCARPLAY_TOUCH"), down[2].toString());
+    CHECK_EQ(std::string("/x/iptables -X ENTRYCARPLAY_TOUCH"), down[3].toString());
+}
+
 TEST_CASE(binaryResolution) {
     std::vector<std::string> cands;
     cands.push_back("/usr/sbin/ip6tables");
