@@ -81,6 +81,11 @@ public:
     }
 
     bool showing() const { return showing_; }
+    // The maneuver on the cluster, and how much of the graph it went out with. Only while showing().
+    ClusterManeuver shownManeuver() const {
+        return ClusterManeuver(shown_.direction, shown_.road, shown_.distanceText, shown_.distanceUnit);
+    }
+    RouteGraph::Extent extent() const { return extent_; }
     bool sentAny() const { return sentAny_; }
     bool lastCancelOk() const { return cancelOk_; }
     Stop stopped() const { return stop_; }

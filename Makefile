@@ -74,7 +74,24 @@ $(warning EVO=1 ignored: vehicle sources are only built for TARGET_OS=linux)
 endif
 endif
 
+# The phone's cluster map, decoded in software (third_party/openh264/README.md). Outside code: its warnings are not ours.
+H264_DIR := third_party/openh264/codec
+H264_SRCS :=
+H264_ASMS :=
+H264_FLAGS := -w -I$(H264_DIR)/api/wels -I$(H264_DIR)/common/inc -I$(H264_DIR)/decoder/core/inc -I$(H264_DIR)/decoder/plus/inc
+ifeq ($(TARGET_OS),linux)
+H264_SRCS := $(sort $(wildcard $(H264_DIR)/common/src/*.cpp $(H264_DIR)/decoder/core/src/*.cpp $(H264_DIR)/decoder/plus/src/*.cpp))
+ifneq ($(findstring arm,$(shell $(CXX) -dumpmachine)),)
+H264_FLAGS += -DHAVE_NEON
+H264_ASMS := $(filter-out %/arm_arch_common_macro.S,$(sort $(wildcard $(H264_DIR)/common/arm/*.S $(H264_DIR)/decoder/core/arm/*.S)))
+endif
+endif
+H264_OBJS := $(patsubst %.cpp,$(BUILD_DIR)/h264_%.o,$(notdir $(H264_SRCS))) $(patsubst %.S,$(BUILD_DIR)/h264asm_%.o,$(notdir $(H264_ASMS)))
+vpath %.cpp $(sort $(dir $(H264_SRCS)))
+vpath %.S $(sort $(dir $(H264_ASMS)))
+
 PLATFORM_OBJS := \
+	$(H264_OBJS) \
 	$(patsubst src/platform/%.cpp,$(BUILD_DIR)/plat_%.o,$(PLATFORM_CPP_SRCS)) \
 	$(patsubst src/platform/evo/%.cpp,$(BUILD_DIR)/evo_%.o,$(EVO_CPP_SRCS))
 
@@ -128,6 +145,14 @@ $(BUILD_DIR)/core_%.o: src/core/%.cpp | $(BUILD_DIR)
 
 $(BUILD_DIR)/plat_%.o: src/platform/%.cpp | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(PIC_FLAG) $(DEPFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/h264_%.o: %.cpp | $(BUILD_DIR)
+	$(CXX) $(filter-out -Wall -Wextra -Werror,$(CXXFLAGS)) $(H264_FLAGS) $(PIC_FLAG) $(DEPFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/h264asm_%.o: %.S | $(BUILD_DIR)
+	$(CC) $(filter -march=% -mfpu=% -mfloat-abi=%,$(CXXFLAGS)) $(H264_FLAGS) -I$(H264_DIR)/common/arm -c $< -o $@
+
+$(BUILD_DIR)/plat_cluster_map_decoder.o: CPPFLAGS += -I$(H264_DIR)/api/wels
 
 $(BUILD_DIR)/evo_%.o: src/platform/evo/%.cpp | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(PIC_FLAG) $(DEPFLAGS) -c $< -o $@

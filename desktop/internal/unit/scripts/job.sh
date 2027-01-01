@@ -13,7 +13,7 @@ run_script() {
 # Settings and pairings. Logs and crash markers are not here: an old one must not come back.
 SETTINGS="carplay.conf carplay.conf.bak usb autostart entry-direct vehicle identity.bin
 controllers.bin accessory_ltpk.key controller_pairings.tsv lockdown_pairings.bin keep_logs
-wireless_dongle car_speakers role_swap.disabled kombi-off enable-home-bar update-pubkey.hex
+wireless_dongle car_speakers role_swap.disabled kombi-off cluster_map enable-home-bar update-pubkey.hex
 fast_restart.disabled app.disable killswitch oem_icon.png"
 
 ROLL=$JOB/rollback

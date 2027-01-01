@@ -93,6 +93,7 @@ struct RouteGuidanceSnapshot {
     std::string distance;
     std::string unit;
     std::string street;
+    std::string source;  ///< The app that guides, as the phone names it; empty: not told. No change by itself.
 
     RouteGuidanceSnapshot()
         : active(false),
@@ -103,7 +104,8 @@ struct RouteGuidanceSnapshot {
           roundabout(),
           distance(),
           unit(),
-          street() {}
+          street(),
+          source() {}
 };
 
 /// Maps Apple iAP2 RouteGuidance maneuver type enum (0..53) to KombiDirection.
@@ -157,6 +159,7 @@ private:
     bool has_next_index_;
     uint16_t next_index_;
     std::string current_road_;
+    std::string source_;
     std::string distance_str_;
     uint32_t distance_raw_;
     bool has_distance_raw_;

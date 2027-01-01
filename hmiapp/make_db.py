@@ -110,6 +110,7 @@ TEXTS = {
     67: "Cluster navigation (experimental)",
     68: "Apple CarPlay: Connection failed",
     69: "Connection failed - use USB cable",
+    70: "Cluster map (experimental)",
 }
 
 # Per-language overrides for iDrive OSD menus (falls back to English TEXTS for any omitted ID).
@@ -166,6 +167,7 @@ LANG_TEXTS = {
         67: "Kombi-Navigation (experimentell)",
         68: "Apple CarPlay: Verbindungsfehler",
         69: "Verbindung fehlgeschlagen - USB-Kabel nutzen",
+        70: "Kombi-Karte (experimentell)",
     },
     "it": {
         2: "Apple CarPlay: connessione...",
@@ -219,6 +221,7 @@ LANG_TEXTS = {
         67: "Navigatore nel cruscotto",
         68: "Apple CarPlay: connessione fallita",
         69: "Connessione fallita - usa il cavo USB",
+        70: "Mappa nel cruscotto (sperimentale)",
     },
     "tr": {
         2: "Apple CarPlay: Bağlanıyor...",
@@ -272,6 +275,7 @@ LANG_TEXTS = {
         67: "Kadranda navigasyon (deneysel)",
         68: "Apple CarPlay: Bağlantı başarısız",
         69: "Bağlantı başarısız - USB kablo kullan",
+        70: "Kadranda harita (deneysel)",
     },
 }
 

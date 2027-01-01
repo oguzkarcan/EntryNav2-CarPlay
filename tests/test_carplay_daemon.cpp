@@ -1772,6 +1772,7 @@ struct MockBmwEnv {
     std::vector<unsigned> triggered_events;
     std::vector<unsigned> updated_text_models;
     std::vector<void*> posted_runnables;
+    std::vector<std::pair<unsigned, bool> > shown_or_hidden;  // component, visible
     bool base_on_init_called;
     bool base_on_finalize_called;
     bool dtor_called;
@@ -1810,6 +1811,18 @@ struct MockBmwEnv {
             }
         }
         return NULL;
+    }
+
+    /// How often that component was shown or hidden, and in `visible` what came last.
+    size_t timesShownOrHidden(unsigned comp_id, bool* visible) const {
+        size_t n = 0U;
+        for (size_t i = 0U; i < shown_or_hidden.size(); ++i) {
+            if (shown_or_hidden[i].first == comp_id) {
+                *visible = shown_or_hidden[i].second;
+                ++n;
+            }
+        }
+        return n;
     }
 
     bool invokeAction(unsigned action_id) const {
@@ -1906,7 +1919,11 @@ void mockUpdateText(void*, unsigned /*model_id*/, const plat::BmwTextIdStorage& 
 }
 void mockUpdateImage(void*, unsigned, const plat::BmwImageIdStorage&) {}
 void mockUpdateBool(void*, unsigned, bool) {}
-void mockSetProperty(void*, unsigned, unsigned, const plat::BmwParcelStorage&) {}
+void mockSetProperty(void*, unsigned comp_id, unsigned prop_id, const plat::BmwParcelStorage& p) {
+    if (g_mock_bmw != NULL && prop_id == plat::rhmi::kPropVisible) {
+        g_mock_bmw->shown_or_hidden.push_back(std::make_pair(comp_id, p.storage[0] != 0U));
+    }
+}
 void mockCdsAdd(void*, plat::BmwBasicStringChar&, unsigned, const plat::BmwCdsDelegate& d) {
     if (g_mock_bmw != NULL && g_mock_bmw->cds_count < 12U) {
         g_mock_bmw->cds[g_mock_bmw->cds_count++] = d;
@@ -2071,7 +2088,7 @@ TEST_CASE(testHmiPluginAbiAndMockFramework) {
     REQUIRE(on_init_hook != NULL);
     CHECK(on_init_hook(app));
     CHECK(mock_env.base_on_init_called);
-    CHECK_EQ(static_cast<size_t>(10U), mock_env.action_count);
+    CHECK_EQ(static_cast<size_t>(11U), mock_env.action_count);
     CHECK_EQ(static_cast<size_t>(4U), mock_env.state_count);
     CHECK(mock_env.findAction(plat::rhmi::kActStart) != NULL);
     CHECK(mock_env.findAction(plat::rhmi::kActStop) != NULL);
@@ -4100,6 +4117,24 @@ TEST_CASE(experimentalSettingsRestartCarPlay) {
     CHECK(plat::pathExists(kombi_off));
     CHECK(mock_env.invokeAction(plat::rhmi::kActKombi));
     CHECK(!plat::pathExists(kombi_off));
+    // The cluster's map is not in the menu until carplayd has found the cluster on Ethernet.
+    bool map_offered = true;
+    CHECK_EQ(static_cast<size_t>(1U), mock_env.timesShownOrHidden(plat::rhmi::kClusterMapBox, &map_offered));
+    CHECK(!map_offered);
+    REQUIRE(plat::writeFileAtomic(dir + "/ethernet_cluster", NULL, 0U));
+    invokeRunnableObj(status_run);
+    invokeRunnableObj(status_run);
+    CHECK_EQ(static_cast<size_t>(2U), mock_env.timesShownOrHidden(plat::rhmi::kClusterMapBox, &map_offered));
+    CHECK(map_offered);
+    // It needs a restart, and switching it gives it another try.
+    REQUIRE(plat::writeFileAtomic(dir + "/cluster_map_up", reinterpret_cast<const uint8_t*>("3"), 1U));
+    CHECK(mock_env.invokeAction(plat::rhmi::kActClusterMap));
+    CHECK(plat::pathExists(dir + "/cluster_map"));
+    CHECK(!plat::pathExists(dir + "/cluster_map_up"));
+    invokeRunnableObj(status_run);
+    CHECK(mock_env.invokeAction(plat::rhmi::kActClusterMap));
+    CHECK(!plat::pathExists(dir + "/cluster_map"));
+    invokeRunnableObj(status_run);
 
     // CarPlay on, but the car is in reverse: wait, then stop and start again.
     CHECK(mock_env.invokeAction(plat::rhmi::kActStart));
@@ -4108,6 +4143,11 @@ TEST_CASE(experimentalSettingsRestartCarPlay) {
     char state[64];
     snprintf(state, sizeof(state), "connected %d 0\n", static_cast<int>(pid1));
     REQUIRE(plat::writeFileAtomic(state_file, reinterpret_cast<const uint8_t*>(state), strlen(state)));
+    for (int i = 0; i < 2; ++i) {
+        CHECK(mock_env.invokeAction(plat::rhmi::kActKombi));
+        invokeRunnableObj(status_run);
+        CHECK(!plat::pathExists(stop_file));
+    }
     const uint16_t reverse[] = {'{', '"', 'g', 'e', 'a', 'r', '"', ':',
                                 static_cast<uint16_t>('0' + plat::kReverseGear), '}', 0U};
     const uint16_t drive[] = {'{', '"', 'g', 'e', 'a', 'r', '"', ':', '0', '}', 0U};
@@ -4152,6 +4192,13 @@ TEST_CASE(experimentalSettingsRestartCarPlay) {
     CHECK(pid3 > 1);
     invokeRunnableObj(status_run);
     CHECK(!plat::pathExists(stop_file));
+    // With the cluster's map on, the arrows' setting starts it again too: the phone is asked for the map only then.
+    snprintf(state, sizeof(state), "connected %d 0\n", static_cast<int>(pid3));
+    REQUIRE(plat::writeFileAtomic(state_file, reinterpret_cast<const uint8_t*>(state), strlen(state)));
+    REQUIRE(plat::writeFileAtomic(dir + "/cluster_map", NULL, 0U));
+    CHECK(mock_env.invokeAction(plat::rhmi::kActKombi));
+    invokeRunnableObj(status_run);
+    CHECK(plat::pathExists(stop_file));
     if (pid3 > 1) {
         kill(pid3, SIGKILL);
         CHECK(waitForPidReaped(pid3, app_log, 2000));
@@ -4924,6 +4971,38 @@ TEST_CASE(aDongleIsOfferedOnlyCallRatesForCalls) {
         REQUIRE(daemon.start());
         CHECK_EQ(dongle != 0, daemon.airplayConfig().call_at_call_rate);
         CHECK_EQ(dongle != 0, daemon.airplayConfig().without_8khz);
+        daemon.stop();
+        removeTempDir(dir);
+    }
+}
+
+// The phone is asked for the cluster's map only when the driver wants it, and not after it ended everything three times.
+TEST_CASE(daemonAsksForTheClusterMapOnlyWhenSwitchedOn) {
+    struct Case {
+        bool kombi, off, on;
+        const char* ends;
+        bool asks;
+    };
+    static const Case kCases[] = {
+        {true, false, false, NULL, false}, {true, false, true, NULL, true},  {true, false, true, "2", true},
+        {true, false, true, "3", false},   {true, true, true, NULL, false}, {false, false, true, NULL, false},
+    };
+    for (size_t i = 0; i < sizeof(kCases) / sizeof(kCases[0]); ++i) {
+        const Case& c = kCases[i];
+        const std::string dir = makeTempDir("daemon_cluster_map");
+        plat::CarPlayDaemonConfig cfg = quietDaemonConfig(dir);
+        cfg.kombi_config.enabled = c.kombi;
+        cfg.kombi_config.off_file = dir + "/kombi-off";
+        cfg.kombi_ethernet_config.map.on_file = dir + "/cluster_map";
+        cfg.kombi_ethernet_config.map.up_file = dir + "/cluster_map_up";
+        if (c.off) REQUIRE(plat::writeFileAtomic(dir + "/kombi-off", NULL, 0U));
+        if (c.on) REQUIRE(plat::writeFileAtomic(dir + "/cluster_map", NULL, 0U));
+        if (c.ends != NULL) {
+            REQUIRE(plat::writeFileAtomic(dir + "/cluster_map_up", reinterpret_cast<const uint8_t*>(c.ends), 1U));
+        }
+        plat::CarPlayDaemon daemon(cfg);
+        REQUIRE(daemon.start());
+        CHECK_EQ(c.asks, daemon.airplayConfig().has_cluster);
         daemon.stop();
         removeTempDir(dir);
     }

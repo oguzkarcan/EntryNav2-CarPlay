@@ -398,6 +398,40 @@ TEST_CASE(iap2GuidanceKeepsManeuversThroughAGapAndOnLongRoutes) {
              iap2::RouteGuidanceTracker::describeFrame(f));
 }
 
+TEST_CASE(iap2GuidanceNamesTheGuidingApp) {
+    iap2::RouteGuidanceTracker t;
+    CHECK(t.snapshot().source.empty());
+    iap2::ParameterList by;
+    by.addU8(1U, 5U);
+    by.addString(19U, "Google Maps");
+    iap2::Frame f;
+    REQUIRE(iap2::Frame::build(iap2::msg::kRouteGuidanceUpdate, by, f));
+    t.feedFrame(f);
+    CHECK_EQ(std::string("Google Maps"), t.snapshot().source);
+    CHECK_EQ(std::string("0x5201 params=1,19 state=5 by=Google Maps"), iap2::RouteGuidanceTracker::describeFrame(f));
+    // Google Maps gives its name only as a route begins: an empty one after it does not take it away, another one does.
+    iap2::ParameterList unnamed;
+    unnamed.addU8(1U, 5U);
+    unnamed.addString(19U, "");
+    REQUIRE(iap2::Frame::build(iap2::msg::kRouteGuidanceUpdate, unnamed, f));
+    t.feedFrame(f);
+    CHECK_EQ(std::string("Google Maps"), t.snapshot().source);
+    iap2::ParameterList other;
+    other.addU8(1U, 5U);
+    other.addString(19U, "Maps");
+    REQUIRE(iap2::Frame::build(iap2::msg::kRouteGuidanceUpdate, other, f));
+    t.feedFrame(f);
+    CHECK_EQ(std::string("Maps"), t.snapshot().source);
+    iap2::ParameterList ended;  // the map stays up for a moment after the route
+    ended.addU8(1U, 0U);
+    REQUIRE(iap2::Frame::build(iap2::msg::kRouteGuidanceUpdate, ended, f));
+    t.feedFrame(f);
+    CHECK(!t.snapshot().active);
+    CHECK_EQ(std::string("Maps"), t.snapshot().source);
+    t.reset();
+    CHECK(t.snapshot().source.empty());
+}
+
 TEST_CASE(kombiMostRefreshesTextWithoutShowingFieldsAgain) {
     plat::KombiMostHud hud(plainConfig());
     MockVmostPort port;

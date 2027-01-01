@@ -1323,7 +1323,16 @@ bool testGoldenRealSocketE2eAndReconnect() {
         // 1 hidSendReport + 2 requestSiri (action 2 & 3) + 1 iAPSendMessage + 1 forceKeyFrame = 5
         std::vector<rtsp::Request> ev_reqs;
         CHECK_TRUE(phone.readEventCommands(5, ev_reqs));
-        CHECK_TRUE(server.activeSession()->events().responsesReceived() == 6U);
+        // The cluster's screen is asked by the id /info gave it.
+        CHECK_TRUE(server.requestKeyFrame(111));
+        std::vector<rtsp::Request> cluster_req;
+        CHECK_TRUE(phone.readEventCommands(1, cluster_req));
+        bplist::Value cluster_cmd;
+        CHECK_TRUE(bplist::decode(cluster_req[0].body, cluster_cmd));
+        CHECK_TRUE(strAt(cluster_cmd, "type") == "forceKeyFrame");
+        const bplist::Value* cluster_params = cluster_cmd.find("params");
+        CHECK_TRUE(cluster_params != NULL && strAt(*cluster_params, "uuid") == info::kAltDisplayUuid);
+        CHECK_TRUE(server.activeSession()->events().responsesReceived() == 7U);
     }
 
     // 15. POST /feedback
@@ -1855,6 +1864,62 @@ bool testScreenClosedByPeerMayReopen() {
     while (server.hasActiveSession() && plat::monotonicMillis() < deadline) rig.reactor.runOnce(5);
     CHECK_TRUE(!server.hasActiveSession());
     CHECK_TRUE(rig.listener.ended_count == 1);
+    server.stop();
+    return true;
+}
+
+// The cluster screen is an extra: a broken or closed one leaves the session and the main screen.
+bool testClusterScreenLossKeepsMainScreen() {
+    Rig rig("cluster_screen");
+    CHECK_TRUE(rig.ok);
+    RecordingSink sink;
+    plat::MediaEngineConfig me_cfg;
+    me_cfg.screen_reopen_ms = 250;
+    plat::MediaEngine media_engine(rig.reactor, sink, me_cfg);
+    info::AirPlayConfig cfg = info::bmwEntryNav2_800x480(false);
+    cfg.has_cluster = true;
+    cfg.cluster = info::DisplayConfig(480, 240);
+    plat::SessionServer server(rig.reactor, cfg, rig.identity, rig.store,
+                               rig.rng, rig.listener, media_engine, NULL, quietServerConfig());
+    CHECK_TRUE(server.start(plat::Address::ipv4Loopback(0)));
+    NetPhoneClient phone(rig.reactor, "cl-ltsk", "5C5C5C5C-0000-4000-8000-00000000000B", "cl-eph");
+    CHECK_TRUE(pairAndVerify(phone, plat::Address::ipv4Loopback(server.controlPort()), "cl-srp"));
+
+    std::vector<bplist::Value> resp;
+    CHECK_TRUE(setupStreams(phone, std::vector<bplist::Value>(1, screenEntry(110, 600)), resp));
+    CHECK_TRUE(resp.size() == 1U);
+    plat::TcpConnection main_scr;
+    CHECK_TRUE(connectTcp(rig.reactor, main_scr, static_cast<uint16_t>(intAt(resp[0], "dataPort"))));
+
+    for (int round = 0; round < 2; ++round) {
+        const int id = 700 + round;
+        CHECK_TRUE(setupStreams(phone, std::vector<bplist::Value>(1, screenEntry(111, id)), resp));
+        CHECK_TRUE(resp.size() == 1U);
+        plat::TcpConnection alt;
+        CHECK_TRUE(connectTcp(rig.reactor, alt, static_cast<uint16_t>(intAt(resp[0], "dataPort"))));
+        CHECK_TRUE(phone.sendAll(
+            alt, buildSealedScreenFrame(phone.streamOutputKey(id), 0, lengthPrefixedNal(20, 0x65))));
+        pump(rig.reactor, 10);
+        CHECK_TRUE(sink.video_frames.back().type == 111);
+        CHECK_TRUE(media_engine.activeScreenCount() == 2U);
+        if (round == 0) {
+            alt.close();
+        } else {  // sealed with the wrong key: fails to decrypt
+            CHECK_TRUE(phone.sendAll(
+                alt, buildSealedScreenFrame(phone.streamOutputKey(600), 1, lengthPrefixedNal(20, 0x41))));
+        }
+        const int64_t until = plat::monotonicMillis() + 400;
+        while (plat::monotonicMillis() < until) rig.reactor.runOnce(5);
+        CHECK_TRUE(server.hasActiveSession());
+        CHECK_TRUE(media_engine.activeScreenCount() == 1U);
+        CHECK_TRUE(sink.screen_active.back().first == 111 && !sink.screen_active.back().second);
+    }
+    const size_t before = sink.video_frames.size();
+    CHECK_TRUE(phone.sendAll(
+        main_scr, buildSealedScreenFrame(phone.streamOutputKey(600), 0, lengthPrefixedNal(20, 0x65))));
+    pump(rig.reactor, 10);
+    CHECK_TRUE(sink.video_frames.size() == before + 1U);
+    CHECK_TRUE(sink.video_frames.back().type == 110);
     server.stop();
     return true;
 }
@@ -2436,6 +2501,7 @@ int main() {
     runTest("backpressureOverflowAndScreenErrorCleanup", &testBackpressureOverflowAndScreenErrorCleanup);
     runTest("screenStreamEdgeCases", &testScreenStreamEdgeCases);
     runTest("screenClosedByPeerMayReopen", &testScreenClosedByPeerMayReopen);
+    runTest("clusterScreenLossKeepsMainScreen", &testClusterScreenLossKeepsMainScreen);
     runTest("sinkClosesSessionFromStreamCallbacks", &testSinkClosesSessionFromStreamCallbacks);
     runTest("iapTunnelReconnectAndErrors", &testIapTunnelReconnectAndErrors);
     runTest("microphoneStartAndFeedbackWireForm", &testMicrophoneStartAndFeedbackWireForm);

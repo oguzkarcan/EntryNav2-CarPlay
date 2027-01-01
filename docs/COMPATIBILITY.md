@@ -102,7 +102,7 @@ The first row is the car the project is developed on. The others are what their 
 | F48 X1, 2019 | `201811150004` | not recorded | works over USB with sound on the car's speakers |
 | F48 X1, 2019, unit without Wi-Fi | `202402191339` | not recorded | works over USB; a wireless dongle works with sound over the car's Bluetooth ([#72](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/72)) |
 | F39 X2, 2019, unit without Wi-Fi | not given | 10.25-inch, 1440×540 | works over USB ([discussion #74](https://github.com/oguzkarcan/EntryNav2-CarPlay/discussions/74)) |
-| F44 2 Series Gran Coupé, 2020 | `202012141616` | not recorded | works; arrows on its Ethernet cluster are being tested ([#73](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/73)) |
+| F44 2 Series Gran Coupé, 2020 | `202012141616` | not recorded | works; arrows, compass and the experimental map on its Ethernet cluster ([#73](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/73)) |
 | F36 4 Series, 2017 | `201701181802` | not recorded | CarPlay runs; the CarPlay menu appeared after iDrive's app system was switched on by coding ([#58](https://github.com/oguzkarcan/EntryNav2-CarPlay/issues/58)) |
 
 Not tried by anyone yet: a car with **factory CarPlay** already working.

@@ -209,7 +209,7 @@ std::string contents(const std::string& path) {
 
 // A temporary folder with the setting, marker, coding and neighbour files, and the log of one test.
 struct Place {
-    std::string dir, off, marker, navigation, arp;
+    std::string dir, off, marker, navigation, arp, found;
     Place() {
         char name[] = "/tmp/kombi-ethXXXXXX";
         dir = mkdtemp(name) != NULL ? name : "/tmp";
@@ -217,6 +217,7 @@ struct Place {
         marker = dir + "/kombi-up";
         navigation = dir + "/navigation";
         arp = dir + "/arp";
+        found = dir + "/found";
         put(navigation, "0\n");  // no BMW navigation, as in the car of issue #73
         bmwSays(-1);
         g_bmw_asked = 0;
@@ -232,6 +233,7 @@ struct Place {
         plat::removeFile(marker);
         plat::removeFile(navigation);
         plat::removeFile(arp);
+        plat::removeFile(found);
         plat::removeDirectory(dir);
     }
     plat::KombiEthernetConfig config() const {
@@ -240,6 +242,7 @@ struct Place {
         c.marker_file = marker;
         c.navigation_file = navigation;
         c.arp_file = arp;
+        c.found_file = found;
         c.cluster_address = "127.0.0.1";
         c.fallback_port = 1;  // nobody there
         c.link_timeout_ms = 500;
@@ -951,7 +954,21 @@ TEST_CASE(noEthernetClusterNothingSentAndMostUntouched) {
         CHECK_EQ(0, k.connections());
         CHECK_EQ(static_cast<size_t>(1), loggedTimes("no Ethernet cluster found"));
         CHECK(!plat::pathExists(p.marker));
+        CHECK(!plat::pathExists(p.found));  // the menu does not offer the map
     }
+}
+
+// The menu offers the map from then on, also while CarPlay is off.
+TEST_CASE(anEthernetClusterIsNotedForTheMenu) {
+    FakeKombi k;
+    Place p;
+    {
+        Hud h(p.config(), k.port());
+        REQUIRE(h.hud.start());
+        CHECK(eventually([&p]() { return plat::pathExists(p.found); }, 5.0));
+        h.hud.stop();
+    }
+    CHECK(plat::pathExists(p.found));
 }
 
 TEST_CASE(unannouncedClusterIsTriedAtTheUsualPort) {
@@ -965,9 +982,11 @@ TEST_CASE(unannouncedClusterIsTriedAtTheUsualPort) {
     REQUIRE(h.hud.start());
     usleep(1300000);
     CHECK_EQ(0, k.connections());  // nothing to show yet
+    CHECK(!plat::pathExists(p.found));
     h.hud.updateGuidance(turn(iap2::kKombiDirLeft, "ELM ST", "300", "m"));
     CHECK(settles(k, kWhole));
     CHECK(logged("(not announced, the usual port answers)"));
+    CHECK(plat::pathExists(p.found));
 }
 
 TEST_CASE(aNewAnnouncementMovesTheArrow) {

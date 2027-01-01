@@ -48,6 +48,8 @@ public:
           answerAfterMs_(0),
           refuseUntil_(0),
           refuseCode_(1),
+          refusedMethod_(0),
+          refusedModel_(0),
           instances_(false),
           instance_(0),
           createCode_(0),
@@ -92,6 +94,13 @@ public:
         lock();
         refused_.insert(n);
         refuseCode_ = code;
+        unlock();
+    }
+    // Every request of that method with a model of that type is refused with code 0x26; method 0: none.
+    void refuseModel(uint16_t method, uint8_t type) {
+        lock();
+        refusedMethod_ = method;
+        refusedModel_ = type;
         unlock();
     }
     // From now on the cluster has no guidance instance, as without BMW's navigation or after its own restart: a request
@@ -270,7 +279,7 @@ private:
                 break;
             }
             const uint32_t length = static_cast<uint32_t>(h[4]) << 24 | h[5] << 16 | h[6] << 8 | h[7];
-            if (length < 8 || length > 65536) {
+            if (length < 8 || length > (1U << 20)) {
                 break;
             }
             Seen s;
@@ -298,6 +307,9 @@ private:
                 if (!code && answer.size() >= 4) {
                     f->instance_ = handleOf(answer);
                 }
+            } else if (f->refusedMethod_ != 0 && s.method == f->refusedMethod_ && s.body.size() > 8 &&
+                       s.body[8] == f->refusedModel_) {
+                code = 0x26;
             } else if (f->instances_ && !refused && (!f->instance_ || handleOf(s.body) != f->instance_)) {
                 type = 0x81;
                 code = 0x21;
@@ -351,6 +363,8 @@ private:
     int answerAfterMs_;
     double refuseUntil_;
     uint8_t refuseCode_;
+    uint16_t refusedMethod_;
+    uint8_t refusedModel_;
     bool instances_;     // requests are checked against instance_
     uint32_t instance_;  // its handle; 0: none
     uint8_t createCode_;

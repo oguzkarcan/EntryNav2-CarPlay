@@ -17,6 +17,7 @@
       <raAction id="33"/>
       <raAction id="49"/>
       <raAction id="54"/>
+      <raAction id="57"/>
       <hmiAction id="25" target="12"/>
     </actions>
     <models>
@@ -42,6 +43,7 @@
       <raBoolModel id="45"/>
       <raBoolModel id="47"/>
       <raBoolModel id="55"/>
+      <raBoolModel id="58"/>
       <textIdModel id="39" textId="17">
         <synonyms/>
       </textIdModel>
@@ -52,6 +54,9 @@
         <synonyms/>
       </textIdModel>
       <textIdModel id="56" textId="67">
+        <synonyms/>
+      </textIdModel>
+      <textIdModel id="59" textId="70">
         <synonyms/>
       </textIdModel>
       <textIdModel id="42" textId="31">
@@ -112,6 +117,7 @@
           <checkbox action="33" id="74" model="45" text="Wireless dongle" textModel="46"/>
           <checkbox action="49" id="75" model="47" text="Car speakers" textModel="48"/>
           <checkbox action="54" id="76" model="55" text="Cluster navigation (experimental)" textModel="56"/>
+          <checkbox action="57" id="77" model="58" text="Cluster map (experimental)" textModel="59"/>
           <checkbox action="27" id="69" model="41" text="Keep logs" textModel="42"/>
           <button action="28" id="72" model="43" text="Copy logs to USB stick"/>
           <button action="29" id="73" model="44" text="Update from USB stick"/>

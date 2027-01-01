@@ -211,6 +211,7 @@ Accessory (HU)                                          iPhone (BT RFCOMM)
 | `10` / `11` / `12` | Distance to the **next maneuver**: metres / text / units | cluster distance |
 | `13` | ManeuverCurrentList (u16 each; the first is the current one) | cluster arrow and street |
 | `15` | BeingShownInApp (flag, not an index) | not used |
+| `19` | Name of the app that guides (`Maps` with every message, `Google Maps` only as a route begins) | where the phone's cluster map is cut (`cluster_map_screen.cpp`) |
 
 `0x5202` RouteGuidanceManeuverUpdate: `1` index, `2` description, `3` type, `4` road after the maneuver,
 `5` / `6` / `7` step length in metres / text / units, `8` driving side (u8: 0 right-hand traffic, 1

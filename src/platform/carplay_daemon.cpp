@@ -12,6 +12,8 @@
 #include <process.h>
 #endif
 
+#include "carplay/platform/cluster_map_screen.hpp"
+#include "carplay/platform/cluster_map_view.hpp"
 #include "carplay/platform/file_util.hpp"
 #include "carplay/platform/kept_log.hpp"
 #include "carplay/platform/log.hpp"
@@ -205,6 +207,7 @@ CarPlayDaemon::CarPlayDaemon(const CarPlayDaemonConfig& config)
       touch_(),
       input_bridge_(NULL),
       route_guidance_(),
+      cluster_decoder_(),
       kombi_hud_(config.kombi_config),
       kombi_eth_(ethernetKombiConfig(config.kombi_ethernet_config, config.kombi_config)),
       kombi_attached_(false),
@@ -445,6 +448,7 @@ bool CarPlayDaemon::start() {
     airplay_config_.disable_audio_output = config_.audio_over_bluetooth;
     airplay_config_.call_at_call_rate = config_.dongle_calls;
     airplay_config_.without_8khz = config_.dongle_calls;
+    askForMap();
     if (config_.audio_over_bluetooth) {
         CARPLAY_LOG_INFO("audio", "audio route: audio_output=bluetooth: CarPlay audio not offered; "
                          "the iPhone keeps audio on Bluetooth (BMW BT source; the wired iAP2 "
@@ -577,6 +581,9 @@ bool CarPlayDaemon::start() {
             knob_.setPeer(&kombi_hud_);
             kombi_attached_ = true;
             kombi_eth_.attachMost(&kombi_hud_);
+            if (airplay_config_.has_cluster && cluster_decoder_.start()) {
+                kombi_eth_.setMap(&cluster_decoder_);
+            }
             kombi_eth_.start();
         }
         knob_.setGearCallback(&CarPlayDaemon::gearThunk, this);
@@ -847,6 +854,7 @@ void CarPlayDaemon::stop() {
         kombi_attached_ = false;
     }
     kombi_eth_.stop();
+    cluster_decoder_.stop();
     route_guidance_.reset();
     kombi_hud_.onSessionEnded();
     kombi_eth_.onSessionEnded();
@@ -1316,8 +1324,26 @@ void CarPlayDaemon::stepGuidanceWatch(int64_t now_ms) {
     }
 }
 
+/// The phone's map for the cluster (cluster_map_view.hpp), when the driver switched it on. The phone reads what it is
+/// asked for only as a session begins: the menu starts CarPlay again after a change.
+void CarPlayDaemon::askForMap() {
+    const ClusterMapConfig& map = config_.kombi_ethernet_config.map;
+    if (!config_.kombi_config.enabled || pathExists(config_.kombi_config.off_file) || !pathExists(map.on_file)) {
+        return;
+    }
+    const int bad_ends = clusterMapBadEnds(map.up_file);
+    if (bad_ends < kClusterMapBadEnds) {
+        askForClusterMap(airplay_config_);
+    }
+    CARPLAY_LOG_INFO("cluster-map", "map for the cluster: %s (%d end(s) without a word while it had just come up)",
+                     airplay_config_.has_cluster ? "asking the phone" : "off", bad_ends);
+}
+
 void CarPlayDaemon::onTimer(uint32_t /*timer_id*/) {
     stepMediaRecall();
+    if (server_ != NULL && server_->hasActiveSession() && cluster_decoder_.needsKeyFrame(monotonicMillis())) {
+        server_->requestKeyFrame(info::kStreamTypeAltScreen);
+    }
     stepVisibility();
     stepAudioSource();
     const int st = static_cast<int>(connectivity_.state());
@@ -1728,6 +1754,13 @@ void CarPlayDaemon::onSessionEnded(session::Session& /*session*/) {
 // ---- MediaSink (delegated from EvoAudioMediaSink) ----
 
 void CarPlayDaemon::onScreenStreamActive(int32_t type, bool active) {
+    if (type == info::kStreamTypeAltScreen) {
+        CARPLAY_LOG_INFO("cluster-map", "the phone %s its cluster screen", active ? "opened" : "closed");
+        if (!active) {
+            cluster_decoder_.onClosed();
+        }
+        return;
+    }
     if (active) {
         activateSessionFocus();
         ensureVideoStarted();
@@ -1767,6 +1800,10 @@ void CarPlayDaemon::onVideoConfig(int32_t type,
                                   size_t raw_len,
                                   float width_px,
                                   float height_px) {
+    if (type == info::kStreamTypeAltScreen) {
+        cluster_decoder_.onConfig(annexb_data, annexb_len);
+        return;
+    }
     video_sink_.onVideoConfig(type, codec, annexb_data, annexb_len,
                               raw_config, raw_len, width_px, height_px);
 }
@@ -1776,6 +1813,10 @@ void CarPlayDaemon::onVideoFrame(int32_t type,
                                  size_t len,
                                  uint64_t sender_nanos,
                                  int64_t arrival_mono_nanos) {
+    if (type == info::kStreamTypeAltScreen) {
+        cluster_decoder_.onFrame(annexb_data, len);
+        return;
+    }
     const bool was_ready = video_.isReady();
     const VideoFrameFate fate =
         video_.onVideoFrameDetailed(type, annexb_data, len, sender_nanos, arrival_mono_nanos);

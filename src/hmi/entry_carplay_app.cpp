@@ -208,6 +208,7 @@ unsigned g_shown_text = rhmi::kTextDefault;
 unsigned g_shown_row = rhmi::kTextStart;
 unsigned g_shown_image = rhmi::kImgEntryIcon;
 int g_stop_shown = -1;
+int g_cluster_map_offered = -1;
 bool g_spin_wanted = false;
 bool g_spin_running = false;
 unsigned g_spin_frame = 0U;
@@ -404,6 +405,7 @@ void resetSessionRuntimeState() {
     g_shown_row = rhmi::kTextStart;
     g_shown_image = rhmi::kImgEntryIcon;
     g_stop_shown = -1;
+    g_cluster_map_offered = -1;
     g_spin_wanted = false;
     g_spin_running = false;
     g_spin_frame = 0U;
@@ -1248,14 +1250,26 @@ bool guardedByOverlay() {
     return false;
 }
 
+std::string dataPath(const char* name) { return std::string(g_data_dir) + "/" + name; }
+
+/// The map's row is in the menu only on a car whose cluster carplayd has found on Ethernet.
+void offerClusterMap() {
+    if (g_data_dir == NULL || g_data_dir[0] == '\0') {
+        return;
+    }
+    const int offered = pathExists(dataPath(contract::kEthernetClusterName)) ? 1 : 0;
+    if (offered != g_cluster_map_offered) {
+        setComponentVisible(g_run_app, rhmi::kClusterMapBox, offered != 0);
+        g_cluster_map_offered = offered;
+    }
+}
+
 bool entryDirectEnabled() {
     if (g_data_dir == NULL || g_data_dir[0] == '\0') {
         return false;
     }
     return pathExists(std::string(g_data_dir) + "/entry-direct");
 }
-
-std::string dataPath(const char* name) { return std::string(g_data_dir) + "/" + name; }
 
 void syncSettingsModels(void* app) {
     if (app == NULL || g_fw.update_model_bool == NULL ||
@@ -1272,6 +1286,7 @@ void syncSettingsModels(void* app) {
     g_fw.update_model_bool(app, rhmi::kSpeakersModel,
                            carSpeakersSetting(g_data_dir) != kSpeakersOff);
     g_fw.update_model_bool(app, rhmi::kKombiModel, !pathExists(dataPath(contract::kKombiOffName)));
+    g_fw.update_model_bool(app, rhmi::kClusterMapModel, pathExists(dataPath(contract::kClusterMapName)));
 }
 
 #ifndef _WIN32
@@ -2247,7 +2262,7 @@ bool onSpeakersToggle(void*, const BmwParcelStorage&) {
     }
 }
 
-/// carplayd looks at the file every few seconds, so CarPlay need not start again.
+/// carplayd looks at the file every few seconds, so CarPlay need not start again for the arrows.
 bool onKombiToggle(void*, const BmwParcelStorage&) {
     try {
         if (guardedByOverlay()) {
@@ -2260,10 +2275,30 @@ bool onKombiToggle(void*, const BmwParcelStorage&) {
             writeFileAtomic(off, NULL, 0U);
         }
         appLog("setting cluster navigation: %s", pathExists(off) ? "off" : "on");
+        if (pathExists(dataPath(contract::kClusterMapName))) {
+            g_settings_restart = true;  // the phone is asked for the map only as a session begins
+        }
         syncSettingsModels(g_run_app);
         return true;
     } catch (...) {
         appLog("onKombiToggle: caught unexpected exception");
+        return true;
+    }
+}
+
+/// The phone gives its map only when it is asked for as the session begins. Switching it off and on
+/// again also gives it another try after it was given up (cluster_map_view.hpp).
+bool onClusterMapToggle(void*, const BmwParcelStorage&) {
+    try {
+        if (guardedByOverlay()) {
+            return true;
+        }
+        toggleFlag(contract::kClusterMapName);
+        removeFile(dataPath(contract::kClusterMapUpName));
+        syncSettingsModels(g_run_app);
+        return true;
+    } catch (...) {
+        appLog("onClusterMapToggle: caught unexpected exception");
         return true;
     }
 }
@@ -3573,6 +3608,7 @@ void statusRun(void*) {
             setComponentVisible(g_run_app, rhmi::kStopButton, stop_wanted != 0);
             g_stop_shown = stop_wanted;
         }
+        offerClusterMap();
 
         g_hold.tellService(d);
 
@@ -3645,6 +3681,8 @@ bool appOnInit(void* self) {
             g_fw.add_action_handler(self, rhmi::kActSpeakers, d);
             d.stub = &onKombiToggle;
             g_fw.add_action_handler(self, rhmi::kActKombi, d);
+            d.stub = &onClusterMapToggle;
+            g_fw.add_action_handler(self, rhmi::kActClusterMap, d);
         }
         if (g_fw.add_state_handler != NULL) {
             BmwActionDelegate d;

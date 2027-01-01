@@ -47,6 +47,15 @@ static const char* const kSpeakersRefusedName = "car_speakers.refused";
 static const char* const kVoiceKeyOffName = "voice_key_off";
 static const char* const kKombiOffName = "kombi-off";
 static const char* const kKombiOff = "/var/local/data/CarPlay/kombi-off";
+// Menu "Cluster map (experimental)": on while the file exists. The second one counts the times everything ended while the
+// map had just come up (cluster_map_view.hpp).
+static const char* const kClusterMapName = "cluster_map";
+static const char* const kClusterMap = "/var/local/data/CarPlay/cluster_map";
+static const char* const kClusterMapUpName = "cluster_map_up";
+static const char* const kClusterMapUp = "/var/local/data/CarPlay/cluster_map_up";
+// Left by carplayd once it has found the cluster on Ethernet: only then does the menu offer the map.
+static const char* const kEthernetClusterName = "ethernet_cluster";
+static const char* const kEthernetCluster = "/var/local/data/CarPlay/ethernet_cluster";
 static const char* const kHomeBarEnable = "/var/local/data/CarPlay/enable-home-bar";
 static const char* const kUsb = "/var/local/data/CarPlay/usb";
 static const char* const kVehicle = "/var/local/data/CarPlay/vehicle";

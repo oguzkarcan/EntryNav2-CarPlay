@@ -23,6 +23,7 @@
 //     coding says that it has no BMW navigation, which turns the compass itself; there it stands still without this. A
 //     refusal costs the compass alone until the next CarPlay session, a cluster that does not answer gets it again
 //     after a minute.
+//   - The phone's map beside the maneuver, when it is switched on: cluster_map_view.hpp.
 //   - Cleared when the guidance stops for 8 s (60 s while the phone loads a route, as KombiMostHud), the CarPlay session
 //     ends, the setting goes off, carplayd stops, or a fatal signal arrives (async-signal-safe cancel, its handlers set
 //     only when the first arrow goes up).
@@ -39,6 +40,7 @@
 #include <string>
 
 #include "carplay/iap2_route_guidance.hpp"
+#include "carplay/platform/cluster_map_view.hpp"
 #include "carplay/platform/kombi_client.hpp"
 #include "carplay/platform/kombi_graph.hpp"
 #include "carplay/platform/kombi_guide.hpp"
@@ -57,6 +59,7 @@ struct KombiEthernetConfig {
     std::string off_file;         // present: the arrows are off
     std::string marker_file;      // holds "ethernet" while an arrow may be up
     std::string navigation_file;  // the car's navigation variant, written by the menu
+    std::string found_file;       // left for the menu once a cluster is found
     std::string arp_file;
     std::string cluster_address;
     uint16_t fallback_port;       // tried when the cluster announces none
@@ -66,6 +69,7 @@ struct KombiEthernetConfig {
     int link_timeout_ms;          // to connect, and per answer
     int exit_ms;                  // for the cancel when carplayd stops, all of it
     kombi::GuideSettings guide;
+    ClusterMapConfig map;
 
     KombiEthernetConfig();
 };
@@ -83,6 +87,8 @@ public:
     void attachMost(KombiMostHud* most) { most_ = most; }
     void setOffersForTest(kombi::OfferSource* offers) { offers_ = offers; }
     void setBmwProbeForTest(BmwProbe probe) { probe_ = probe; }
+    // Where the phone's map comes from, not owned; without it there is no map.
+    void setMap(ClusterMapSource* source) { map_.setSource(source); }
 
     // Starts the worker; false when the setting is off in the configuration or the thread cannot start.
     bool start();
@@ -108,7 +114,9 @@ private:
         double hold_s;  // how long the arrow stays once guiding is false
         bool session_ended;
         int heading;    // negative: not known
-        Input() : guiding(false), next(), hold_s(0.0), session_ended(false), heading(-1) {}
+        ClusterMapApp app;
+        Input()
+            : guiding(false), next(), hold_s(0.0), session_ended(false), heading(-1), app(ClusterMapApp::kUnknown) {}
     };
 
     class Output : public kombi::GuideOutput {
@@ -133,6 +141,8 @@ private:
     void limitExit();
     void finish();
     void tick(double now);
+    void tickArrow(const Input& input, double now);
+    void tickMap(const Input& input, double now);
     bool readSetting(double now);
     void readOffers(double now);
     void tryFallback(double now, bool wanted);
@@ -154,6 +164,7 @@ private:
     kombi::ClusterLink link_;
     Output output_;
     kombi::Guide guide_;
+    ClusterMapView map_;
     KombiMostHud* most_;
     kombi::OfferTap tap_;
     kombi::OfferSource* offers_;

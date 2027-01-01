@@ -20,6 +20,7 @@ static const uint16_t kRgNextDistance = 10U;
 static const uint16_t kRgNextDistanceText = 11U;
 static const uint16_t kRgNextDistanceUnits = 12U;
 static const uint16_t kRgManeuverList = 13U;
+static const uint16_t kRgSource = 19U;  // the name of the app that guides
 
 // RouteGuidanceManeuverUpdate (0x5202) geometry. The phone sends the exit angle for roundabouts; an
 // angle of 1000 means "none".
@@ -200,6 +201,7 @@ RouteGuidanceTracker::RouteGuidanceTracker()
       has_next_index_(false),
       next_index_(0U),
       current_road_(),
+      source_(),
       distance_str_(),
       distance_raw_(0U),
       has_distance_raw_(false),
@@ -222,6 +224,7 @@ void RouteGuidanceTracker::reset() {
     has_next_index_ = false;
     next_index_ = 0U;
     current_road_.clear();
+    source_.clear();
     distance_str_.clear();
     distance_raw_ = 0U;
     has_distance_raw_ = false;
@@ -313,6 +316,10 @@ bool RouteGuidanceTracker::handleGuidanceUpdate(const ParameterList& params) {
         distance_units_ = units;
         has_distance_units_ = true;
     }
+    std::string source;
+    if (params.readString(kRgSource, source) && !source.empty()) {
+        source_ = source;  // Google Maps gives it only as a route begins, Apple Maps with every message
+    }
     std::vector<uint16_t> idx_list;
     if (params.readU16List(kRgManeuverList, idx_list) && !idx_list.empty() &&
         idx_list[0] != 0xFFFFU) {
@@ -403,6 +410,7 @@ void RouteGuidanceTracker::rebuildSnapshot() {
     next.active = route_active_;
     next.route_state = route_state_;
     next.active_maneuver_index = active_index_;
+    next.source = source_;
     if (!route_active_) {
         has_step_base_ = false;
         current_ = next;
@@ -538,6 +546,10 @@ std::string RouteGuidanceTracker::describeFrame(const Frame& frame) {
             snprintf(buf, sizeof(buf), "%s%u", i == 0U ? "" : ",", static_cast<unsigned>(list[i]));
             out += buf;
         }
+    }
+    std::string source;
+    if (params.readString(kRgSource, source)) {
+        out += " by=" + (source.empty() ? std::string("-") : source.substr(0U, 32U));
     }
     return out;
 }

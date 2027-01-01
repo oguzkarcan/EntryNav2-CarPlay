@@ -97,6 +97,9 @@ settings-restart
 ddp-needs-reboot
 kombi-off
 kombi-up
+cluster_map
+cluster_map_up
+ethernet_cluster
 enable-home-bar
 carplayd.log
 carplayd.old.log

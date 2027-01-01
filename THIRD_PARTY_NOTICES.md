@@ -53,6 +53,12 @@ This program is distributed in the hope that it will be useful, but WITHOUT ANY 
 - **Copyright:** Copyright (c) 2017-2023 Loup Vaillant, Michael Savage, Fabio Scotoni
 - Redistribution and use in source and binary forms, with or without modification, are permitted provided that the above copyright notice and disclaimer are retained.
 
+### OpenH264 (`v2.6.0`, decoder only)
+- **Source:** <https://github.com/cisco/openh264> (`third_party/openh264/`), built from source; Cisco's own binary is not used
+- **License:** BSD-2-Clause ([third_party/openh264/LICENSE](third_party/openh264/LICENSE))
+- **Copyright:** Copyright (c) 2013, Cisco Systems
+- **Scope:** decodes the iPhone's cluster map. One change of ours, described in [third_party/openh264/README.md](third_party/openh264/README.md).
+
 ### Roboto Condensed
 - **Source:** <https://github.com/googlefonts/roboto-classic>
 - **License:** SIL Open Font License 1.1 (<https://openfontlicense.org>)

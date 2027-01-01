@@ -28,6 +28,7 @@
 #include "carplay/platform/audio_source_helper.hpp"
 #include "carplay/platform/bt_music_release.hpp"
 #include "carplay/platform/carplay_connectivity.hpp"
+#include "carplay/platform/cluster_map_decoder.hpp"
 #include "carplay/platform/ddp_handoff.hpp"
 #include "carplay/platform/evo_audio.hpp"
 #include "carplay/platform/evo_control.hpp"
@@ -457,6 +458,8 @@ private:
     void logGuidanceFrame(const iap2::Frame& frame, bool changed);
     NowPlayingLog now_playing_log_;  // issue #49: what the iPhone says is playing
     iap2::RouteGuidanceTracker route_guidance_;
+    void askForMap();
+    ClusterMapDecoder cluster_decoder_;  // the phone's cluster map as pictures; before kombi_eth_, which uses it
     KombiMostHud kombi_hud_;
     KombiEthernetHud kombi_eth_;  // after kombi_hud_: its worker tells kombi_hud_ about the cluster
     bool kombi_attached_;

@@ -36,6 +36,7 @@ namespace {
 
 const int kTickMs = 250;
 const int kIdleTickMs = 1000;       // no cluster found and nothing to show
+const int kMapTickMs = 15;          // while the map is up: its pictures come more often than ticks
 const double kSettingEveryS = 1.0;  // how often the off file is looked at
 const double kBmwEveryS = 2.0;      // how often the BMW navigation is asked
 const int kLinkTries = 5;           // failed sends in a row without ever drawing, and tries of the fallback port
@@ -116,6 +117,7 @@ KombiEthernetConfig::KombiEthernetConfig()
       off_file(contract::kKombiOff),
       marker_file(contract::kKombiMarker),
       navigation_file(contract::kNavigationFile),
+      found_file(contract::kEthernetCluster),
       arp_file("/proc/net/arp"),
       cluster_address("160.48.199.96"),
       fallback_port(30502),
@@ -124,7 +126,8 @@ KombiEthernetConfig::KombiEthernetConfig()
       retry_link_s(30.0),
       link_timeout_ms(ClusterLink::kTimeoutMs),
       exit_ms(2000),
-      guide() {}
+      guide(),
+      map() {}
 
 kombi::SendOutcome KombiEthernetHud::Output::send(const std::vector<kombi::Request>& requests, std::string* why,
                                                   size_t* failedAt) {
@@ -132,6 +135,11 @@ kombi::SendOutcome KombiEthernetHud::Output::send(const std::vector<kombi::Reque
     h.nothing_there_ = h.new_instance_ = false;
     // Before the first request, not after the last: a crash or a kill in between leaves something to cancel too.
     h.markArrow(true, false);
+    for (size_t i = 0; i < requests.size(); ++i) {
+        if (setsSwitchPoints(requests[i])) {
+            h.map_.arrowSent();
+        }
+    }
     const kombi::SendOutcome outcome = h.link_.send(requests, why, failedAt);
     if (outcome == kombi::kRefused && h.link_.handleRefused()) {
         h.instanceMissing(why);
@@ -141,6 +149,7 @@ kombi::SendOutcome KombiEthernetHud::Output::send(const std::vector<kombi::Reque
 
 bool KombiEthernetHud::Output::cancel(std::string* why) {
     hud_.heading_shown_ = -1;
+    hud_.map_.arrowSent();
     if (hud_.nothing_there_) {
         *why = Guide::nothingToCancel();
         return true;  // the cluster would refuse it, for a minute
@@ -158,6 +167,7 @@ KombiEthernetHud::KombiEthernetHud(const KombiEthernetConfig& config)
       link_(config_.cluster_address, config_.fallback_port, config_.link_timeout_ms),
       output_(*this),
       guide_(graph_, output_, config_.guide),
+      map_(config_.map, graph_, link_),
       most_(NULL),
       tap_(config_.cluster_address),
       offers_(NULL),
@@ -227,6 +237,9 @@ void KombiEthernetHud::stop() {
 
 void KombiEthernetHud::updateGuidance(const iap2::RouteGuidanceSnapshot& snap) {
     LockGuard lock(mu_);
+    if (!snap.source.empty()) {
+        input_.app = clusterMapApp(snap.source);
+    }
     if (snap.active && snap.direction == iap2::kKombiDirNone && !snap.maneuver_known && input_.guiding) {
         return;  // the next maneuver is named but its data is still on the way: keep the last one
     }
@@ -309,7 +322,7 @@ void KombiEthernetHud::work() {
             LockGuard lock(mu_);
             idle = !input_.guiding;
         }
-        waitForWork(idle ? kIdleTickMs : kTickMs);
+        waitForWork(idle ? kIdleTickMs : map_.placed() ? kMapTickMs : kTickMs);
     }
     finish();
 }
@@ -330,6 +343,7 @@ void KombiEthernetHud::finish() {
     } else if (marked_) {  // the last cancel failed, or the stop came in the middle of it
         cancelLeftArrow();
     }
+    map_.down();
     link_.disconnect();
     if (found_) {
         CARPLAY_LOG_INFO("kombi", "Ethernet cluster: stopped, %u requests acknowledged and %u refused in this run",
@@ -351,6 +365,7 @@ void KombiEthernetHud::tick(double now) {
     if (input.session_ended) {
         clearArrow("CarPlay session ended");
         guide_.newSession();
+        map_.newSession();
         off_until_next_session_ = false;
         retry_at_ = -1e9;
         link_failures_ = 0;
@@ -358,9 +373,13 @@ void KombiEthernetHud::tick(double now) {
         compass_off_ = false;
         compass_retry_at_ = -1e9;
     }
-    if (!on) {
-        return;
+    if (on) {
+        tickArrow(input, now);
     }
+    tickMap(input, now);
+}
+
+void KombiEthernetHud::tickArrow(const Input& input, double now) {
     if (!found_) {
         tryFallback(now, input.guiding);
     }
@@ -386,12 +405,29 @@ void KombiEthernetHud::tick(double now) {
     }
 }
 
+// The map stands beside the maneuver as the cluster has it, and goes with it.
+void KombiEthernetHud::tickMap(const Input& input, double now) {
+    if (!guide_.showing()) {
+        map_.down();
+        return;
+    }
+    double metres = -1.0;
+    if (!input.guiding || !kombi::metresToManeuver(input.next, metres)) {
+        metres = -1.0;
+    }
+    map_.step(guide_.shownManeuver(), guide_.extent(), metres, input.app, now);
+    if (map_.takeInstanceLost()) {
+        guide_.restartOnNewLink();  // now, not when the phone's values change: the car may stand at a light
+    }
+}
+
 // Whether the arrows are switched on: the menu's off file, as for KombiMostHud.
 bool KombiEthernetHud::readSetting(double now) {
     if (now - setting_checked_at_ < kSettingEveryS) {
         return on_;
     }
     setting_checked_at_ = now;
+    map_.readSetting();
     const bool on = config_.off_file.empty() || !pathExists(config_.off_file);
     if (on == on_) {
         return on_;
@@ -478,6 +514,11 @@ void KombiEthernetHud::useCluster(uint16_t port, const char* how) {
     CARPLAY_LOG_INFO("kombi", "cluster found on Ethernet at %s:%u (%s), handle 0x%X, %s",
                      config_.cluster_address.c_str(), static_cast<unsigned>(port), how,
                      static_cast<unsigned>(graph_.handle()), coding);
+    if (!config_.found_file.empty() && !pathExists(config_.found_file) &&
+        !writeFileAtomic(config_.found_file, NULL, 0U)) {
+        CARPLAY_LOG_WARN("kombi", "Ethernet cluster: cannot write %s, so the menu does not offer the map",
+                         config_.found_file.c_str());
+    }
 }
 
 void KombiEthernetHud::tellMost() {
@@ -675,6 +716,7 @@ KombiEthernetConfig::KombiEthernetConfig()
       off_file(contract::kKombiOff),
       marker_file(contract::kKombiMarker),
       navigation_file(contract::kNavigationFile),
+      found_file(contract::kEthernetCluster),
       arp_file("/proc/net/arp"),
       cluster_address("160.48.199.96"),
       fallback_port(30502),
@@ -683,7 +725,8 @@ KombiEthernetConfig::KombiEthernetConfig()
       retry_link_s(30.0),
       link_timeout_ms(kombi::ClusterLink::kTimeoutMs),
       exit_ms(2000),
-      guide() {}
+      guide(),
+      map() {}
 
 kombi::SendOutcome KombiEthernetHud::Output::send(const std::vector<kombi::Request>&, std::string*, size_t*) {
     return kombi::kUnreachable;
@@ -697,6 +740,7 @@ KombiEthernetHud::KombiEthernetHud(const KombiEthernetConfig& config)
       link_(config_.cluster_address, config_.fallback_port),
       output_(*this),
       guide_(graph_, output_, config_.guide),
+      map_(config_.map, graph_, link_),
       tap_(config_.cluster_address) {}
 KombiEthernetHud::~KombiEthernetHud() {}
 bool KombiEthernetHud::start() {

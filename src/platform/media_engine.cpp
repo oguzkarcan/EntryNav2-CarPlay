@@ -842,7 +842,9 @@ void MediaEngine::ScreenSlot::terminate() {
         return;
     }
     MediaEngine* eng = engine;
-    const bool wait = peer_closed && eng->config_.screen_reopen_ms > 0;
+    // The cluster screen is an extra: losing it must not touch CarPlay on the main screen.
+    const bool extra = type == kStreamTypeAltScreen;
+    const bool wait = !extra && peer_closed && eng->config_.screen_reopen_ms > 0;
     CARPLAY_LOG_WARN("media",
                      "screen type %d ended (%s) after %llu config(s), %llu frame(s), %llu other "
                      "message(s); %s",
@@ -850,7 +852,9 @@ void MediaEngine::ScreenSlot::terminate() {
                      static_cast<unsigned long long>(configs_seen),
                      static_cast<unsigned long long>(frames_seen),
                      static_cast<unsigned long long>(other_seen),
-                     wait ? "waiting for a new screen stream" : "closing the AirPlay session");
+                     extra ? "the main screen goes on"
+                           : (wait ? "waiting for a new screen stream"
+                                   : "closing the AirPlay session"));
     const int32_t stream_type = type;
     bool removed = false;
     for (size_t i = 0; i < eng->screens_.size(); ++i) {
@@ -877,6 +881,9 @@ void MediaEngine::ScreenSlot::terminate() {
     }
     if (removed) {
         eng->sink_.onScreenStreamActive(stream_type, false);
+    }
+    if (extra) {
+        return;
     }
     eng->requestSessionClose();
 }

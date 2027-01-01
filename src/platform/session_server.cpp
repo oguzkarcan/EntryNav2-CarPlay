@@ -9,8 +9,6 @@ namespace platform {
 
 namespace {
 
-static const char kAltScreenUuid[] = "e5f7a68d-7b0f-4305-984b-974f677a150b";
-
 // Work done per readiness callback is bounded so that one busy (or hostile) socket cannot keep
 // the single reactor thread away from the other sockets and the timers. poll() is level
 // triggered: whatever is left is picked up in the next round.
@@ -925,7 +923,7 @@ bool SessionServer::requestKeyFrame(int32_t screen_type) {
     bool ok = false;
     if (screen_type == 111) {
         bplist::Value params = bplist::Value::makeDict();
-        params.set("uuid", bplist::Value::makeString(kAltScreenUuid));
+        params.set("uuid", bplist::Value::makeString(info::kAltDisplayUuid));
         ok = session_->events().sendTypedCommand("forceKeyFrame", &params, wire);
     } else {
         ok = session_->events().sendTypedCommand("forceKeyFrame", NULL, wire);
