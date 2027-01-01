@@ -1207,9 +1207,19 @@ CompatReport runCompatChecks(const CompatCheckConfig& config, CompatSystemOps* o
         ops.queryApWland(ap_detail, ap_active, ap_capable);
         const AlpsCompatReport alps_rep =
             ops.probeAlpsCompat(bt_cap, usb_mode || (!ap_active && !ap_capable));
-        report.add(mapAlpsCompatLevel(alps_rep.alps.level), "alps", alps_rep.alps.detail);
-        report.add(mapAlpsCompatLevel(alps_rep.uuid.level), "uuid", alps_rep.uuid.detail);
-        report.add(mapAlpsCompatLevel(alps_rep.spp.level), "spp", alps_rep.spp.detail);
+        // Bluetooth only matters for wireless CarPlay. Unless carplay.conf asks for that, a module we do
+        // not know leaves the cable, and must not stop the installation (#122).
+        const CompatCheckResult* const bt_results[] = {&alps_rep.alps, &alps_rep.uuid, &alps_rep.spp};
+        const char* const bt_names[] = {"alps", "uuid", "spp"};
+        for (size_t i = 0; i < 3U; ++i) {
+            CompatLineLevel level = mapAlpsCompatLevel(bt_results[i]->level);
+            std::string detail = bt_results[i]->detail;
+            if (level == kCompatLineBlock && !file_cfg.wireless) {
+                level = kCompatLineWarn;
+                detail += "; no wireless CarPlay, choose \"USB cable instead of wireless\" in the menu";
+            }
+            report.add(level, bt_names[i], detail);
+        }
     }
 
     // 5. AP / wland + mDNS availability

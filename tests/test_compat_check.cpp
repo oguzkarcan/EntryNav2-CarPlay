@@ -485,7 +485,20 @@ TEST_CASE(compatAlpsFailBlocksWirelessOnlyNotUsbMode) {
     plat::CompatCheckConfig cfg;
     cfg.config_file.clear();
     cfg.usb_mode = false;
+    // Nobody asked for wireless: the cable works, so the installation must go on (#122).
+    const plat::CompatReport default_rep = plat::runCompatChecks(cfg, &ops);
+    CHECK(!default_rep.hasBlockingFailure());
+    CHECK_EQ(0, default_rep.exitCode());
+    CHECK_EQ(static_cast<int>(plat::kCompatLineWarn),
+             static_cast<int>(findLine(default_rep, "alps")->level));
+    CHECK(findLine(default_rep, "alps")->detail.find("USB cable") != std::string::npos);
+
+    const std::string dir = makeTempDir("compat_alps");
+    const std::string conf = plat::joinPath(dir, "carplay.conf");
+    REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>("wireless=1\n"), 11U));
+    cfg.config_file = conf;
     const plat::CompatReport wireless_rep = plat::runCompatChecks(cfg, &ops);
+    cfg.config_file.clear();
     CHECK(wireless_rep.hasBlockingFailure());
     CHECK_EQ(1, wireless_rep.exitCode());
     CHECK_EQ(static_cast<int>(plat::kCompatLineBlock),
