@@ -59,7 +59,7 @@ No MMI box and no extra screen. Runs alongside the car's own Bluetooth and [`Ent
 | Steering wheel thumbwheel, turned | Changes the song, one per turn, with *Car speakers* on: down for next, up for previous. During a call, and while the instrument cluster shows a list after the telephone (4 seconds after your last input), MODE or voice button (10 to 12 seconds), it only scrolls that list |
 | Steering wheel thumbwheel, short press | Play or pause, with *Car speakers* on. While the cluster shows a list, it only picks from the list |
 | Steering wheel voice button, short press | Siri |
-| Steering wheel voice button, long press | BMW's own voice assistant, from `v0.4.5-beta.3` |
+| Steering wheel voice button, long press | BMW's own voice assistant, from `v0.4.5-beta.3`. After `v0.4.5-beta.4` it starts while the button is still held (not tried in a car yet) |
 | Steering wheel telephone key | Answers a call. A second press hangs up |
 
 ## Experimental settings

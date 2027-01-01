@@ -5757,20 +5757,27 @@ TEST_CASE(hmiVoiceListenersChangeOnlyInsideAVoiceKeyPress) {
     CHECK_EQ(0, venv.speech_starts);  // a short press is Siri's alone
     voiceKeyPress(venv);
     CHECK(venv.calls.empty());
-    // A long press starts BMW's assistant, once, when the key is let go.
+    // A long press starts BMW's assistant while the key is still held, once per press (#32).
+    wheelKeyEvent(venv, 0x3bU, true, true);  // another key
+    CHECK_EQ(0, venv.speech_starts);
     wheelKeyEvent(venv, 0x3aU, true, true);
-    CHECK_EQ(0, venv.speech_starts);
-    wheelKeyEvent(venv, 0x3bU, false, true);  // another key
-    CHECK_EQ(0, venv.speech_starts);
+    CHECK_EQ(1, venv.speech_starts);
+    wheelKeyEvent(venv, 0x3aU, true, true);
     wheelKeyEvent(venv, 0x3aU, false, true);
     CHECK_EQ(1, venv.speech_starts);
+    // Software that does not say "held" gets it at the release, as before.
+    voiceKeyPress(venv);
+    wheelKeyEvent(venv, 0x3aU, false, true);
+    CHECK_EQ(2, venv.speech_starts);
     CHECK(venv.calls.empty());
     // Not with an object that iDrive has replaced or removed since.
     void* const speech_was = venv.speech_inst;
     venv.speech_inst = NULL;
+    voiceKeyPress(venv);
+    wheelKeyEvent(venv, 0x3aU, true, true);
     wheelKeyEvent(venv, 0x3aU, false, true);
     venv.speech_inst = speech_was;
-    CHECK_EQ(1, venv.speech_starts);
+    CHECK_EQ(2, venv.speech_starts);
 
     // 2. A driving mode change with its popup leaves iDrive's listeners alone (2026-12-23 restart).
     sendCds(mock_env, 6, "{\"mode\":3}");  // baseline
@@ -5805,7 +5812,7 @@ TEST_CASE(hmiVoiceListenersChangeOnlyInsideAVoiceKeyPress) {
         voiceKeyPress(venv);
         checkVoiceCalls(venv, true);
         wheelKeyEvent(venv, 0x3aU, false, true);  // not over CarPlay: iDrive gets the key itself
-        CHECK_EQ(1, venv.speech_starts);
+        CHECK_EQ(2, venv.speech_starts);
 
         if (way == 0) {
             mockParcelCtorBool(&p_true, true);

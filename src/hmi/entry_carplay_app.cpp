@@ -2851,7 +2851,8 @@ void setIdriveVoiceAside(bool aside) {
 enum VoiceKeyMove {
     kVoiceKeyOther = 0,
     kVoiceKeyPressed,
-    kVoiceKeyReleasedLong  // iDrive calls it long after 750 ms, as EvoInputBridge::kPttLongPressMs
+    kVoiceKeyHeld,         // the same press again after 750 ms, as EvoInputBridge::kPttLongPressMs
+    kVoiceKeyReleasedLong
 };
 
 /// What the voice key did: CHmiMFLControllerEvent holds the key at +0x18, pressed at +0x1c and
@@ -2875,13 +2876,16 @@ VoiceKeyMove voiceKeyMove(const void* event) {
     }
     const bool pressed = e[0x1c] != 0;
     const bool is_long = e[0x24] != 0;
-    return pressed && !is_long ? kVoiceKeyPressed
-                               : (!pressed && is_long ? kVoiceKeyReleasedLong : kVoiceKeyOther);
+    if (pressed) {
+        return is_long ? kVoiceKeyHeld : kVoiceKeyPressed;
+    }
+    return is_long ? kVoiceKeyReleasedLong : kVoiceKeyOther;
 }
 
 /// A long press over CarPlay is BMW's own assistant; the short one is Siri's. iDrive's listener starts
 /// its dialog (or ends a running one) at a short release and ignores a long one
-/// (Speech::DialogManager::onKeyPressedDelegate, 0x3006646), so it gets this release as a short one.
+/// (Speech::DialogManager::onKeyPressedDelegate, 0x3006646), so it gets a short release as soon as
+/// the press is long, with the key still held (#32). The real release reaches no listener of iDrive's.
 /// Same thread and same place as iDrive's own call, inside its dispatcher.
 void startIdriveVoice(const void* event) {
     void* const inst = *g_voice.speech_inst_ptr;
@@ -2892,6 +2896,7 @@ void startIdriveVoice(const void* event) {
     static const size_t kEventRead = 0x28U;
     uint64_t copy[8] = {0U};  // the size of a CHmiMFLControllerEvent
     memcpy(copy, event, kEventRead);
+    reinterpret_cast<char*>(copy)[0x1c] = 0;
     reinterpret_cast<char*>(copy)[0x24] = 0;
     typedef void (*SpeechEventFn)(void* self, const void* event);
     SpeechEventFn fn = NULL;
@@ -2904,9 +2909,14 @@ void startIdriveVoice(const void* event) {
 void onWheelKeyEvent(void*, const void* event) {
     try {
         const VoiceKeyMove move = voiceKeyMove(event);
-        if (move == kVoiceKeyReleasedLong && g_voice_carplay_on_top) {
-            startIdriveVoice(event);
+        static bool long_press_done = false;  // iDrive's thread only
+        if (move == kVoiceKeyHeld || move == kVoiceKeyReleasedLong) {
+            if (!long_press_done && g_voice_carplay_on_top) {
+                long_press_done = true;
+                startIdriveVoice(event);
+            }
         } else if (move == kVoiceKeyPressed) {
+            long_press_done = false;
             const bool aside = g_voice_carplay_on_top;
             if (aside != g_voice.speech_detached) {
                 appLog("voice_key: press, CarPlay %s", aside ? "on screen" : "not on screen");
