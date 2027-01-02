@@ -58,12 +58,11 @@ std::string oneLine(const std::string& text) {
 
 FirewallCommand makeCmd(const std::string& binary, FirewallCmdKind kind, const char* a0,
                         const char* a1 = NULL, const char* a2 = NULL, const char* a3 = NULL,
-                        const char* a4 = NULL, const char* a5 = NULL, const char* a6 = NULL,
-                        const char* a7 = NULL) {
+                        const char* a4 = NULL, const char* a5 = NULL, const char* a6 = NULL) {
     FirewallCommand cmd;
     cmd.kind = kind;
     cmd.argv.push_back(binary);
-    const char* args[] = {a0, a1, a2, a3, a4, a5, a6, a7};
+    const char* args[] = {a0, a1, a2, a3, a4, a5, a6};
     for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); ++i) {
         if (args[i] == NULL) {
             break;
@@ -108,19 +107,6 @@ WiredFirewallConfig makeWirelessFirewallConfig() {
     return c;
 }
 
-WiredFirewallConfig makeTouchFirewallConfig(uint16_t touch_port) {
-    WiredFirewallConfig c;
-    c.enabled = true;
-    c.ipv6 = false;
-    c.ipv4 = true;
-    c.interface_name = "every interface";  // for the log only
-    c.chain_in = wired_firewall::kTouchChain;
-    c.chain_out.clear();
-    c.drop_udp_port = touch_port;
-    c.close_linger_ms = 0;
-    return c;
-}
-
 WiredFirewallConfig::WiredFirewallConfig()
     : enabled(false),
       ipv6(true),
@@ -132,7 +118,6 @@ WiredFirewallConfig::WiredFirewallConfig()
       interface_name(wired_firewall::kDefaultInterface),
       chain_in(wired_firewall::kChainIn),
       chain_out(wired_firewall::kChainOut),
-      drop_udp_port(0U),
       command_timeout_ms(3000),
       poll_interval_ms(20),
       must_succeed_retries(2),
@@ -180,16 +165,6 @@ std::vector<FirewallCommand> buildFirewallSetupCommands(const WiredFirewallConfi
     const char* in = cfg.chain_in.c_str();
     const char* outc = cfg.chain_out.c_str();
     const char* ifn = cfg.interface_name.c_str();
-    if (cfg.drop_udp_port != 0U) {
-        char port[8];
-        snprintf(port, sizeof(port), "%u", static_cast<unsigned>(cfg.drop_udp_port));
-        out.push_back(makeCmd(bin, kFwCmdMayFail, "-N", in));
-        out.push_back(makeCmd(bin, kFwCmdMustSucceed, "-F", in));
-        out.push_back(makeCmd(bin, kFwCmdMustSucceed, "-A", in, "-p", "udp", "--dport", port, "-j", "DROP"));
-        out.push_back(makeCmd(bin, kFwCmdRepeatUntilFail, "-D", "INPUT", "-j", in));
-        out.push_back(makeCmd(bin, kFwCmdMustSucceed, "-I", "INPUT", "1", "-j", in));
-        return out;
-    }
     // Our chains, re-created from scratch (idempotent; never touches BMW chains).
     out.push_back(makeCmd(bin, kFwCmdMayFail, "-N", in));
     out.push_back(makeCmd(bin, kFwCmdMustSucceed, "-F", in));
@@ -210,14 +185,6 @@ std::vector<FirewallCommand> buildFirewallTeardownCommands(const WiredFirewallCo
     std::vector<FirewallCommand> out;
     const char* in = cfg.chain_in.c_str();
     const char* outc = cfg.chain_out.c_str();
-    if (cfg.drop_udp_port != 0U) {
-        // Emptied first and again at the end: one refused command must not leave iDrive without touch.
-        out.push_back(makeCmd(bin, kFwCmdMayFail, "-F", in));
-        out.push_back(makeCmd(bin, kFwCmdRepeatUntilFail, "-D", "INPUT", "-j", in));
-        out.push_back(makeCmd(bin, kFwCmdMayFail, "-F", in));
-        out.push_back(makeCmd(bin, kFwCmdMayFail, "-X", in));
-        return out;
-    }
     out.push_back(makeCmd(bin, kFwCmdRepeatUntilFail, "-D", "INPUT", "-j", in));
     out.push_back(makeCmd(bin, kFwCmdRepeatUntilFail, "-D", "OUTPUT", "-j", outc));
     out.push_back(makeCmd(bin, kFwCmdMayFail, "-F", in));
@@ -611,9 +578,7 @@ void WiredFirewall::beginSequence(Sequence seq) {
     current_ = FirewallCommand();
     CARPLAY_LOG_INFO(kTag, "%s %s on %s (%u commands; %s)",
                      seq == kSeqSetup ? "opening" : "closing",
-                     config_.drop_udp_port != 0U
-                         ? "iDrive touch block"
-                         : (seq == kSeqSetup ? "ACCEPT hole" : "ACCEPT hole / removing our chains"),
+                     seq == kSeqSetup ? "ACCEPT hole" : "ACCEPT hole / removing our chains",
                      config_.interface_name.c_str(), static_cast<unsigned>(queue_.size()),
                      pending_reason_.empty() ? "-" : pending_reason_.c_str());
     current_attempt_ = 0;

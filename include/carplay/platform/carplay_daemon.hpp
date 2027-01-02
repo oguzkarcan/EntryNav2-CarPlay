@@ -55,7 +55,6 @@
 #include "carplay/platform/thread.hpp"
 #include "carplay/platform/vehicle_coding.hpp"
 #include "carplay/platform/volume_state.hpp"
-#include "carplay/platform/wired_firewall.hpp"
 
 namespace carplay {
 namespace platform {
@@ -161,8 +160,6 @@ struct CarPlayDaemonConfig {
     std::string settings_restart_file;
     EvoMicConfig mic_config;
     EvoKnobConfig knob_config;
-    /// Keeps the touchscreen from iDrive while CarPlay has the screen (makeTouchFirewallConfig); off unless enabled.
-    WiredFirewallConfig touch_firewall_config;
     SessionServerConfig server_config;
     MediaEngineConfig media_config;
     CarPlayConnectivityConfig connectivity_config;
@@ -229,7 +226,6 @@ struct CarPlayDaemonConfig {
           settings_restart_file(contract::kSettingsRestartFile),
           mic_config(),
           knob_config(),
-          touch_firewall_config(),
           server_config(),
           media_config(),
           connectivity_config(),
@@ -457,7 +453,6 @@ private:
 
     EvoKnob knob_;
     EvoTouch touch_;
-    WiredFirewall* touch_firewall_;  // NULL: iDrive's touch is left alone
     EvoInputBridge* input_bridge_;
     void logGuidanceFrame(const iap2::Frame& frame, bool changed);
     NowPlayingLog now_playing_log_;  // issue #49: what the iPhone says is playing
