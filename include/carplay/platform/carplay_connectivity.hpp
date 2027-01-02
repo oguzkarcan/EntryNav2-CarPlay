@@ -591,6 +591,8 @@ private:
     bool stopping_;
     bool in_teardown_;
     bool wireless_transport_ready_;
+    unsigned wireless_start_retries_;
+    int64_t wireless_start_failed_ms_;
     bool wired_transport_ready_;
     bool pending_wifi_config_request_;
     bool pending_wireless_start_session_;

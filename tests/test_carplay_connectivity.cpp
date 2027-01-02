@@ -83,6 +83,7 @@ public:
           connected_(false),
           start_calls(0),
           stop_calls(0),
+          failing_starts(0),
           disconnect_calls(0),
           calls_paused(false),
           fresh_calls(0),
@@ -98,8 +99,8 @@ public:
     virtual const char* backendName() const { return "mock-bt"; }
     virtual bool start(std::string* /*error_out*/ = NULL) {
         ++start_calls;
-        started_ = true;
-        return true;
+        started_ = start_calls > failing_starts;
+        return started_;
     }
     virtual void stop() {
         ++stop_calls;
@@ -147,6 +148,7 @@ public:
     bool connected_;
     int start_calls;
     int stop_calls;
+    int failing_starts;  // that many first starts fail
     int disconnect_calls;
     bool calls_paused;
     int fresh_calls;
@@ -1175,6 +1177,73 @@ public:
     virtual uint64_t submitBulkOut(uint8_t, const uint8_t*, size_t, bool, void*) { return next_urb_++; }
     uint64_t next_urb_;
 };
+
+// The car's Bluetooth can say nothing for some seconds while the head unit starts. Wireless CarPlay then stayed off
+// until CarPlay was started again.
+TEST_CASE(wirelessStartsOnceTheCarsBluetoothAnswers) {
+    g_fake_now_ns = 30000000000LL;
+    plat::Reactor reactor(&fakeClockNs);
+    REQUIRE(reactor.init());
+    plat::OsRandomSource rng;
+    pairing::Identity id;
+    REQUIRE(pairing::generateIdentity(rng, id));
+    pairing::InMemoryPairingStore store;
+    info::AirPlayConfig ap_cfg = info::bmwEntryNav2_800x480(false);
+    NoopSessionListener sl;
+    NoopMediaHandler mh;
+    plat::SessionServerConfig scfg;
+    scfg.control_port = 0U;
+    plat::SessionServer server(reactor, ap_cfg, id, store, rng, sl, mh, NULL, scfg);
+    REQUIRE(server.start(plat::Address::ipv4Loopback(0U)));
+
+    plat::CarPlayConnectivityConfig ccfg;
+    ccfg.enable_wireless = true;
+    ccfg.iap2_tick_interval_ms = 20;
+    {
+        plat::CarPlayConnectivity conn(reactor, rng);
+        MockBtTransport mock_bt;
+        mock_bt.failing_starts = 2;
+        conn.setBtTransportForTest(&mock_bt);
+        REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+        CHECK(!conn.wirelessTransportReady());
+
+        // Not while a session runs over the cable.
+        conn.onAirPlaySessionStarted();
+        for (int i = 0; i < 40; ++i) {
+            g_fake_now_ns += 1000000000LL;
+            reactor.runOnce(0);
+        }
+        CHECK_EQ(1, mock_bt.start_calls);
+        conn.onAirPlaySessionEnded();
+        for (int i = 0; i < 60; ++i) {
+            g_fake_now_ns += 1000000000LL;
+            reactor.runOnce(0);
+        }
+        CHECK(conn.wirelessTransportReady());
+        CHECK_EQ(3, mock_bt.start_calls);
+
+        plat::BtAddr peer;
+        REQUIRE(plat::BtAddr::parse("AA:BB:CC:DD:EE:03", peer));
+        mock_bt.connectPeer(peer);
+        CHECK(!mock_bt.tx.empty());
+        conn.stop();
+    }
+    {
+        // A Bluetooth that never answers is left alone in the end.
+        plat::CarPlayConnectivity conn(reactor, rng);
+        MockBtTransport mock_bt;
+        mock_bt.failing_starts = 1000;
+        conn.setBtTransportForTest(&mock_bt);
+        REQUIRE(conn.start(server, ap_cfg, id, ccfg));
+        for (int i = 0; i < 900; ++i) {
+            g_fake_now_ns += 1000000000LL;
+            reactor.runOnce(0);
+        }
+        CHECK(!conn.wirelessTransportReady());
+        CHECK_EQ(11, mock_bt.start_calls);
+        conn.stop();
+    }
+}
 
 TEST_CASE(waveCReviewRegressionGuards) {
     g_fake_now_ns = 30000000000LL;

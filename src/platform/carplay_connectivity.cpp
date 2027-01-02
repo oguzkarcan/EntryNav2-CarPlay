@@ -24,6 +24,8 @@ namespace platform {
 namespace {
 
 const char* const kTag = "conn";
+const int64_t kWirelessStartRetryMs = 15000;
+const unsigned kWirelessStartRetries = 10U;
 
 std::string lowercaseHex(const uint8_t* data, size_t len) {
     static const char kHex[] = "0123456789abcdef";
@@ -291,6 +293,8 @@ CarPlayConnectivity::CarPlayConnectivity(Reactor& reactor, pairing::RandomSource
       stopping_(false),
       in_teardown_(false),
       wireless_transport_ready_(false),
+      wireless_start_retries_(0U),
+      wireless_start_failed_ms_(0),
       wired_transport_ready_(false),
       pending_wifi_config_request_(false),
       pending_wireless_start_session_(false),
@@ -498,6 +502,7 @@ bool CarPlayConnectivity::start(SessionServer& server,
     airplay_cfg_ = airplay_cfg;
     identity_ = &identity;
     last_error_.clear();
+    wireless_start_retries_ = 0U;
     wireless_transport_ready_ = false;
     wired_transport_ready_ = false;
     pending_wifi_config_request_ = false;
@@ -689,6 +694,7 @@ bool CarPlayConnectivity::startWirelessSubsystem() {
         owned_bt_transport_.reset();
         alps_snapshot_safe_ = false;
         wireless_transport_ready_ = false;
+        wireless_start_failed_ms_ = reactor_.now() / 1000000LL;
         return false;
     }
 
@@ -2109,6 +2115,17 @@ void CarPlayConnectivity::handleTimer(uint32_t timer_id) {
         if (!started_ || stopping_) {
             return;
         }
+    }
+
+    // The car's Bluetooth can be silent for some seconds while the head unit starts. Each try can hold us for some
+    // seconds too, so never during a session.
+    if (config_.enable_wireless && !wireless_transport_ready_ && state_ == kConnWaiting &&
+        active_mode_ == kActiveNone && wireless_start_retries_ < kWirelessStartRetries &&
+        now_ms - wireless_start_failed_ms_ >= kWirelessStartRetryMs) {
+        ++wireless_start_retries_;
+        CARPLAY_LOG_INFO(kTag, "wireless: trying the car's Bluetooth again (%u of %u)", wireless_start_retries_,
+                         kWirelessStartRetries);
+        startWirelessSubsystem();
     }
 
     if (config_.handoff_timeout_ms > 0 &&
