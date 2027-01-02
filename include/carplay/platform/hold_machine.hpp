@@ -287,6 +287,10 @@ static const int kActiveCallsScreen = 508;
 // iDrive's "Phone not connected" warning. The wheel's telephone key raises it over CarPlay, because
 // iDrive gets the key as well and the phone is not paired with the car (F20 log of 2026-12-22).
 static const int kPhoneWarningScreen = 666;
+// iDrive's view of the parking sensors. It opens within the same second as sensors.PDCStatus 1 (logs of
+// F20, F39 and F48); 693 follows while it closes.
+static const int kSensorViewScreen = 692;
+static const int kSensorViewClosingScreen = 693;
 
 /// Whether a press of iDrive's key `code` (vehicle_coding.hpp) is CarPlay's alone while CarPlay's
 /// picture is on top: carplayd opens an app with it. BACK is handled on its own (onIdriveGoBack).
@@ -343,6 +347,18 @@ public:
     static const int kAppKeyS = 2;
     static const int kCallEndS = 10;
     static const int kCameraWaitS = 15;
+    // With the sensors on CarPlay needs iDrive to be on one of our pages: after this many polls (1 Hz)
+    // on something else, which may be their view under any number, they win over the driver's choice.
+    // In the F39 log every request to leave the view had been refused 7 s after the choice. The driving
+    // mode popup (1695) had the focus for 8 or 9 s in every log: it must not end the choice.
+    static const int kParkAwayPolls = 10;
+    // Our page has to keep the focus for this many polls before that means "the sensor view is gone"
+    // when iDrive did not say so (693). A focus message can be late and tell of a popup that closed
+    // before the view opened.
+    static const int kParkSettlePolls = 4;
+    // CarPlay's picture was let back, but holding_ waits for the poll that sees it. The first one can
+    // still have read what carplayd said before. R in between must not lose the wait for the camera.
+    static const int kHeldPolls = 2;
     static const long kMenuRefireMs = 80;
     static const int kHardKeyS = 6;
     static const int kRadioBacksMax = 4;
@@ -416,6 +432,14 @@ public:
     }
 
 private:
+    /// What iDrive last said about its sensor view. Another iDrive screen ends it at once, our page or menu
+    /// ends an open view once it has kept the focus.
+    enum SensorView {
+        kViewNone = 0,
+        kViewOpen,        // 692. Not the same as screen_: our own popup changes that one under the view
+        kViewChosenOver,  // ...and CarPlay came back over it since: only another 692 is news
+        kViewClosing      // 693, and our page may get the focus back now
+    };
     enum CallStep {
         kCallIdle = 0,
         kCallOwnPopup,    // our own popup is open over iDrive's call screen
@@ -431,6 +455,9 @@ private:
     bool winBackRadioPage(long now);
     void flushGear(const char* why);
     void leaveParkAssist(const char* why);
+    void sensorsTakeBack(const char* why);
+    void noteSensorView();
+    void leaveParkAssistWhenBack();
     bool steppingAside(bool overlay) const;
     void callScreenTakesOver();
     bool callUp() const {
@@ -461,7 +488,7 @@ private:
     bool cp_focused_;
 
     bool holding_;
-    bool hide_sent_;
+    bool hide_sent_;  // iDrive left our page and carplayd was asked to hide, not yet to show again
     bool cp_seen_;
     bool hold_gave_up_;
     bool prev_overlay_;
@@ -498,11 +525,17 @@ private:
     bool phone_warning_;  // iDrive's phone warning, raised by a key meant for CarPlay, is being closed
     long now_;  // of the latest call that carried a time
     int gear_;
-    bool reverse_held_;
+    int reverse_held_;     // CarPlay had the screen, or was getting it: polls until that is forgotten
     bool gear_pending_;
     long gear_pending_since_;
     int pdc_;
-    bool park_dismissed_;
+    int park_polls_;       // polls since the sensors or reverse came on; 0 once a poll finds them off
+    bool park_dismissed_;  // CarPlay stays although the sensors are on, until sensorsTakeBack()
+    SensorView view_;
+    int closing_polls_;    // without the focus on our page since 693
+    bool page_back_;       // our page got the focus back while the sensors or reverse had the screen
+    int page_back_polls_;  // with the focus on one of our pages, since then, since reverse or since 692
+    int away_polls_;       // CarPlay chosen over the sensors, but iDrive is not on our page
     long drive_mode_at_;
     int screen_;
     int radio_backs_;

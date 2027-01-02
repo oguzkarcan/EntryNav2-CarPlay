@@ -5,7 +5,10 @@
 //   * libEntryCarPlay.so HMI plugin ABI (pluginAppInfo layout, dlopen, vtable hooks, crash/boot guards)
 //   * Full CarPlayDaemon end-to-end integration over real loopback sockets + mock HALs
 
+#include <stddef.h>
+
 #include "test_support.hpp"
+#include "park_orders.hpp"
 
 #include "carplay/airplay_crypto.hpp"
 #include "carplay/airplay_hid.hpp"
@@ -45,12 +48,16 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 #include <utility>
@@ -609,6 +616,16 @@ struct MockHoldIo : public plat::HoldIo {
     }
 };
 
+TEST_CASE(emptyServiceStateHoldsNoOldBytes) {
+    unsigned char raw[sizeof(plat::ServiceState)];
+    memset(raw, 0xa5, sizeof(raw));
+    const plat::ServiceState* d = new (raw) plat::ServiceState();
+    CHECK(d->is("idle"));
+    for (size_t i = strlen("idle"); i < sizeof(d->state); ++i) {
+        CHECK_EQ(0, static_cast<int>(d->state[i]));
+    }
+}
+
 TEST_CASE(testHoldMachineAndCdsParsers) {
     CHECK_EQ(2, plat::cdsIntField("{\"gear\":2}", "gear", -1));
     CHECK_EQ(2, plat::cdsGearValue("{\"driving.gear\":2}", -1));
@@ -725,7 +742,7 @@ TEST_CASE(testHoldMachineAndCdsParsers) {
         io2.clearOutputs();
 
         // Park assist (sensors.PDCStatus = 1) owns the screen without reverse; choosing CarPlay
-        // via showAndHold dismisses it until PDCStatus changes.
+        // via showAndHold dismisses it until PDCStatus changes or the view is needed again.
         h2.pdcChanged(plat::kParkAssistOn);
         CHECK(h2.parkAssistOwns());
         REQUIRE(io2.sent.size() == 1U);
@@ -1515,6 +1532,1100 @@ TEST_CASE(callEndsDuringTheAttempt) {
     q.io.service = plat::ServiceState("connecting", 3003, 0);
     q.poll(102L);
     CHECK(!q.io.popups.back());
+}
+
+// Parking sensors and the reverse camera against CarPlay (#79, #19). Screen 692 is iDrive's sensor view,
+// 693 its closing. The orders of the messages are the ones in car logs (F20, F39, F48).
+struct ParkRig {
+    CallRig car;
+    MockHoldIo& io;
+    plat::HoldMachine& hold;
+    long now;
+    park_orders::Picture picture;  // what carplayd makes of the plugin's messages
+
+    ParkRig() : car(), io(car.io), hold(car.hold), now(200L), picture() {}
+
+    void poll(bool greet = false) {
+        picture.apply(io.sent, now);
+        ++now;
+        picture.tick(now);
+        io.service = picture.state();
+        if (greet) hold.tellService(io.service);
+        hold.poll(io.service, now);
+    }
+    /// With the plugin's greeting for a service that was away.
+    void pollAndGreet() { poll(true); }
+    void polls(int n) {
+        for (int i = 0; i < n; ++i) poll();
+    }
+    /// At this moment, without waiting for a poll.
+    bool shown() {
+        picture.apply(io.sent, now);
+        return picture.shown();
+    }
+    /// As the plugin does it: the gear goes on to carplayd when the machine says so.
+    void gear(int g) {
+        if (hold.gearChanged(g, now)) {
+            char msg[32];
+            snprintf(msg, sizeof(msg), "gear %d", g);
+            io.send(msg);
+        }
+    }
+    void menuFocus(bool on) {
+        hold.menuFocus(plat::rhmi::kMenuState, on, now, now * 1000L);
+    }
+    void sensorsOn() {
+        hold.screenChanged(plat::kSensorViewScreen);
+        hold.pdcChanged(plat::kParkAssistOn);
+        hold.carPlayFocus(false);
+        poll();
+    }
+    void viewClosesToCarPlay() {
+        hold.screenChanged(693);
+        hold.screenChanged(50002);
+        hold.carPlayFocus(true);
+        poll();
+    }
+    /// The driver leaves the sensor view with a key and opens CarPlay from our menu.
+    void reopenFromMenu() {
+        hold.screenChanged(3);
+        hold.carPlayVisible(false, now);
+        poll();
+        hold.screenChanged(50000);
+        hold.menuFocus(plat::rhmi::kMenuState, true, now, now * 1000L);
+        hold.showAndHold("menu Open row", now);
+        hold.screenChanged(50002);
+        hold.menuFocus(plat::rhmi::kMenuState, false, now, now * 1000L);
+        hold.carPlayVisible(true, now);
+        hold.carPlayFocus(true);
+        poll();
+    }
+};
+
+TEST_CASE(sensorsWithoutReverseTakeTheScreenAndGiveItBack) {
+    ParkRig r;
+    r.sensorsOn();
+    CHECK(!r.shown());
+    r.polls(200);  // however long they stay on
+    CHECK(!r.shown());
+    r.hold.screenChanged(693);
+    r.hold.pdcChanged(2);
+    r.poll();
+    CHECK(r.shown());
+    r.hold.carPlayFocus(true);
+    r.poll();
+
+    r.sensorsOn();  // off, then on again
+    CHECK(!r.shown());
+    r.polls(10);
+
+    // The "off" never comes, but iDrive closed its view: CarPlay is back.
+    r.viewClosesToCarPlay();
+    CHECK(r.shown());
+}
+
+TEST_CASE(carPlayReopenedOverTheSensorsGivesWayAgain) {
+    // The driver's choice holds while nothing new happens, or CarPlay could not be used in a jam.
+    ParkRig r;
+    r.sensorsOn();
+    r.reopenFromMenu();
+    CHECK(r.shown());
+    r.polls(300);
+    CHECK(r.shown());
+
+    // iDrive raises its sensor view again, the status stays at "on" (#79). Either order of messages.
+    for (int order = 0; order < 2; ++order) {
+        if (order == 0) {
+            r.hold.screenChanged(plat::kSensorViewScreen);
+            r.hold.carPlayFocus(false);
+        } else {
+            r.hold.carPlayFocus(false);
+            r.hold.screenChanged(plat::kSensorViewScreen);
+        }
+        CHECK(r.hold.parkAssistOwns());
+        r.polls(200);
+        CHECK(!r.shown());
+        r.viewClosesToCarPlay();
+        CHECK(r.shown());
+    }
+
+    // Off and on again.
+    r.hold.pdcChanged(2);
+    r.poll();
+    CHECK(r.shown());
+    r.sensorsOn();
+    CHECK(!r.shown());
+}
+
+TEST_CASE(reverseEndsTheChoiceOfCarPlayOverTheSensors) {
+    ParkRig r;
+    r.sensorsOn();
+    r.reopenFromMenu();
+    CHECK(r.shown());
+    r.gear(plat::kReverseGear);
+    CHECK(r.hold.parkAssistOwns());  // at once, not only when iDrive opens its view
+    r.hold.screenChanged(plat::kSensorViewScreen);
+    r.hold.carPlayFocus(false);
+    r.poll();
+    CHECK(!r.shown());
+    // Forward again with the sensors still on: their view stays until iDrive closes it.
+    r.gear(5);
+    r.polls(100);
+    CHECK(!r.shown());
+    r.viewClosesToCarPlay();
+    CHECK(r.shown());
+
+    // A car that sends no 692.
+    ParkRig q;
+    q.sensorsOn();
+    q.reopenFromMenu();
+    CHECK(q.shown());
+    q.gear(plat::kReverseGear);
+    q.hold.carPlayFocus(false);
+    q.poll();
+    q.gear(5);
+    q.polls(100);
+    CHECK(!q.shown());
+}
+
+TEST_CASE(carPlayDoesNotStayOnASensorViewIDriveKeeps) {
+    // F39 log of 2026-12: double MEDIA over the sensor view, iDrive refused every request to leave it,
+    // and CarPlay covered it for 78 s. iDrive sent no message at all in that time (way 0). In other logs
+    // it does send a screen number for our own popup; it depends on the other plugins (ways 1 and 2).
+    for (int way = 0; way < 3; ++way) {
+        ParkRig r;
+        r.sensorsOn();
+        r.hold.carPlayVisible(false, r.now);
+        r.hold.showAndHold("double MEDIA", r.now);
+        r.poll();
+        CHECK(r.shown());
+        size_t popups = r.io.popups.size();
+        for (int i = 0; i < 15; ++i) {
+            r.poll();
+            if (way != 0 && r.io.popups.size() != popups) {
+                popups = r.io.popups.size();
+                r.hold.screenChanged(way == 1 ? 50004 : 50011);
+            }
+        }
+        CHECK(!r.io.popups.empty());
+        CHECK(!r.shown());
+        r.polls(200);
+        CHECK(!r.shown());
+        r.hold.pdcChanged(2);
+        r.poll();
+        CHECK(r.shown());
+    }
+
+    // Chosen again in the same second: a full new wait, not the rest of the old one.
+    ParkRig again;
+    again.sensorsOn();
+    again.hold.showAndHold("double MEDIA", again.now);
+    again.polls(plat::HoldMachine::kParkAwayPolls);
+    again.hold.showAndHold("double MEDIA", again.now);
+    again.poll();
+    CHECK(again.shown());
+
+    // The CarPlay page stays "visible" under the view, as on an F20: iDrive's popup rule hides the
+    // picture, but only for two minutes.
+    ParkRig v;
+    v.sensorsOn();
+    v.hold.showAndHold("double MEDIA", v.now);
+    v.polls(12);
+    CHECK(!v.shown());
+    for (int i = 0; i < 300; ++i) {
+        v.poll();
+        REQUIRE(!v.shown());
+    }
+}
+
+TEST_CASE(ourMenuIsNotTakenForTheSensorView) {
+    // iDrive does not always send a screen number for our own pages.
+    ParkRig r;
+    r.sensorsOn();
+    r.hold.carPlayVisible(false, r.now);
+    r.hold.menuFocus(plat::rhmi::kMenuState, true, r.now, r.now * 1000L);
+    r.hold.showAndHold("menu Open row", r.now);
+    CHECK(r.shown());
+    r.hold.menuFocus(plat::rhmi::kMenuState, false, r.now, r.now * 1000L);
+    CHECK(r.shown());  // no blink before our page gets the focus
+    r.poll();
+    CHECK(r.shown());
+    r.hold.carPlayVisible(true, r.now);
+    r.hold.carPlayFocus(true);
+    r.polls(20);
+    CHECK(r.shown());
+    r.hold.screenChanged(plat::kSensorViewScreen);
+    r.hold.carPlayFocus(false);
+    CHECK(!r.shown());
+}
+
+TEST_CASE(carPlayChosenInReverseWaitsForTheCamera) {
+    ParkRig r;
+    r.hold.screenChanged(3);  // the driver left CarPlay
+    r.hold.carPlayFocus(false);
+    r.hold.carPlayVisible(false, r.now);
+    r.picture.focus = false;
+    r.polls(3);
+    r.gear(plat::kReverseGear);
+    r.hold.showAndHold("menu Open row", r.now);
+    r.hold.carPlayVisible(true, r.now);
+    r.polls(6);
+    CHECK(!r.shown());
+    r.gear(5);
+    CHECK(!r.shown());
+    r.polls(plat::HoldMachine::kCameraWaitS - 1);
+    CHECK(!r.shown());
+}
+
+/// The choice only runs out over a picture: the driver stops CarPlay, does something else in iDrive and
+/// starts it again from our menu, all with the sensors on.
+TEST_CASE(carPlayStartedAgainWithTheSensorsOnComesUp) {
+    ParkRig r;
+    r.sensorsOn();
+    r.reopenFromMenu();
+    CHECK(r.shown());
+    r.picture.stop();
+    r.hold.screenChanged(3);
+    r.hold.carPlayVisible(false, r.now);
+    r.hold.carPlayFocus(false);
+    for (int i = 0; i < 12; ++i) r.pollAndGreet();
+    r.hold.screenChanged(50000);
+    r.hold.menuFocus(plat::rhmi::kMenuState, true, r.now, r.now * 1000L);
+    r.picture.running = true;
+    r.pollAndGreet();
+    r.pollAndGreet();
+    r.picture.session(true);
+    r.pollAndGreet();
+    CHECK(!r.picture.focus);  // it asks for the screen
+    r.pollAndGreet();
+    r.pollAndGreet();
+    CHECK(r.shown());
+
+    // Not over a sensor view that iDrive never closed.
+    ParkRig v;
+    v.sensorsOn();
+    v.hold.showAndHold("menu Open row", v.now);
+    v.pollAndGreet();
+    CHECK(v.shown());
+    v.picture.session(false);
+    for (int i = 0; i < 12; ++i) v.pollAndGreet();
+    v.picture.session(true);
+    for (int i = 0; i < 6; ++i) {
+        v.pollAndGreet();
+        CHECK(!v.shown());
+    }
+}
+
+/// iDrive opens its view again just after our page got the focus back, and its number overtakes the
+/// lost focus.
+TEST_CASE(sensorViewOpenedAgainRestartsTheWaitForOurPage) {
+    ParkRig r;
+    r.sensorsOn();
+    r.hold.carPlayFocus(true);
+    r.polls(3);
+    r.hold.screenChanged(plat::kSensorViewScreen);
+    r.polls(2);
+    CHECK(!r.shown());
+    r.hold.carPlayFocus(false);
+    r.polls(20);
+    CHECK(!r.shown());
+}
+
+/// The view closed to another iDrive screen or to our menu. Our page getting the focus later is a new
+/// story: that view may be open again under a number we do not know. Our page had lost the focus when the
+/// view opened, so no message about that comes a second time.
+TEST_CASE(anOldClosingMessageIsNoSignForOurPage) {
+    // To another iDrive screen, to our menu, and to our menu with its focus before the closing.
+    for (int way = 0; way < 3; ++way) {
+        ParkRig r;
+        r.sensorsOn();
+        r.polls(5);
+        if (way == 2) r.menuFocus(true);
+        r.hold.screenChanged(plat::kSensorViewClosingScreen);
+        if (way == 0) r.hold.screenChanged(3);
+        if (way == 1) r.menuFocus(true);
+        r.polls(2);
+        if (way != 0) r.menuFocus(false);
+        r.hold.carPlayFocus(true);
+        r.poll();
+        CHECK(!r.shown());
+        r.polls(5);
+        CHECK(r.shown());
+    }
+
+    // To our page: at once, in either order.
+    for (int way = 0; way < 2; ++way) {
+        ParkRig r;
+        r.sensorsOn();
+        r.polls(5);
+        if (way == 1) r.hold.carPlayFocus(true);
+        r.hold.screenChanged(plat::kSensorViewClosingScreen);
+        r.hold.screenChanged(50002);
+        if (way == 0) r.hold.carPlayFocus(true);
+        CHECK(r.shown());
+    }
+
+    // The closing of the view before, and the sensors come on once more: they open a new one.
+    for (int way = 0; way < 2; ++way) {
+        ParkRig q;
+        q.sensorsOn();
+        q.polls(5);
+        if (way == 0) q.hold.screenChanged(plat::kSensorViewClosingScreen);
+        q.hold.pdcChanged(2);
+        if (way == 1) q.hold.screenChanged(plat::kSensorViewClosingScreen);
+        q.hold.pdcChanged(plat::kParkAssistOn);
+        q.hold.carPlayFocus(true);
+        q.poll();
+        CHECK(!q.shown());
+    }
+
+    // It closed to our page in reverse, and our page lost the focus again before D.
+    ParkRig p;
+    p.sensorsOn();
+    p.gear(plat::kReverseGear);
+    p.polls(10);
+    p.viewClosesToCarPlay();
+    p.hold.carPlayFocus(false);
+    p.polls(3);
+    p.gear(5);
+    p.hold.carPlayFocus(true);
+    p.poll();
+    CHECK(!p.shown());
+    p.polls(5);
+    CHECK(p.shown());
+}
+
+/// iDrive's number for the view (692) can come after our page has the focus back. It must not end a
+/// choice of CarPlay later, when a popup takes the focus before its own number.
+TEST_CASE(aLateNumberOfAClosedSensorViewIsForgotten) {
+    // CarPlay came back with the sensors on, and the sensors went off in between.
+    for (int way = 0; way < 2; ++way) {
+        ParkRig r;
+        r.hold.pdcChanged(plat::kParkAssistOn);
+        r.hold.carPlayFocus(false);
+        r.polls(5);
+        r.hold.carPlayFocus(true);
+        r.hold.screenChanged(plat::kSensorViewScreen);
+        if (way == 0) {
+            r.polls(5);
+        } else {
+            r.hold.pdcChanged(2);
+            r.poll();
+            r.hold.pdcChanged(plat::kParkAssistOn);
+            r.polls(5);
+            r.hold.showAndHold("double MEDIA", r.now);
+            r.poll();
+        }
+        CHECK(r.shown());
+        r.hold.carPlayFocus(false);
+        CHECK(!r.hold.parkAssistOwns());
+        r.hold.screenChanged(plat::kDriveModeScreen);
+        r.polls(8);
+        CHECK(!r.shown());
+        r.hold.screenChanged(50002);
+        r.hold.carPlayFocus(true);
+        r.poll();
+        CHECK(r.shown());
+    }
+
+    // The driver chose CarPlay just as the view opened: the number comes after our page.
+    ParkRig c;
+    c.hold.pdcChanged(plat::kParkAssistOn);
+    c.hold.carPlayFocus(false);
+    c.hold.showAndHold("double MEDIA", c.now);
+    c.hold.carPlayFocus(true);
+    c.hold.screenChanged(plat::kSensorViewScreen);
+    c.polls(5);
+    CHECK(c.shown());
+    c.hold.carPlayFocus(false);
+    CHECK(c.shown());
+
+    // The view closed to our menu, and the driver opens CarPlay there.
+    ParkRig m;
+    m.hold.pdcChanged(plat::kParkAssistOn);
+    m.hold.carPlayFocus(false);
+    m.menuFocus(true);
+    m.hold.screenChanged(plat::kSensorViewScreen);
+    m.polls(5);
+    m.hold.showAndHold("menu Open row", m.now);
+    m.poll();
+    CHECK(m.shown());
+    m.menuFocus(false);
+    CHECK(m.shown());
+
+    // But a view that is open stays open when the sensors go off and on under it, and when a focus from
+    // before it comes after its number: a choice of CarPlay over it runs out, also while there is no
+    // picture.
+    for (int way = 0; way < 3; ++way) {
+        ParkRig v;
+        v.sensorsOn();
+        if (way == 0) {
+            v.hold.pdcChanged(2);
+            v.hold.pdcChanged(plat::kParkAssistOn);
+        } else if (way == 1) {
+            v.hold.carPlayFocus(true);
+            v.hold.carPlayFocus(false);
+        } else {
+            v.menuFocus(true);
+            v.menuFocus(false);
+        }
+        v.hold.showAndHold("double MEDIA", v.now);
+        v.pollAndGreet();
+        v.picture.session(false);
+        for (int i = 0; i < 12; ++i) v.pollAndGreet();
+        v.picture.session(true);
+        for (int i = 0; i < 6; ++i) {
+            v.pollAndGreet();
+            CHECK(!v.shown());
+        }
+    }
+}
+
+/// The sensor view the driver has just chosen CarPlay over is no news, although iDrive did not say that it
+/// closed. BACK two seconds later goes to our menu: CarPlay stays, as without the sensors.
+TEST_CASE(theViewUnderTheChoiceIsNoNewsAtBack) {
+    ParkRig r;
+    r.sensorsOn();
+    r.polls(5);
+    r.hold.showAndHold("double MEDIA", r.now);
+    r.hold.carPlayFocus(true);
+    r.polls(2);
+    r.io.events.clear();
+    r.hold.carPlayFocus(false);
+    CHECK(r.shown());
+    r.io.service = r.picture.state();
+    r.menuFocus(true);
+    REQUIRE(r.io.events.size() == 1U);
+    CHECK_EQ(plat::rhmi::kEvHoldCarPlay, r.io.events[0]);
+    r.menuFocus(false);
+    r.hold.carPlayFocus(true);
+    r.poll();
+    CHECK(r.shown());
+}
+
+/// The same with a popup two seconds after the choice.
+TEST_CASE(theViewUnderTheChoiceIsNoNewsAtAPopup) {
+    ParkRig r;
+    r.sensorsOn();
+    r.polls(5);
+    r.hold.showAndHold("double MEDIA", r.now);
+    r.hold.carPlayFocus(true);
+    r.polls(2);
+    r.hold.carPlayFocus(false);
+    r.hold.screenChanged(plat::kDriveModeScreen);
+    r.polls(8);
+    CHECK(!r.shown());
+    r.hold.screenChanged(50002);
+    r.hold.carPlayFocus(true);
+    r.poll();
+    CHECK(r.shown());
+}
+
+/// The number of a view that closed to our menu comes late, and the driver opens CarPlay there at once.
+TEST_CASE(aLateNumberDoesNotEndAChoiceInOurMenu) {
+    ParkRig r;
+    r.hold.pdcChanged(plat::kParkAssistOn);
+    r.hold.carPlayFocus(false);
+    r.menuFocus(true);
+    r.hold.screenChanged(plat::kSensorViewScreen);
+    r.polls(2);
+    r.hold.showAndHold("menu Open row", r.now);
+    CHECK(r.shown());
+    r.menuFocus(false);
+    CHECK(r.shown());
+    r.hold.carPlayFocus(true);
+    for (int i = 0; i < 12; ++i) {
+        r.poll();
+        CHECK(r.shown());
+    }
+}
+
+/// The view closed while still in reverse, without a word. The driver chooses CarPlay right after it.
+TEST_CASE(theViewFromReverseIsNoNewsAfterTheChoice) {
+    ParkRig r;
+    r.gear(plat::kReverseGear);
+    r.sensorsOn();
+    r.polls(2);
+    r.hold.carPlayFocus(true);
+    r.polls(11);
+    r.gear(5);
+    r.polls(2);
+    CHECK(!r.shown());
+    r.hold.showAndHold("double MEDIA", r.now);
+    r.poll();
+    CHECK(r.shown());
+    r.hold.carPlayFocus(false);
+    CHECK(r.shown());
+}
+
+/// The closing of the view (693) counts for our page only as long as its focus can still be on the way.
+TEST_CASE(aClosingMessageIsForgottenWithoutOurPage) {
+    // To another plugin's page, whose number says nothing, and to ours for a moment, told after it.
+    for (int way = 0; way < 2; ++way) {
+        ParkRig r;
+        r.sensorsOn();
+        r.polls(5);
+        if (way == 1) {
+            r.hold.carPlayFocus(true);
+            r.hold.carPlayFocus(false);
+        }
+        r.hold.screenChanged(plat::kSensorViewClosingScreen);
+        if (way == 0) r.hold.screenChanged(50011);
+        r.polls(20);
+        r.hold.carPlayFocus(true);
+        CHECK(!r.shown());
+        r.polls(plat::HoldMachine::kParkSettlePolls - 1);
+        CHECK(!r.shown());
+        r.poll();
+        CHECK(r.shown());
+    }
+
+    // Our page's focus comes three seconds after it, in R too.
+    for (int way = 0; way < 2; ++way) {
+        ParkRig r;
+        r.sensorsOn();
+        r.polls(5);
+        if (way == 1) {
+            r.gear(plat::kReverseGear);
+            r.polls(5);
+        }
+        r.hold.screenChanged(plat::kSensorViewClosingScreen);
+        r.polls(3);
+        r.hold.carPlayFocus(true);
+        if (way == 1) {
+            r.polls(20);
+            r.gear(5);
+            r.poll();
+        }
+        CHECK(r.shown());
+    }
+}
+
+/// iDrive opens its view over the driver's choice and our page goes, but the number of the view comes
+/// late. Until then that looks like a key that left CarPlay, and carplayd is asked to hide.
+TEST_CASE(carPlayComesBackAfterASensorViewWithALateNumber) {
+    // The view closes with 693, without it, and the sensors go off while our page settles.
+    for (int way = 0; way < 3; ++way) {
+        ParkRig r;
+        r.sensorsOn();
+        r.reopenFromMenu();
+        r.polls(5);
+        CHECK(r.shown());
+        r.hold.carPlayFocus(false);
+        r.hold.carPlayVisible(false, r.now);
+        r.polls(2);
+        CHECK(!r.shown());
+        CHECK(!r.picture.focus);
+        r.hold.screenChanged(plat::kSensorViewScreen);
+        r.polls(20);
+        CHECK(!r.shown());
+        r.hold.carPlayVisible(true, r.now);
+        if (way == 0) r.hold.screenChanged(plat::kSensorViewClosingScreen);
+        r.hold.screenChanged(50002);
+        r.hold.carPlayFocus(true);
+        if (way == 2) {
+            r.poll();
+            r.hold.pdcChanged(2);
+        }
+        r.polls(way == 1 ? plat::HoldMachine::kParkSettlePolls + 1 : 2);
+        CHECK(r.shown());
+        r.io.events.clear();
+        r.polls(10);
+        CHECK(r.shown());
+        CHECK(r.io.events.empty());  // iDrive is not sent to our menu
+    }
+
+    // The driver went on in iDrive: the view closes to another screen and CarPlay stays away.
+    for (int way = 0; way < 2; ++way) {
+        ParkRig r;
+        r.sensorsOn();
+        r.reopenFromMenu();
+        r.polls(5);
+        r.hold.carPlayFocus(false);
+        r.hold.carPlayVisible(false, r.now);
+        r.polls(3);
+        r.hold.screenChanged(plat::kSensorViewScreen);
+        r.polls(5);
+        r.hold.screenChanged(plat::kSensorViewClosingScreen);
+        r.hold.screenChanged(3);
+        r.polls(5);
+        if (way == 1) r.hold.pdcChanged(2);
+        r.polls(20);
+        CHECK(!r.shown());
+        CHECK(!r.picture.focus);
+    }
+
+    // Hidden under a popup, then R: our page is visible again, but the camera still has the focus.
+    ParkRig c;
+    c.hold.carPlayFocus(false);
+    c.hold.carPlayVisible(false, c.now);
+    c.polls(3);
+    c.gear(plat::kReverseGear);
+    c.hold.carPlayVisible(true, c.now);
+    c.poll();
+    c.gear(5);
+    c.polls(2);
+    CHECK(!c.shown());
+    c.hold.carPlayFocus(true);
+    c.polls(2);
+    CHECK(c.shown());
+
+    // carplayd cannot come up: asked once, then iDrive goes to our menu instead of the empty page.
+    MockHoldIo& io = c.io;
+    c.hold.carPlayFocus(false);
+    c.hold.carPlayVisible(false, c.now);
+    c.polls(3);
+    CHECK(!c.shown());
+    CHECK(!c.picture.focus);
+    c.hold.pdcChanged(plat::kParkAssistOn);
+    c.hold.carPlayVisible(true, c.now);
+    c.hold.carPlayFocus(true);
+    c.hold.pdcChanged(2);
+    io.clearOutputs();
+    const plat::ServiceState hidden("connected", 3003, 0);
+    for (long i = 1; i <= 6; ++i) c.hold.poll(hidden, c.now + i);
+    CHECK_EQ(1, static_cast<int>(std::count(io.sent.begin(), io.sent.end(), std::string("show"))));
+    REQUIRE(!io.events.empty());
+    CHECK_EQ(plat::rhmi::kEvOpenMenu, io.events.back());
+}
+
+/// R only touched, the sensors stay on and iDrive opens no view: our page never loses the focus, so no
+/// message says that CarPlay can come back.
+TEST_CASE(carPlayComesBackAfterAReverseThatOpenedNoView) {
+    ParkRig r;
+    r.sensorsOn();
+    r.reopenFromMenu();
+    r.polls(5);
+    CHECK(r.shown());
+    r.gear(plat::kReverseGear);
+    r.polls(2);
+    CHECK(!r.shown());
+    r.gear(5);
+    CHECK(!r.shown());  // the camera may still come
+    r.polls(6);
+    CHECK(r.shown());
+}
+
+/// Back and forth while parking, faster than our page counts as given back. It keeps the focus all the
+/// time, so no message says that CarPlay can come back.
+TEST_CASE(carPlayComesBackAfterGoingBackAndForth) {
+    // From the driver's choice.
+    ParkRig r;
+    r.sensorsOn();
+    r.reopenFromMenu();
+    r.polls(5);
+    for (int i = 0; i < 3; ++i) {
+        r.gear(plat::kReverseGear);
+        r.polls(2);
+        CHECK(!r.shown());
+        r.gear(5);
+        r.polls(2);
+        CHECK(!r.shown());
+    }
+    r.polls(4);
+    CHECK(r.shown());
+
+    // The view closed while still in reverse, then N, R, D.
+    ParkRig c;
+    c.gear(plat::kReverseGear);
+    c.sensorsOn();
+    c.polls(10);
+    c.viewClosesToCarPlay();
+    c.gear(1);
+    c.gear(plat::kReverseGear);
+    c.poll();
+    c.gear(5);
+    CHECK(!c.shown());  // the camera may still come
+    c.polls(6);
+    CHECK(c.shown());
+
+    // It does come, after the last R, and iDrive tells it as late as it can: R never lets CarPlay over it.
+    ParkRig v;
+    v.sensorsOn();
+    v.reopenFromMenu();
+    v.polls(5);
+    v.gear(plat::kReverseGear);
+    v.poll();
+    v.gear(5);
+    v.polls(2);
+    v.gear(plat::kReverseGear);
+    v.gear(5);
+    v.polls(plat::HoldMachine::kParkSettlePolls - 1);
+    CHECK(!v.shown());
+    v.hold.carPlayFocus(false);
+    for (int i = 0; i < 100; ++i) {
+        CHECK(!v.shown());
+        v.poll();
+    }
+
+    // Our page gets the focus from a popup just before R, and the view opens in reverse.
+    ParkRig p;
+    p.sensorsOn();
+    p.polls(5);
+    p.hold.carPlayFocus(true);
+    p.gear(plat::kReverseGear);
+    p.polls(2);
+    p.hold.carPlayFocus(false);
+    p.polls(2);
+    p.gear(5);
+    p.polls(100);
+    CHECK(!p.shown());
+}
+
+/// The driving mode popup keeps the focus for 8 or 9 s.
+TEST_CASE(aPopupDoesNotEndTheChoiceOfCarPlayOverTheSensors) {
+    ParkRig r;
+    r.sensorsOn();
+    r.reopenFromMenu();
+    r.poll();
+    CHECK(r.shown());
+    r.hold.screenChanged(plat::kDriveModeScreen);
+    r.hold.carPlayFocus(false);
+    r.polls(9);
+    CHECK(!r.shown());
+    r.hold.screenChanged(50002);
+    r.hold.carPlayFocus(true);
+    r.poll();
+    CHECK(r.shown());
+}
+
+/// Random orders of all the messages, repeated and missing ones too; park_orders.hpp has the rules. The known
+/// faults of these runs are listed one by one, so that a new one shows, and so does one that is gone.
+TEST_CASE(randomParkingOrdersKeepTheCameraAndTheSensorsVisible) {
+    static const struct {
+        uint32_t run;
+        const char* fault;
+    } kKnown[] = {
+        // 693, another page, BACK: CarPlay is there before iDrive has kept our page for two seconds, as
+        // before #79. In run 188 iDrive opens its view again in that moment.
+        {124U, "CarPlay comes back early"},
+        {188U, "CarPlay over the sensors without a reason"},
+        // Several quick R without sensors, our page with the focus at D, and polls that still read what
+        // carplayd said before: no wait for the camera in the last one, as before #79.
+        {1893U, "CarPlay stays over an open view"},
+        {1944U, "CarPlay stays over an open view"},
+        // The driver's choice of CarPlay ran out during a popup.
+        {1968U, "CarPlay comes back late"},
+    };
+    size_t known = 0;
+    for (uint32_t run = 0; run < 2000U; ++run) {
+        park_orders::Player p(0x9e3779b9U * (run + 1U));
+        p.play(60);
+        const std::string fault = p.error().substr(0, p.error().find('.'));
+        std::string expected;
+        if (known < sizeof(kKnown) / sizeof(kKnown[0]) && kKnown[known].run == run) {
+            expected = kKnown[known++].fault;
+        }
+        if (fault != expected) {
+            printf("run %u, expected \"%s\": %s\n", static_cast<unsigned>(run), expected.c_str(),
+                   p.error().empty() ? "no fault" : p.error().c_str());
+        }
+        REQUIRE(fault == expected);
+    }
+}
+
+TEST_CASE(carPlayComesBackAfterReverse) {
+    // Sensors off with the gear, as in 54 of 57 cases on an F20.
+    ParkRig a;
+    a.gear(plat::kReverseGear);
+    a.sensorsOn();
+    CHECK(!a.shown());
+    a.gear(5);
+    a.poll();
+    CHECK(!a.shown());
+    a.hold.pdcChanged(2);
+    a.poll();
+    CHECK(a.shown());
+
+    // Sensors stay on in D: their view keeps the screen beyond the camera's 15 s, then gives it back.
+    ParkRig b;
+    b.gear(plat::kReverseGear);
+    b.sensorsOn();
+    b.gear(5);
+    b.polls(100);
+    CHECK(!b.shown());
+    b.hold.pdcChanged(2);
+    b.poll();
+    CHECK(b.shown());
+
+    // iDrive closed the view while still in reverse and the "off" never comes: nothing would ever
+    // bring CarPlay back over its empty page.
+    ParkRig c;
+    c.gear(plat::kReverseGear);
+    c.sensorsOn();
+    c.polls(10);
+    c.viewClosesToCarPlay();
+    CHECK(!c.shown());  // still in reverse
+    CHECK(c.picture.pdc);  // and not only because of the gear
+    c.gear(5);
+    c.poll();
+    CHECK(c.shown());
+
+    // The lever only passes through reverse and the view comes after it: the view wins.
+    // Not every car may call its view 692. CarPlay's page still has the focus at first, which is no
+    // sign that iDrive gave it back.
+    for (int with_view = 0; with_view < 2; ++with_view) {
+        ParkRig d;
+        d.gear(plat::kReverseGear);
+        d.hold.pdcChanged(plat::kParkAssistOn);
+        d.gear(5);
+        CHECK(!d.shown());
+        d.poll();
+        CHECK(!d.shown());
+        if (with_view != 0) {
+            d.hold.screenChanged(plat::kSensorViewScreen);
+        }
+        d.hold.carPlayFocus(false);
+        d.polls(100);
+        CHECK(!d.shown());
+    }
+
+    // The view closed in reverse, then the sensors came on once more just before D: they open a new one,
+    // and that our page has the focus is older than that.
+    ParkRig e;
+    e.gear(plat::kReverseGear);
+    e.sensorsOn();
+    e.polls(10);
+    e.viewClosesToCarPlay();
+    e.hold.pdcChanged(2);
+    e.hold.pdcChanged(plat::kParkAssistOn);
+    e.gear(5);
+    e.polls(10);
+    CHECK(!e.shown());
+}
+
+TEST_CASE(lateFocusMessageIsNoSignOfAClosedView) {
+    // A popup closed just before reverse and iDrive tells it late: our page seems to get the focus back
+    // from a sensor view that has not even opened. With the numbers of a 692 car and without any.
+    for (int with_view = 0; with_view < 2; ++with_view) {
+        ParkRig r;
+        r.hold.carPlayFocus(false);
+        r.gear(plat::kReverseGear);
+        r.hold.pdcChanged(plat::kParkAssistOn);
+        r.hold.carPlayFocus(true);
+        r.gear(5);
+        CHECK(!r.shown());
+        r.poll();
+        CHECK(!r.shown());
+        if (with_view != 0) {
+            r.hold.screenChanged(plat::kSensorViewScreen);
+        }
+        r.hold.carPlayFocus(false);
+        for (int i = 0; i < 200; ++i) {
+            CHECK(!r.shown());
+            r.poll();
+        }
+
+        // The same without reverse.
+        ParkRig q;
+        q.hold.carPlayFocus(false);
+        q.hold.pdcChanged(plat::kParkAssistOn);
+        q.hold.carPlayFocus(true);
+        CHECK(!q.shown());
+        q.poll();
+        q.hold.carPlayFocus(false);
+        q.polls(200);
+        CHECK(!q.shown());
+    }
+
+    // A view that really closed, in reverse, on a car that says nothing about it but the focus: the
+    // empty page of #19 stays for a moment only.
+    ParkRig c;
+    c.gear(plat::kReverseGear);
+    c.hold.pdcChanged(plat::kParkAssistOn);
+    c.hold.carPlayFocus(false);
+    c.polls(10);
+    c.hold.carPlayFocus(true);
+    c.polls(10);
+    c.gear(5);
+    CHECK(!c.shown());
+    c.polls(plat::HoldMachine::kParkSettlePolls);
+    CHECK(c.shown());
+}
+
+TEST_CASE(cameraWaitAlsoWhenTheSensorsHadTheScreen) {
+    // The sensors came on before reverse, which ends the hold, and went off during it.
+    ParkRig r;
+    r.sensorsOn();
+    r.polls(5);
+    r.gear(plat::kReverseGear);
+    r.polls(5);
+    r.hold.pdcChanged(2);
+    r.polls(5);
+    r.gear(5);
+    CHECK(!r.shown());
+    r.poll();
+    CHECK(!r.shown());
+    r.hold.carPlayFocus(true);
+    CHECK(r.shown());
+}
+
+/// R comes right after the sensors went off, before a poll has seen CarPlay on screen again.
+TEST_CASE(cameraWaitAlsoRightAfterTheSensorsWentOff) {
+    ParkRig r;
+    r.sensorsOn();
+    r.polls(5);
+    const plat::ServiceState before = r.picture.state();
+    r.hold.pdcChanged(2);
+    r.hold.tellService(before);
+    r.hold.poll(before, ++r.now);  // carplayd has not answered yet
+    r.gear(plat::kReverseGear);
+    r.hold.screenChanged(plat::kSensorViewScreen);
+    r.polls(5);
+    r.gear(5);
+    CHECK(!r.shown());
+    r.polls(plat::HoldMachine::kCameraWaitS - 1);
+    CHECK(!r.shown());
+    r.hold.carPlayFocus(true);
+    CHECK(r.shown());
+
+    // The driver had left CarPlay: a moment later there is nothing to wait for.
+    ParkRig q;
+    q.hold.screenChanged(3);
+    q.hold.carPlayFocus(false);
+    q.hold.carPlayVisible(false, q.now);
+    q.picture.focus = false;
+    q.polls(3);
+    q.hold.pdcChanged(plat::kParkAssistOn);
+    q.polls(5);
+    q.hold.pdcChanged(2);
+    q.polls(3);
+    q.gear(plat::kReverseGear);
+    q.polls(3);
+    q.gear(5);
+    CHECK(!q.hold.cameraWins());
+}
+
+/// The lever goes back and forth, and each poll after the camera closed still reads what carplayd said
+/// before that. First the sensors go off, then the same without sensors.
+TEST_CASE(cameraWaitInEachOfSeveralQuickReverses) {
+    for (int with_sensors = 1; with_sensors >= 0; --with_sensors) {
+        ParkRig r;
+        if (with_sensors != 0) {
+            r.sensorsOn();
+            r.polls(5);
+            const plat::ServiceState before = r.picture.state();
+            r.hold.pdcChanged(2);
+            CHECK(r.shown());
+            r.hold.poll(before, ++r.now);
+        }
+        for (int n = 0; n < 4; ++n) {
+            r.gear(plat::kReverseGear);
+            r.hold.screenChanged(plat::kSensorViewScreen);
+            r.hold.carPlayFocus(false);
+            r.poll();
+            r.gear(5);
+            CHECK(!r.shown());  // the camera is still open
+            const plat::ServiceState before = r.picture.state();
+            r.hold.screenChanged(plat::kSensorViewClosingScreen);
+            r.hold.carPlayFocus(true);
+            CHECK(r.shown());
+            r.hold.poll(before, ++r.now);
+        }
+
+        // Nothing to wait for: the camera closes before D, or the driver has left CarPlay.
+        r.gear(plat::kReverseGear);
+        r.hold.carPlayFocus(false);
+        r.poll();
+        r.hold.carPlayFocus(true);
+        r.gear(5);
+        CHECK(r.shown());
+        r.hold.screenChanged(3);
+        r.hold.carPlayFocus(false);
+        r.hold.carPlayVisible(false, r.now);
+        r.picture.focus = false;
+        r.polls(2);
+        r.gear(plat::kReverseGear);
+        r.poll();
+        r.gear(5);
+        CHECK(!r.hold.cameraWins());
+    }
+}
+
+TEST_CASE(cameraWaitAlsoRightAfterOurPageAskedForThePicture) {
+    ParkRig r;
+    r.picture.focus = false;
+    r.hold.carPlayVisible(false, r.now);
+    r.polls(3);
+    r.hold.carPlayVisible(true, r.now);  // iDrive goes back to our page: "show"
+    CHECK(r.shown());
+    r.gear(plat::kReverseGear);  // before the next poll
+    r.hold.screenChanged(plat::kSensorViewScreen);
+    r.hold.carPlayFocus(false);
+    r.poll();
+    r.gear(5);
+    r.poll();
+    CHECK(!r.shown());  // the camera is still open
+}
+
+TEST_CASE(cameraWaitOutlastsTheNextGear) {
+    // R -> N -> D: the second change must not end the wait for the camera.
+    ParkRig r;
+    r.gear(plat::kReverseGear);
+    r.hold.carPlayFocus(false);
+    r.poll();
+    r.gear(1);
+    r.gear(5);
+    r.poll();
+    CHECK(!r.shown());
+    r.hold.carPlayFocus(true);
+    r.poll();
+    CHECK(r.shown());
+
+    // No sign from iDrive: the wait ends by itself, counted from leaving reverse.
+    r.gear(plat::kReverseGear);
+    r.hold.carPlayFocus(false);
+    r.poll();
+    r.gear(1);
+    r.polls(5);
+    r.gear(5);
+    r.polls(plat::HoldMachine::kCameraWaitS - 7);
+    CHECK(!r.shown());
+    r.polls(3);
+    CHECK(r.shown());
+}
+
+/// The phone connects just as R is engaged: one poll still sees CarPlay on screen and takes the hold, the
+/// next one drops it. The wait that D started is still on when the lever goes back to R.
+TEST_CASE(cameraWaitGoesOnThroughASecondReverse) {
+    ParkRig r;
+    r.hold.screenChanged(3);  // the driver is in iDrive, without a phone
+    r.hold.carPlayFocus(false);
+    r.hold.carPlayVisible(false, r.now);
+    r.picture.session(false);
+    r.polls(3);
+    r.hold.gearChanged(plat::kReverseGear, r.now);
+    r.hold.poll(plat::ServiceState("connected", 3003, 1), r.now);
+    r.picture.session(true);
+    r.picture.reverse = true;
+    r.gear(5);
+    r.poll();
+    CHECK(!r.shown());
+    r.gear(plat::kReverseGear);
+    r.poll();
+    r.gear(5);
+    r.polls(plat::HoldMachine::kCameraWaitS - 1);
+    CHECK(!r.shown());
+    r.polls(2);
+    CHECK(r.shown());
+}
+
+TEST_CASE(sensorsDoNotOpenACarPlayTheDriverLeft) {
+    ParkRig r;
+    r.hold.screenChanged(3);  // MENU
+    r.hold.carPlayFocus(false);
+    r.hold.carPlayVisible(false, r.now);
+    r.picture.focus = false;  // carplayd gives the screen back at the key itself
+    r.polls(3);
+    r.io.events.clear();
+    r.hold.screenChanged(plat::kSensorViewScreen);
+    r.hold.pdcChanged(plat::kParkAssistOn);
+    r.polls(5);
+    r.hold.pdcChanged(2);
+    r.hold.screenChanged(3);
+    r.polls(5);
+    CHECK(!r.shown());
+    CHECK(r.io.events.empty());
 }
 
 TEST_CASE(cameraWinsOverTheCallAttempt) {
@@ -5164,7 +6275,8 @@ TEST_CASE(pdcMapKeyDriveModePopupAndAaCoexistence) {
     CHECK(!plat::driveModeResetByCar(7, 3, 50004));                   // while driving
 
     // 2. HoldMachine empty-screen-after-reverse fix (AA rc.8): out of reverse with PDC still on,
-    //    when iDrive returns focus to blank state 13, PDC is dismissed so CarPlay returns.
+    //    when iDrive returns focus to blank state 13, PDC is dismissed so CarPlay returns. Without
+    //    iDrive's "view closing" (693) only once the state kept the focus: the message can be late.
     {
         MockHoldIo io;
         plat::HoldMachine hold(io);
@@ -5174,6 +6286,10 @@ TEST_CASE(pdcMapKeyDriveModePopupAndAaCoexistence) {
         io.sent.clear();
         hold.gearChanged(0, 11L);
         hold.carPlayFocus(true);
+        CHECK(hold.parkAssistOwns());
+        for (long t = 0; t < plat::HoldMachine::kParkSettlePolls; ++t) {
+            hold.poll(io.service, 12L + t);
+        }
         CHECK(!hold.parkAssistOwns());
         bool saw_pdc0 = false;
         for (size_t i = 0; i < io.sent.size(); ++i) {
@@ -5653,10 +6769,19 @@ void initMockVoiceEnv(MockVoiceEnv& venv) {
 
 std::string readAppLogText(const std::string& dir) {
     std::vector<uint8_t> bytes;
-    if (plat::readFileBounded(dir + "/app.log", 65536U, bytes) != plat::kFileReadOk) {
+    if (plat::readFileBounded(dir + "/app.log", 262144U, bytes) != plat::kFileReadOk) {
         return std::string();
     }
     return std::string(reinterpret_cast<const char*>(&bytes[0]), bytes.size());
+}
+
+size_t countInAppLog(const std::string& dir, const char* what) {
+    const std::string text = readAppLogText(dir);
+    size_t n = 0U;
+    for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1U)) {
+        ++n;
+    }
+    return n;
 }
 
 void writeDaemonState(const std::string& state_file, const char* state, int overlay) {
@@ -5806,8 +6931,19 @@ TEST_CASE(hmiVoiceListenersChangeOnlyInsideAVoiceKeyPress) {
             vis->stub(vis->object, p_false);
         } else if (way == 1) {
             sendCds(mock_env, 0, "{\"gear\":2}");
+            sendCds(mock_env, 0, "{\"gear\":null}");  // unreadable: still in reverse
+            invokeRunnableObj(status_run);
         } else if (way == 2) {
+            // The parking log is only written with "Keep logs" on.
+            CHECK(readAppLogText(dir).find("sensors: ") == std::string::npos);
+            const uint8_t one = '1';
+            REQUIRE(plat::writeFileAtomic(dir + "/keep_logs", &one, 1U));
+            invokeRunnableObj(status_run);
             sendCds(mock_env, 1, "{\"PDCStatus\":1}");
+            CHECK(readAppLogText(dir).find("sensors: park assist 1, gear 5, screen -1000, CarPlay "
+                                           "connected, on screen 1, ") != std::string::npos);
+            sendCds(mock_env, 1, "{\"PDCStatus\":null}");  // unreadable: still on
+            invokeRunnableObj(status_run);
         } else {
             writeDaemonState(state_file, way == 3 ? "connected" : "idle", 0);
             invokeRunnableObj(status_run);
@@ -5885,6 +7021,74 @@ TEST_CASE(hmiVoiceListenersChangeOnlyInsideAVoiceKeyPress) {
     invokeRunnableObj(status_run);
     voiceKeyPress(venv);
     checkVoiceCalls(venv, false);
+
+    // 4d. The parking log runs in iDrive's callbacks: a carplayd that does not answer must not hold
+    // them up. No state file, and a control socket that takes the question and stays silent.
+    const int silent = socket(AF_UNIX, SOCK_DGRAM, 0);
+    REQUIRE(silent >= 0);
+    struct sockaddr_un control;
+    memset(&control, 0, sizeof(control));
+    control.sun_family = AF_UNIX;
+    const char control_name[] = "test-voice-ctrl";
+    memcpy(control.sun_path + 1, control_name, sizeof(control_name) - 1U);
+    REQUIRE(bind(silent, reinterpret_cast<struct sockaddr*>(&control),
+                 static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) +
+                                        sizeof(control_name))) == 0);
+    REQUIRE(unlink(state_file.c_str()) == 0);
+    const size_t noted = countInAppLog(dir, "sensors: ");
+    const int64_t before_ms = plat::monotonicMillis();
+    sendCds(mock_env, 1, "{\"PDCStatus\":1}");
+    sendCds(mock_env, 1, "{\"PDCStatus\":2}");
+    sendCds(mock_env, 1, "{\"PDCStatus\":1}");
+    sendCds(mock_env, 1, "{\"PDCStatus\":2}");
+    CHECK(plat::monotonicMillis() - before_ms < 400);  // each question would take 200 ms
+    CHECK_EQ(noted + 4U, countInAppLog(dir, "sensors: "));
+    close(silent);
+    writeDaemonState(state_file, "connected", 1);
+    invokeRunnableObj(status_run);
+
+    // Keep logs switched off in the menu: no line from then on, not only from the next poll on.
+    writeDaemonState(state_file, "connected", 0);
+    invokeRunnableObj(status_run);
+    const size_t before_off = countInAppLog(dir, "sensors: ");
+    REQUIRE(mock_env.invokeAction(plat::rhmi::kActKeepLogs));
+    CHECK(!plat::pathExists(dir + "/keep_logs"));
+    sendCds(mock_env, 1, "{\"PDCStatus\":1}");
+    sendCds(mock_env, 1, "{\"PDCStatus\":2}");
+    CHECK_EQ(before_off, countInAppLog(dir, "sensors: "));
+    REQUIRE(mock_env.invokeAction(plat::rhmi::kActKeepLogs));
+    writeDaemonState(state_file, "no_such_state", 1);
+    invokeRunnableObj(status_run);
+    sendCds(mock_env, 1, "{\"PDCStatus\":1}");
+    CHECK(readAppLogText(dir).find("CarPlay other, on screen 1, ") != std::string::npos);
+    sendCds(mock_env, 1, "{\"PDCStatus\":2}");
+    writeDaemonState(state_file, "connected", 1);
+    invokeRunnableObj(status_run);
+
+    // The log has an end.
+    for (int i = 0; i < 150; ++i) {
+        sendCds(mock_env, 1, "{\"PDCStatus\":1}");
+        sendCds(mock_env, 1, "{\"PDCStatus\":2}");
+    }
+    CHECK_EQ(200U, countInAppLog(dir, "sensors: "));
+    CHECK_EQ(1U, countInAppLog(dir, "UTC (further changes are not logged)"));
+
+    // The sensor view opens, our menu comes without a screen number of its own, the view opens again:
+    // the second 692 is news.
+    const plat::BmwActionDelegate* menu_focus =
+        mock_env.findState(plat::rhmi::kMenuState, plat::rhmi::kHandlerFocus);
+    REQUIRE(menu_focus != NULL);
+    const size_t views = countInAppLog(dir, "\"visibleContext\":692");
+    sendCds(mock_env, 2, "{\"visibleContext\":692}");
+    mockParcelCtorBool(&p_true, true);
+    menu_focus->stub(menu_focus->object, p_true);
+    sendCds(mock_env, 2, "{\"visibleContext\":692}");
+    CHECK_EQ(views + 2U, countInAppLog(dir, "\"visibleContext\":692"));
+    sendCds(mock_env, 2, "{\"visibleContext\":692}");  // the same view, repeated
+    CHECK_EQ(views + 2U, countInAppLog(dir, "\"visibleContext\":692"));
+    mockParcelCtorBool(&p_true, true);
+    cp_focus->stub(cp_focus->object, p_true);
+    invokeRunnableObj(status_run);
 
     // 5. appOnFinalize takes the app's own listener off and gives both back; a late poll does nothing.
     venv.on_hmi_thread = true;

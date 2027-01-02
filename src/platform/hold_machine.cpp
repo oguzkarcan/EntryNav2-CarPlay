@@ -51,11 +51,17 @@ HoldMachine::HoldMachine(HoldIo& io)
       phone_warning_(false),
       now_(0),
       gear_(kGearUnknown),
-      reverse_held_(false),
+      reverse_held_(0),
       gear_pending_(false),
       gear_pending_since_(0),
       pdc_(kPdcUnknown),
+      park_polls_(0),
       park_dismissed_(false),
+      view_(kViewNone),
+      closing_polls_(0),
+      page_back_(false),
+      page_back_polls_(0),
+      away_polls_(0),
       drive_mode_at_(0),
       screen_(kScreenUnknown),
       radio_backs_(0),
@@ -98,19 +104,34 @@ bool HoldMachine::gearChanged(int gear, long now) {
     gear_ = gear;
     if (gear == kReverseGear) {
         if (!was_reverse) {
-            reverse_held_ = holding_ || gear_pending_;
+            // The sensors, or the wait for the camera that is still on, can have ended the hold.
+            if (holding_ || gear_pending_ || park_polls_ != 0) {
+                reverse_held_ = kHeldPolls;
+            }
+            if (pdc_ == kParkAssistOn) {
+                park_polls_ = 1;
+            }
+            if (view_ == kViewClosing) {
+                view_ = kViewNone;
+            }
+            // CarPlay had the page before, or was just getting it back: if the page keeps the focus
+            // through reverse, no message will say so again.
+            page_back_ = (park_dismissed_ || page_back_) && cp_focused_;
+            page_back_polls_ = 0;
         }
         gear_pending_ = false;
+        sensorsTakeBack("reverse engaged");
         return true;
     }
-    if (was_reverse && (reverse_held_ || holding_) && !cp_focused_ && !menu_focused_) {
+    if (gear_pending_) {
+        return false;  // R -> N -> D: still the same wait for the camera
+    }
+    if (was_reverse && (reverse_held_ != 0 || holding_) && !cp_focused_ && !menu_focused_) {
         gear_pending_ = true;
         gear_pending_since_ = now;
-        reverse_held_ = false;
         say("hold: left reverse (gear %d): keeping picture aside until camera lets go", gear);
         return false;
     }
-    reverse_held_ = false;
     gear_pending_ = false;
     if (was_reverse) {
         letPictureBack();
@@ -124,7 +145,16 @@ void HoldMachine::pdcChanged(int status) {
     }
     const bool owned = parkAssistOwns();
     pdc_ = status;
+    if (status == kParkAssistOn) {
+        park_polls_ = 1;
+    } else if (gear_ != kReverseGear && park_polls_ != 0) {
+        reverse_held_ = kHeldPolls;  // the picture comes back, but R can come first
+    }
     park_dismissed_ = false;
+    if (view_ == kViewClosing) {
+        view_ = kViewNone;
+    }
+    page_back_ = false;
     if (parkAssistOwns() != owned) {
         if (owned) {
             letPictureBack();
@@ -142,11 +172,13 @@ void HoldMachine::flushGear(const char* why) {
         return;
     }
     gear_pending_ = false;
+    reverse_held_ = kHeldPolls;  // the picture comes back, but R can come first
     letPictureBack();
     char msg[32];
     snprintf(msg, sizeof(msg), "gear %d", gear_);
     io_.send(msg);
-    say("hold: reverse wait ended (%s): forwarded gear %d", why, gear_);
+    say("hold: reverse wait ended (%s): forwarded gear %d%s", why, gear_,
+        parkAssistOwns() ? ", the parking sensors are still on" : "");
 }
 
 void HoldMachine::leaveParkAssist(const char* why) {
@@ -154,9 +186,40 @@ void HoldMachine::leaveParkAssist(const char* why) {
         return;
     }
     park_dismissed_ = true;
+    away_polls_ = 0;
+    if (view_ == kViewOpen) {
+        view_ = kViewChosenOver;
+    }
     letPictureBack();
     io_.send("pdc 0");
     say("park assist: %s: CarPlay kept until park assist changes", why);
+}
+
+/// The driver's choice of CarPlay over the sensors ends with the next sign that their view is needed,
+/// not only when they go off and on again (#79).
+void HoldMachine::sensorsTakeBack(const char* why) {
+    if (!park_dismissed_ || pdc_ != kParkAssistOn) {
+        return;
+    }
+    park_dismissed_ = false;
+    io_.send("pdc 1");
+    say("park assist: %s: CarPlay picture aside again", why);
+}
+
+/// iDrive's screen and focus messages come in either order.
+void HoldMachine::noteSensorView() {
+    if (view_ == kViewOpen && !cp_focused_ && !menu_focused_) {
+        sensorsTakeBack("iDrive opened its sensor view again");
+    }
+}
+
+/// iDrive gave our page the focus back although the sensors are on. Only its own word that the view
+/// closes counts at once; without it the page has to keep the focus for a while (poll()).
+void HoldMachine::leaveParkAssistWhenBack() {
+    if (cp_focused_ && page_back_ && gear_ != kReverseGear &&
+        (view_ == kViewClosing || page_back_polls_ >= kParkSettlePolls)) {
+        leaveParkAssist("its view closed, iDrive back on the CarPlay page");
+    }
 }
 
 void HoldMachine::driveModeChanged(long now) {
@@ -177,6 +240,19 @@ void HoldMachine::screenChanged(int screen) {
     screen_ = screen;
     if (screen != kPhoneWarningScreen && screen < kOurScreensFrom) {
         phone_warning_ = false;  // the driver went on in iDrive
+    }
+    if (screen == kSensorViewScreen) {
+        view_ = kViewOpen;
+        page_back_polls_ = 0;  // one of our pages has the focus? Then see whether it keeps it
+        noteSensorView();
+    } else if (screen == kSensorViewClosingScreen) {
+        // Right after the sensors or reverse came on it is late and about the view before. With the
+        // focus on our menu the view closed to that.
+        view_ = park_polls_ > kParkSettlePolls && !menu_focused_ ? kViewClosing : kViewNone;
+        closing_polls_ = 0;
+        leaveParkAssistWhenBack();
+    } else if (screen >= 0 && screen < kOurScreensFrom) {
+        view_ = kViewNone;
     }
     callScreenTakesOver();
 }
@@ -237,6 +313,9 @@ void HoldMachine::showAndHold(const char* why, long now) {
     hide_sent_ = false;
     hold_tries_ = 0;
     hold_shown_at_ = now;
+    if (gear_ == kReverseGear) {
+        reverse_held_ = kHeldPolls;  // chosen in reverse: the camera still gets its time to leave
+    }
     fireHold(why, now);
 }
 
@@ -247,6 +326,8 @@ void HoldMachine::requestShow() {
     letPictureBack();
     io_.send("show");
     prev_overlay_ = false;
+    hide_sent_ = false;
+    reverse_held_ = kHeldPolls;  // held once a poll sees the picture, but R can come first
 }
 
 bool HoldMachine::appKeyRecent() {
@@ -311,6 +392,15 @@ bool HoldMachine::keepForAppKey(const char* why, long now) {
 }
 
 void HoldMachine::carPlayFocus(bool focused) {
+    if (focused && !cp_focused_) {
+        page_back_ = true;
+        page_back_polls_ = 0;
+    } else if (!focused) {
+        page_back_ = false;
+        if (view_ == kViewClosing) {
+            view_ = kViewNone;
+        }
+    }
     cp_focused_ = focused;
     call_held_since_ = -1;
     if (focused) {
@@ -335,9 +425,9 @@ void HoldMachine::carPlayFocus(bool focused) {
         flushGear("blank state regained focus");
         // Out of reverse while park assist stays on: iDrive gave focus back to our blank
         // state when its camera/PDC view closed (BACK or by itself), so CarPlay returns.
-        if (gear_ != kReverseGear) {
-            leaveParkAssist("its view closed, iDrive back on the CarPlay page");
-        }
+        leaveParkAssistWhenBack();
+    } else {
+        noteSensorView();
     }
     say("hold: state %u focus -> %d", rhmi::kCarPlayState, static_cast<int>(focused));
     if (focused && in_call_ && popup_.active()) {
@@ -379,9 +469,14 @@ void HoldMachine::menuFocus(unsigned state, bool focused, long now, long now_ms)
     menu_left_ms_ = (menu_focused_ && !focused) ? now_ms : -1;
     menu_focused_ = focused;
     if (focused) {
+        if (view_ == kViewClosing) {
+            view_ = kViewNone;
+        }
         cp_focused_ = false;
         closeOwnPopup();
         flushGear("our menu has the focus");
+    } else {
+        noteSensorView();
     }
     say("menu state %u focus -> %d", state, static_cast<int>(focused));
     if (focused && unheld_ && !waiting_) {
@@ -738,8 +833,35 @@ void HoldMachine::poll(const ServiceState& service, long now, int64_t now_ms) {
     if (now_ms < 0) {
         now_ms = static_cast<int64_t>(now) * 1000;
     }
+    if (gear_ != kReverseGear && !gear_pending_ && reverse_held_ != 0) {
+        reverse_held_ = service.onScreen() ? 0 : reverse_held_ - 1;
+    }
     if (gear_pending_ && now - gear_pending_since_ >= kCameraWaitS) {
         flushGear("camera focus wait timed out");
+    }
+    if (pdc_ != kParkAssistOn) {
+        park_polls_ = 0;
+    } else if (park_polls_ <= kParkSettlePolls) {
+        ++park_polls_;
+    }
+    // Without a picture on screen nothing is covered: the choice is still good when the service comes
+    // back, unless the sensor view is open. In reverse the picture is only off for the moment.
+    const bool covers = service.onScreen() || view_ == kViewOpen || view_ == kViewChosenOver ||
+                        gear_ == kReverseGear || gear_pending_;
+    if (cp_focused_ || menu_focused_ || !park_dismissed_ || !covers) {
+        away_polls_ = 0;
+    } else if (++away_polls_ >= kParkAwayPolls) {
+        sensorsTakeBack("iDrive is not on our page");
+    }
+    if (view_ == kViewClosing && !cp_focused_ && ++closing_polls_ >= kParkSettlePolls) {
+        view_ = kViewNone;  // it closed to some other page
+    }
+    if ((cp_focused_ || menu_focused_) && gear_ != kReverseGear &&
+        page_back_polls_ < kParkSettlePolls) {
+        if (++page_back_polls_ == kParkSettlePolls) {
+            view_ = kViewNone;  // it would have taken the focus: a 692 after that was late
+        }
+        leaveParkAssistWhenBack();
     }
     if ((in_call_ && call_step_ != kCallOwnPopup) || cameraWins()) {
         dropOwnPopup();
@@ -887,6 +1009,13 @@ void HoldMachine::poll(const ServiceState& service, long now, int64_t now_ms) {
     }
     if (overlay) {
         hold_shown_at_ = 0;
+    }
+    if (hide_sent_ && blank && cp_focused_ && !overlay && !holding_ && !in_call_ && !cameraWins() &&
+        service.is("connected")) {
+        // carPlayVisible() asks for this itself, but not while the camera or the sensors have the screen.
+        say("hold: iDrive is on the CarPlay screen again: asking the service to come to the front");
+        requestShow();
+        return;
     }
     // iDrive can bring our blank state back from its history when there is no CarPlay to show.
     const bool empty = !overlay && !holding_ && blank && !in_call_ && !cameraWins() &&

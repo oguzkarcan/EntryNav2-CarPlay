@@ -222,6 +222,13 @@ bool g_no_navigation = false;  // by the coding: carplayd turns the cluster's co
 CarHeading g_car_heading;
 unsigned g_heading_lines = 0U;
 int g_last_pdc = kPdcUnknown;
+volatile int g_noted_gear = kGearUnknown;
+// For noteSensors(): iDrive's callbacks can run beside the status poll, and must not wait. One word, so
+// that it is never half written: the state's place in kNotedStates, and the two bits.
+const unsigned kNotedOnScreen = 0x100U;
+const unsigned kNotedKeepLogs = 0x200U;
+volatile unsigned g_noted_service = 0U;
+volatile unsigned g_sensor_lines = 0U;
 int g_last_screen = -1000;
 const int kMediaScreen = 20;     // visibleContext of Media/Radio
 bool g_from_media = false;  // the Media/Radio screen was the last one before our menu
@@ -427,6 +434,9 @@ void resetSessionRuntimeState() {
     g_car_heading = CarHeading();
     g_heading_lines = 0U;
     g_last_pdc = kPdcUnknown;
+    g_noted_gear = kGearUnknown;
+    g_sensor_lines = 0U;
+    g_noted_service = 0U;
     g_media_retry_posted = false;
     g_last_screen = -1000;
     g_from_media = false;
@@ -2294,6 +2304,9 @@ bool onKeepLogsToggle(void*, const BmwParcelStorage&) {
         const std::string path = std::string(g_data_dir) + "/keep_logs";
         if (pathExists(path)) {
             removeFile(path);
+            if (!pathExists(path)) {
+                __sync_fetch_and_and(&g_noted_service, ~kNotedKeepLogs);
+            }
         } else {
             const uint8_t one[2] = {'1', '\n'};
             writeFileAtomic(path, one, sizeof(one));
@@ -2466,6 +2479,13 @@ void menuReturnRun(void*) {
     }
 }
 
+/// One of our pages has the focus, so iDrive's sensor view is closed. The next message about it is a
+/// new one, also when iDrive sent no screen number for our page in between.
+void forgetSensorView() {
+    // Not over a number that another callback writes at this moment.
+    __sync_bool_compare_and_swap(&g_last_screen, kSensorViewScreen, -1000);
+}
+
 bool onMenuFocus(void*, const BmwParcelStorage& p) {
     try {
         const bool focused = parcelBool(p);
@@ -2481,6 +2501,9 @@ bool onMenuFocus(void*, const BmwParcelStorage& p) {
             g_menu_covered = menuCoveredByCar();
         }
 #endif
+        if (focused) {
+            forgetSensorView();
+        }
         g_hold.menuFocus(rhmi::kMenuState, focused, monoSeconds(),
                          static_cast<long>(monotonicMillis()));
         if (focused) {
@@ -2501,6 +2524,9 @@ bool onHelpFocus(void*, const BmwParcelStorage& p) {
 #if CARPLAY_START_ON_OPEN
         notePageFocus(focused);
 #endif
+        if (focused) {
+            forgetSensorView();
+        }
         g_hold.menuFocus(rhmi::kHelpState, focused, monoSeconds(),
                          static_cast<long>(monotonicMillis()));
         return true;
@@ -3212,11 +3238,69 @@ DriveModePopupSetting readDriveModePopup() {
 
 // ---- CDS Property Handlers ----
 
+static const char* const kNotedStates[] = {"stopped",   "idle",         "connecting",
+                                           "connected", "trust_iphone", "usb_error", "other"};
+
+/// The status poll leaves behind what noteSensors() may need.
+void rememberForNotes(const ServiceState& d) {
+    const std::string keep_logs = std::string(g_data_dir) + "/keep_logs";
+    const unsigned other = sizeof(kNotedStates) / sizeof(kNotedStates[0]) - 1U;
+    unsigned word = 0U;
+    if (d.pid > 0) {
+        word = 1U;
+        while (word < other && !d.is(kNotedStates[word])) {
+            ++word;
+        }
+    }
+    word |= d.onScreen() ? kNotedOnScreen : 0U;
+    word |= pathExists(keep_logs) ? kNotedKeepLogs : 0U;
+    __sync_synchronize();
+    g_noted_service = word;
+    __sync_synchronize();
+    if ((word & kNotedKeepLogs) != 0U && !pathExists(keep_logs)) {
+        // Switched off in the menu in this very moment: do not undo that.
+        __sync_fetch_and_and(&g_noted_service, ~kNotedKeepLogs);
+    }
+}
+
+/// Issue #79: do the sensors stay off while CarPlay is connected, or are they on without their view?
+/// One line per change of the sensors or of P / R / N / D (5 and up are the forward gears), with the
+/// clock, so that it can be matched with the time the driver wrote down. Screen -1000: no number yet, or
+/// none since CarPlay's page got the focus, or since our menu or Help got it after the sensor view (692).
+/// Only with "Keep logs" on: app.log outlives the trip and is attached to public reports. Runs in
+/// iDrive's callbacks, so the service's state is the latest poll's: reading it can wait. Two callbacks
+/// at once can at worst swap or repeat a line.
+void noteSensors(bool sensors_changed) {
+    static const unsigned kMaxLines = 200U;
+    const int gear = g_last_gear > 5 ? 5 : g_last_gear;
+    if (__sync_lock_test_and_set(&g_noted_gear, gear) == gear && !sensors_changed) {
+        return;
+    }
+    const unsigned service = g_noted_service;
+    if ((service & kNotedKeepLogs) == 0U || g_sensor_lines >= kMaxLines) {
+        return;
+    }
+    const unsigned line = __sync_add_and_fetch(&g_sensor_lines, 1U);
+    if (line > kMaxLines) {
+        return;
+    }
+    // By hand: glibc's calendar functions take a lock for the time zone.
+    const int second = static_cast<int>(time(NULL) % 86400);
+    appLog("sensors: park assist %d, gear %d, screen %d, CarPlay %s, on screen %d, "
+           "%02d:%02d:%02d UTC%s", g_last_pdc,
+           g_last_gear, g_last_screen, kNotedStates[service & 7U],
+           (service & kNotedOnScreen) != 0U ? 1 : 0, second / 3600, second / 60 % 60, second % 60,
+           line == kMaxLines ? " (further changes are not logged)" : "");
+}
+
 bool onGearChanged(void*, const BmwBasicStringU16& value) {
     try {
         char text[160];
         narrowU16(value, text, sizeof(text));
         const int gear = cdsGearValue(text, -1);
+        if (gear < 0) {
+            return true;  // unreadable: that does not end reverse
+        }
         if (gear != g_last_gear) {
             g_last_gear = gear;
             if (g_hold.gearChanged(gear, monoSeconds())) {
@@ -3227,6 +3311,7 @@ bool onGearChanged(void*, const BmwBasicStringU16& value) {
             if (g_hold.pictureKeptAside()) {
                 g_voice_carplay_on_top = false;
             }
+            noteSensors(false);
         }
         return true;
     } catch (...) {
@@ -3240,6 +3325,9 @@ bool onPdcChanged(void*, const BmwBasicStringU16& value) {
         char text[160];
         narrowU16(value, text, sizeof(text));
         const int pdc = cdsIntField(text, "PDCStatus", -1);
+        if (pdc < 0) {
+            return true;  // unreadable: that does not switch the sensors off
+        }
         if (pdc != g_last_pdc) {
             appLog("CDS sensors.PDCStatus = '%s' -> park assist %d", text, pdc);
             g_last_pdc = pdc;
@@ -3247,6 +3335,7 @@ bool onPdcChanged(void*, const BmwBasicStringU16& value) {
             if (g_hold.pictureKeptAside()) {
                 g_voice_carplay_on_top = false;
             }
+            noteSensors(true);
         }
         return true;
     } catch (...) {
@@ -3539,6 +3628,7 @@ void statusRun(void*) {
         stepAutostartRelaunch(now_sec, up_sec);
 
         const ServiceState d = readCurrentServiceState();
+        rememberForNotes(d);
         pollCopyLogsHelper(up_sec);
         pollUpdateHelper(up_sec, d);
         stepSettingsRestart(d);

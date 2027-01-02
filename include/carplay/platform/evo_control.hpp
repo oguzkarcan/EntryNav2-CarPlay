@@ -54,7 +54,10 @@ struct ServiceState {
     int overlay;
     bool picture;  // CarPlay's picture is really on top; with overlay 1 it can step aside for a moment
 
-    ServiceState() : pid(0), overlay(0), picture(false) { strcpy(state, "idle"); }
+    ServiceState() : pid(0), overlay(0), picture(false) {
+        memset(state, 0, sizeof(state));
+        strcpy(state, "idle");
+    }
     ServiceState(const char* name, int process_id, int on_screen)
         : pid(process_id), overlay(on_screen), picture(on_screen == 1) {
         strncpy(state, name ? name : "idle", sizeof(state) - 1);
