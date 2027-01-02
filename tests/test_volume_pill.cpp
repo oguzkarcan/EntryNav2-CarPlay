@@ -146,6 +146,30 @@ TEST_CASE(volumeStateCallVolumeAndClockWrap) {
     CHECK(!st.level(lvl(10U, 0U, 100U), 0x00002100U).show);
 }
 
+// While Siri or a route prompt speaks, the knob turns the voice's own volume (min > 0), also outside a call.
+TEST_CASE(volumeStateVoiceVolumeTurnedByTheKnob) {
+    plat::VolumeState st;
+    CHECK(st.level(lvl(12U, 0U, 40U), 100U).show);
+
+    // The car's own reports, and the mute button, show nothing.
+    CHECK(!st.level(lvl(50U, 25U, 100U), 5000U).show);
+    CHECK(!st.level(lvl(60U, 25U, 100U), 6000U).show);
+    st.audioButton(7000U);
+    CHECK(!st.level(lvl(61U, 25U, 100U), 7100U).show);
+    st.audioButton(7200U);
+
+    st.volumeKey(20000U);
+    plat::VolumeState::Shown s = st.level(lvl(64U, 25U, 100U), 20080U);
+    CHECK(s.show);
+    CHECK_EQ(64U, s.level.value);
+    CHECK_EQ(25U, s.level.min);
+    CHECK(!st.level(lvl(64U, 25U, 100U), 20100U).show);  // sent twice
+    CHECK(!st.level(lvl(70U, 25U, 100U), 22000U).show);  // long after the knob
+
+    // The music's volume is still the one known.
+    CHECK(!st.level(lvl(12U, 0U, 40U), 23000U).show);
+}
+
 TEST_CASE(volumePillRenderInvariantsAndMonotonicity) {
     const size_t n = static_cast<size_t>(plat::pill::kWidth) *
                      static_cast<size_t>(plat::pill::kHeight);

@@ -9,7 +9,8 @@
 //       - min == 0 : main entertainment / Bluetooth volume controlled by the knob.
 //       - min >  0 : interrupt/secondary source (ignored outside a call; call volume
 //                    during an active HFP call, with its initial unsolicited status
-//                    suppressed so starting a call never flashes a spurious pill).
+//                    suppressed so starting a call never flashes a spurious pill). Outside a call it is the
+//                    voice's volume (Siri, route prompts), shown only as a volume step changes it.
 //   * Unchanged duplicate status frames are suppressed unless within kKeyWindowMs
 //     (1000 ms) of a volume step or audio-knob press (so hitting min/max still shows).
 //   * Pressing the center-console audio knob (0x15.0C fkt 0xC04, value 1) toggles
@@ -44,12 +45,14 @@ public:
           muted_(false),
           in_call_(false),
           call_known_(false),
-          key_at_(0U) {}
+          voice_value_(0U),
+          key_at_(0U),
+          step_at_(0U) {}
 
     /// Processes a decoded AudioMaster 0x20.00 fkt 0xC08 front-display volume record.
     Shown level(const VolumeLevel& reported, uint32_t now_ms) {
         if (reported.min != 0U) {
-            return in_call_ ? callLevel(reported, now_ms) : none();
+            return in_call_ ? callLevel(reported, now_ms) : voiceLevel(reported, now_ms);
         }
         const bool changed = !known_ || reported.value != level_.value ||
                              reported.max != level_.max;
@@ -65,6 +68,7 @@ public:
     void volumeKey(uint32_t now_ms) {
         muted_ = false;
         key_at_ = nz(now_ms);
+        step_at_ = key_at_;
     }
 
     /// Processes an audio-knob press (0x15.0C fkt 0xC04 == 1): toggles mute.
@@ -103,6 +107,18 @@ private:
         return s;
     }
 
+    Shown voiceLevel(const VolumeLevel& reported, uint32_t now_ms) {
+        const bool changed = reported.value != voice_value_;
+        voice_value_ = reported.value;
+        if (!changed || step_at_ == 0U || static_cast<uint32_t>(now_ms - step_at_) > kKeyWindowMs) {
+            return none();
+        }
+        Shown s;
+        s.show = true;
+        s.level = reported;
+        return s;
+    }
+
     static uint32_t nz(uint32_t t) { return t != 0U ? t : 1U; }
 
     bool recentKey(uint32_t now_ms) const {
@@ -129,7 +145,9 @@ private:
     bool muted_;
     bool in_call_;
     bool call_known_;
-    uint32_t key_at_;
+    unsigned voice_value_;
+    uint32_t key_at_;   // last volume step or knob press
+    uint32_t step_at_;  // last volume step
 };
 
 }  // namespace platform
