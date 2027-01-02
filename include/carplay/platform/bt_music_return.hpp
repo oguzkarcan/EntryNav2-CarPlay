@@ -1,8 +1,8 @@
 #ifndef CARPLAY_PLATFORM_BT_MUSIC_RETURN_HPP
 #define CARPLAY_PLATFORM_BT_MUSIC_RETURN_HPP
 
-// The iPhone's music comes back after the driver has walked away and returned (`bt_music_return=1`,
-// only useful with audio_output=bluetooth).
+// The iPhone's music comes back after the driver has walked away and returned (wireless
+// CarPlay with Bluetooth sound; no setting).
 //
 // iDrive stops its Bluetooth player when the phone goes out of range. Without CarPlay it starts it
 // again by itself; with CarPlay running it does not, and the song plays without sound. Selecting the

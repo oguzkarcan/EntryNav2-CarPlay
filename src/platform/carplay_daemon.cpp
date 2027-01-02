@@ -276,7 +276,7 @@ CarPlayDaemon::~CarPlayDaemon() {
 }
 
 bool btMusicReturnWanted(const CarPlayDaemonConfig& config) {
-    return config.connectivity_config.alps_config.music_return && config.audio_over_bluetooth;
+    return config.audio_over_bluetooth;
 }
 
 bool CarPlayDaemon::start() {
@@ -705,10 +705,7 @@ bool CarPlayDaemon::startMfiAndConnectivity() {
     if (config_.enable_wired) {
         conn_cfg.enable_wired = true;
     }
-    if (conn_cfg.alps_config.music_return && !btMusicReturnWanted(config_)) {
-        CARPLAY_LOG_INFO("audio", "bt_music_return=1 does nothing with \"Car speakers\"");
-        conn_cfg.alps_config.music_return = false;
-    }
+    conn_cfg.alps_config.music_return = btMusicReturnWanted(config_);
     connectivity_.setListener(this);
     if (!connectivity_.start(*server_, airplay_config_, identity_, conn_cfg)) {
         CARPLAY_LOG_ERROR("daemon", "CarPlayDaemon: CarPlayConnectivity failed to start");

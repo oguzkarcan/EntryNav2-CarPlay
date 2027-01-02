@@ -306,7 +306,7 @@ struct AlpsSppManagerConfig {
     unsigned dial_max_attempts;
     uint32_t dial_again_delay_ms;  // after a session, or when the car or our own slot is busy
     unsigned dial_max_busy;        // "busy" answers that are not counted as attempts
-    /// `bt_music_return`: see bt_music_return.hpp. Default off.
+    /// See bt_music_return.hpp. The daemon sets it from btMusicReturnWanted().
     bool music_return;
     /// `bt_dial_takeover`: the iPhone seems to give its iAP2 link to BMW Apps (slot 0) first, so drop
     /// that link just before each call. Slot 0 is never touched otherwise. Default as above.

@@ -237,8 +237,8 @@ struct CarPlayDaemonConfig {
           ddp_handoff_config() {}
 };
 
-/// `bt_music_return` asks the car for the phone's Bluetooth music. With the car's own speakers
-/// (menu "Car speakers") that is the wrong source, whatever the setting says.
+/// Bring the phone's Bluetooth music back by itself (bt_music_return.hpp): always, except with the car's
+/// own speakers (menu "Car speakers"), where that is the wrong source. Only wireless CarPlay uses it.
 bool btMusicReturnWanted(const CarPlayDaemonConfig& config);
 
 /// The iPhone's "modesChanged": true while it has an answered call. F20 log of 2026-12-22: it owns
