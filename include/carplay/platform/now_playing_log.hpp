@@ -33,6 +33,9 @@ public:
         undecodable_said_ = false;
     }
 
+    /// The iPhone says that it plays (0 stopped, 1 playing, 2 paused). False until it has said so.
+    bool playing() const { return status_ == 1; }
+
     /// Feeds one iAP2 NowPlayingUpdate (0x5001). True when `line_out` holds a line to log.
     bool feed(const iap2::Frame& frame, std::string& line_out) {
         // iAP2 NowPlayingUpdate: group 0 = media item (1 title, 4 duration in ms),

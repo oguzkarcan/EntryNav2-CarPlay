@@ -402,6 +402,12 @@ BtBackendKind CarPlayConnectivity::activeBtBackend() const {
     return bt_transport_ != NULL ? bt_transport_->backendKind() : kBtBackendNone;
 }
 
+void CarPlayConnectivity::setPhonePlaying(bool playing) {
+    if (bt_transport_ != NULL) {
+        bt_transport_->setPhonePlaying(playing);
+    }
+}
+
 iap2::AuthProvider& CarPlayConnectivity::effectiveAuthProvider() {
     return iap2_auth_ != NULL ? *iap2_auth_ : default_auth_;
 }

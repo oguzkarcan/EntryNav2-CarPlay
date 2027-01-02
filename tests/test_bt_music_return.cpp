@@ -32,6 +32,7 @@ TEST_CASE(musicIsAskedForOnlyAfterThePhoneLeftWithIt) {
     enum Case { kWalkAway, kLinkFirst, kRadioChosen, kNoLinkLoss, kRadioBefore, kGong, kCarDoesIt, kCases };
     for (int c = 0; c < kCases; ++c) {
         plat::BtMusicKeeper k;
+        k.onPhonePlaying(true, 1000000);
         int asked = 0;
         int64_t first = 0;
         for (int64_t s = 0; s < 120; ++s) {
@@ -59,6 +60,7 @@ TEST_CASE(musicIsAskedForOnlyAfterThePhoneLeftWithIt) {
 TEST_CASE(musicIsAskedForAgainOnTheNextWalk) {
     plat::BtMusicKeeper k;
     int64_t ms = 1000000;
+    k.onPhonePlaying(true, ms);
     for (int walk = 0; walk < 3; ++walk) {
         k.onTable(table(0xC7U), ms += 1000);
         k.onLink(false, ms += 1000);
@@ -80,6 +82,7 @@ TEST_CASE(musicIsAskedForOnceWhenCarPlayOpensWithoutASource) {
     enum Case { kNoSource, kRadio, kMusicThere, kNoCarPlay, kVoiceFirst, kVoiceLong, kPhoneGone, kNoTable, kCases };
     for (int c = 0; c < kCases; ++c) {
         plat::BtMusicKeeper k;
+        k.onPhonePlaying(true, 1000000);
         int asked = 0;
         int64_t at = -1;
         for (int64_t s = 0; s < 120; ++s) {
@@ -111,6 +114,7 @@ TEST_CASE(musicAtTheOpeningWaitsForThePhonesMusicLink) {
     enum Case { kLate, kNever, kVeryLate, kRadioMeanwhile, kCases };
     for (int c = 0; c < kCases; ++c) {
         plat::BtMusicKeeper k;
+        k.onPhonePlaying(true, 1000000);
         std::vector<int64_t> at;
         for (int64_t s = 0; s < 300; ++s) {
             const int64_t ms = 1000000 + s * 1000;
@@ -123,8 +127,9 @@ TEST_CASE(musicAtTheOpeningWaitsForThePhonesMusicLink) {
                 k.onOpenAnswer(true, ms);
             }
         }
-        REQUIRE(at.size() == (c == kLate ? 1U : 0U));
+        REQUIRE(at.size() == (c == kLate || c == kVeryLate ? 1U : 0U));
         if (c == kLate) CHECK_EQ(static_cast<int64_t>(25), at[0]);
+        if (c == kVeryLate) CHECK_EQ(static_cast<int64_t>(203), at[0]);
     }
 }
 
@@ -132,6 +137,7 @@ TEST_CASE(musicAtTheOpeningIsAskedForAgainAfterARefusal) {
     // Refused `c` times, each answer 2 s after the request.
     for (unsigned c = 0; c <= 3U; ++c) {
         plat::BtMusicKeeper k;
+        k.onPhonePlaying(true, 990000);
         unsigned asked = 0U;
         int64_t last = -1;
         for (int64_t s = 0; s < 120; ++s) {
@@ -150,12 +156,53 @@ TEST_CASE(musicAtTheOpeningIsAskedForAgainAfterARefusal) {
     }
     // A source the driver chose after the refusal is left alone.
     plat::BtMusicKeeper k;
+    k.onPhonePlaying(true, 990000);
     k.onCarPlay(1000000);
     k.onTable(table(0U), 1000000);
     REQUIRE(k.takeOpenRequest(1008000));
     k.onOpenAnswer(false, 1009000);
     k.onTable(table(0x01U), 1010000);
     CHECK(!k.takeOpenRequest(1015000));
+}
+
+// The iPhone says whether it plays (iAP2 NowPlayingUpdate). A paused phone is left alone; Play in a silent
+// car asks, however long CarPlay has been open.
+TEST_CASE(musicIsAskedForOnlyWhileThePhonePlays) {
+    enum Case { kPaused, kPlayLater, kWalkPaused, kWalkPlayLater, kSwitchedOff, kSwitchedOffPlayAgain,
+                kShortGap, kRadioThenOff, kCases };
+    for (int c = 0; c < kCases; ++c) {
+        plat::BtMusicKeeper k;
+        std::vector<int64_t> at;
+        const bool walk = c == kWalkPaused || c == kWalkPlayLater;
+        const bool off = c == kSwitchedOff || c == kSwitchedOffPlayAgain || c == kShortGap;
+        for (int64_t s = 0; s < 400; ++s) {
+            const int64_t ms = 1000000 + s * 1000;
+            if (s == 1) k.onCarPlay(ms);
+            bool plays = true;
+            if (c == kPaused) plays = false;
+            if (c == kPlayLater) plays = s >= 300;
+            if (c == kWalkPaused) plays = s < 50;
+            if (c == kWalkPlayLater) plays = s < 50 || s >= 300;
+            if (c == kSwitchedOffPlayAgain) plays = s < 200 || s >= 300;
+            if (c == kShortGap) plays = s != 200;  // between two songs
+            k.onPhonePlaying(plays, ms);
+            if (walk && s == 50) k.onLink(false, ms);
+            if (walk && s == 110) k.onLink(true, ms);
+            uint16_t extra = 0U;
+            if (walk || off) extra = s < 50 ? 0xC7U : 0U;  // `off`: the driver switched the sound off
+            if (c == kRadioThenOff) extra = s < 100 ? 0x01U : 0U;
+            if (!at.empty()) extra = 0xC7U;
+            k.onTable(table(extra), ms);
+            const bool open = k.takeOpenRequest(ms);
+            if (k.takeRequest(ms) || open) {
+                at.push_back(s);
+                k.onOpenAnswer(true, ms);
+            }
+        }
+        const bool wanted = c == kPlayLater || c == kWalkPlayLater || c == kSwitchedOffPlayAgain;
+        CHECK_EQ(wanted ? 1U : 0U, static_cast<unsigned>(at.size()));
+        if (wanted && !at.empty()) CHECK_EQ(static_cast<int64_t>(302), at[0]);
+    }
 }
 
 #ifdef __linux__
@@ -237,6 +284,7 @@ TEST_CASE(musicHelperAsksTheCarForThePhonesRoute) {
     pthread_mutex_unlock(&car.mu);
     ::usleep(1500000);
     REQUIRE(::send(sv[0], "U", 1, 0) == 1);
+    REQUIRE(::send(sv[0], "P", 1, 0) == 1);
     bool music = false;
     for (int i = 0; i < 140 && !music; ++i) {
         ::usleep(100000);
@@ -267,6 +315,7 @@ TEST_CASE(musicHelperAsksWhenCarPlayOpensWithoutASource) {
     pthread_t t;
     REQUIRE(pthread_create(&t, NULL, &helperThread, NULL) == 0);
     REQUIRE(::send(sv[0], "C", 1, 0) == 1);
+    REQUIRE(::send(sv[0], "P", 1, 0) == 1);
     bool music = false;
     for (int i = 0; i < 140 && !music; ++i) {
         ::usleep(100000);

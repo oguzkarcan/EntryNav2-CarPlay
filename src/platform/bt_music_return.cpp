@@ -31,11 +31,13 @@ const unsigned BtMusicKeeper::kTries;
 const int64_t BtMusicKeeper::kOpenSettleMs;
 const int64_t BtMusicKeeper::kOpenQuietMs;
 const int64_t BtMusicKeeper::kOpenLinkMs;
-const int64_t BtMusicKeeper::kOpenGiveUpMs;
-const int64_t BtMusicKeeper::kOpenLinkWaitMs;
+const int64_t BtMusicKeeper::kOtherLongMs;
+const int64_t BtMusicKeeper::kPlayMs;
+const int64_t BtMusicKeeper::kPauseMs;
 
 BtMusicKeeper::BtMusicKeeper()
-    : link_up_(true), link_since_ms_(0), playing_(false), others_(), lost_(false), lost_ms_(0),
+    : link_up_(true), link_since_ms_(0), playing_(false), others_(), phone_playing_(false),
+      phone_since_ms_(-kPauseMs), source_since_ms_(-1), lost_(false), lost_ms_(0),
       link_lost_(false), other_since_ms_(-1), tries_(0U), next_ms_(0),
       open_since_ms_(-1), quiet_since_ms_(-1), open_done_(false), open_tries_(0U),
       open_next_ms_(0) {}
@@ -57,11 +59,36 @@ void BtMusicKeeper::onCarPlay(int64_t now_ms) {
     }
 }
 
+void BtMusicKeeper::onPhonePlaying(bool playing, int64_t now_ms) {
+    if (playing == phone_playing_) {
+        return;
+    }
+    if (playing && now_ms - phone_since_ms_ >= kPauseMs) {
+        // Play was pressed: whoever does that wants to hear it.
+        open_done_ = false;
+        open_tries_ = tries_ = 0U;
+    }
+    phone_playing_ = playing;
+    phone_since_ms_ = now_ms;
+}
+
+bool BtMusicKeeper::phonePlays(int64_t now_ms) const {
+    return phone_playing_ && now_ms - phone_since_ms_ >= kPlayMs;
+}
+
 void BtMusicKeeper::onTable(const std::vector<uint16_t>& table, int64_t now_ms) {
     // 0x84 and 0x85 are always there. An empty table is no answer to go by.
     bool quiet = !table.empty();
     for (size_t i = 0; i < table.size(); ++i) {
         quiet = quiet && (table[i] == 0x84U || table[i] == 0x85U);
+    }
+    if (quiet || table.empty()) {
+        source_since_ms_ = -1;
+    } else if (source_since_ms_ < 0) {
+        source_since_ms_ = now_ms;
+    } else if (open_since_ms_ >= 0 &&
+               now_ms - std::max(open_since_ms_, source_since_ms_) >= kOtherLongMs) {
+        open_done_ = true;
     }
     if (!quiet) {
         quiet_since_ms_ = -1;
@@ -71,7 +98,7 @@ void BtMusicKeeper::onTable(const std::vector<uint16_t>& table, int64_t now_ms) 
     if (hasConnection(table, kAudioRouteBtMusic)) {
         playing_ = true;
         lost_ = link_lost_ = false;
-        open_done_ = true;  // from here on it is about losing it
+        open_done_ = true;  // from here on it is about losing it, or about Play
         others_ = table;
         return;
     }
@@ -101,7 +128,7 @@ void BtMusicKeeper::onTable(const std::vector<uint16_t>& table, int64_t now_ms) 
 }
 
 bool BtMusicKeeper::takeRequest(int64_t now_ms) {
-    if (!lost_ || !link_lost_ || !link_up_ || other_since_ms_ >= 0 || tries_ >= kTries ||
+    if (!phonePlays(now_ms) || !lost_ || !link_lost_ || !link_up_ || other_since_ms_ >= 0 || tries_ >= kTries ||
         now_ms - link_since_ms_ < kSettleMs || now_ms < next_ms_) {
         return false;
     }
@@ -114,12 +141,7 @@ bool BtMusicKeeper::takeOpenRequest(int64_t now_ms) {
     if (open_done_ || open_since_ms_ < 0) {
         return false;
     }
-    const int64_t since = std::max(open_since_ms_, link_since_ms_);
-    if (now_ms - open_since_ms_ > kOpenLinkWaitMs || (link_up_ && now_ms - since > kOpenGiveUpMs)) {
-        open_done_ = true;
-        return false;
-    }
-    if (!link_up_ || now_ms - open_since_ms_ < kOpenSettleMs || now_ms - link_since_ms_ < kOpenLinkMs ||
+    if (!phonePlays(now_ms) || !link_up_ || now_ms - open_since_ms_ < kOpenSettleMs || now_ms - link_since_ms_ < kOpenLinkMs ||
         quiet_since_ms_ < 0 || now_ms - quiet_since_ms_ < kOpenQuietMs || now_ms < open_next_ms_) {
         return false;
     }
@@ -188,6 +210,8 @@ int btMusicHelperLoop(int fd, const VmostApi* api) {
         int64_t now_ms = monotonicMillis();
         if (n == 1 && m[0] == 'C') {
             keeper.onCarPlay(now_ms);
+        } else if (n == 1 && (m[0] == 'P' || m[0] == 'S')) {
+            keeper.onPhonePlaying(m[0] == 'P', now_ms);
         } else if (n == 1) {
             keeper.onLink(m[0] == 'U', now_ms);
         }
@@ -207,7 +231,7 @@ int btMusicHelperLoop(int fd, const VmostApi* api) {
         }
         const bool at_open = keeper.takeOpenRequest(now_ms);
         if (at_open) {
-            helperLog("CarPlay is open and the car has no source: asking for the phone's music", &log);
+            helperLog("the iPhone plays and the car has no source: asking for the phone's music", &log);
         }
         if (keeper.takeRequest(now_ms) || at_open) {
             const AudioRouteResult answer = session.request(true, kAudioRouteBtMusic, false);
@@ -229,7 +253,8 @@ int btMusicHelperMain(const char* fd_text) {
     return btMusicHelperLoop(static_cast<int>(fd));
 }
 
-BtMusicReturn::BtMusicReturn() : fd_(-1), pid_(-1), told_(-1), told_carplay_(false) {}
+BtMusicReturn::BtMusicReturn() : fd_(-1), pid_(-1), told_(-1), told_carplay_(false),
+                                 told_playing_(false) {}
 
 BtMusicReturn::~BtMusicReturn() {
     stop();
@@ -275,10 +300,11 @@ bool BtMusicReturn::start() {
     pid_ = child;
     told_ = -1;
     told_carplay_ = false;
+    told_playing_ = false;
     return true;
 }
 
-void BtMusicReturn::tick(int link, bool carplay) {
+void BtMusicReturn::tick(int link, bool carplay, bool playing) {
     if (fd_ < 0) {
         return;
     }
@@ -305,6 +331,12 @@ void BtMusicReturn::tick(int link, bool carplay) {
         const char m = 'C';
         told_carplay_ = ::send(fd_, &m, 1U, MSG_NOSIGNAL | MSG_DONTWAIT) == 1;
     }
+    if (playing != told_playing_) {
+        const char m = playing ? 'P' : 'S';
+        if (::send(fd_, &m, 1U, MSG_NOSIGNAL | MSG_DONTWAIT) == 1) {
+            told_playing_ = playing;
+        }
+    }
 }
 
 void BtMusicReturn::stop() {
@@ -330,10 +362,10 @@ void BtMusicReturn::stop() {
 
 int btMusicHelperLoop(int, const VmostApi*, const char*) { return 1; }
 int btMusicHelperMain(const char*) { return 1; }
-BtMusicReturn::BtMusicReturn() : fd_(-1), pid_(-1), told_(-1), told_carplay_(false) {}
+BtMusicReturn::BtMusicReturn() : fd_(-1), pid_(-1), told_(-1), told_carplay_(false), told_playing_(false) {}
 BtMusicReturn::~BtMusicReturn() {}
 bool BtMusicReturn::start() { return false; }
-void BtMusicReturn::tick(int, bool) {}
+void BtMusicReturn::tick(int, bool, bool) {}
 void BtMusicReturn::stop() {}
 
 #endif

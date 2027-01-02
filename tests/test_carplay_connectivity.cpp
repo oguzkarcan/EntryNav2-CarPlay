@@ -87,9 +87,11 @@ public:
           disconnect_calls(0),
           calls_paused(false),
           fresh_calls(0),
-          return_calls(0) {}
+          return_calls(0),
+          phone_playing(false) {}
 
     virtual void callWhenPhoneReturns() { ++return_calls; }
+    virtual void setPhonePlaying(bool playing) { phone_playing = playing; }
 
     virtual void setCallsPaused(bool paused, bool fresh) {
         calls_paused = paused;
@@ -153,6 +155,7 @@ public:
     bool calls_paused;
     int fresh_calls;
     int return_calls;
+    bool phone_playing;
     Bytes tx;
 };
 
@@ -2033,6 +2036,8 @@ static void phoneBluetoothBackDuringSession(bool dial) {
     conn.onAirPlaySessionStarted();
     CHECK_EQ(plat::kConnActiveSession, conn.state());
     CHECK_EQ(0, mock_bt.return_calls);
+    conn.setPhonePlaying(true);
+    CHECK(mock_bt.phone_playing);
 
     mock_bt.disconnect("out of range");
     CHECK_EQ(plat::kConnActiveSession, conn.state());

@@ -379,6 +379,9 @@ public:
     /// Calls go on, but only after the phone has left the car's Bluetooth and come back.
     void callWhenPhoneReturns();
 
+    /// The iPhone says whether it plays; for bt_music_return.hpp.
+    void setPhonePlaying(bool playing) { phone_playing_ = playing; }
+
     /// Read-only probe of ALPS BMW Apps slot 0 (`kAlpsBmwAppsSlot`) using the open snapshot reader.
     bool readBmwAppsSlot(AppsSlot& out);
 
@@ -452,6 +455,7 @@ private:
     unsigned dial_attempts_;
     bool dial_paused_;
     BtMusicReturn music_return_;
+    bool phone_playing_;
     int64_t dial_next_ns_;
     enum TakeoverPhase { kTakeoverIdle, kTakeoverDropping, kTakeoverRedial, kTakeoverCalling };
     unsigned dial_busy_;

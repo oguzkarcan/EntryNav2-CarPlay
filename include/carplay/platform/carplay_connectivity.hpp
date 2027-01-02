@@ -261,6 +261,8 @@ public:
     bool wiredTransportReady() const { return wired_transport_ready_; }
 
     BtBackendKind activeBtBackend() const;
+    /// The iPhone says whether it plays; passed on to the Bluetooth part.
+    void setPhonePlaying(bool playing);
     WifiApBackend activeWifiApBackend() const { return wifi_ap_.activeBackend(); }
     bool hasAlpsCompatReport() const { return has_compat_report_; }
     const AlpsCompatReport& lastAlpsCompatReport() const { return last_compat_report_; }

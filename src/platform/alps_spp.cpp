@@ -1695,6 +1695,7 @@ AlpsSppManager::AlpsSppManager(Reactor& reactor,
       dial_generation_(0U),
       dial_attempts_(0U),
       dial_paused_(false),
+      phone_playing_(false),
       dial_next_ns_(0),
       dial_busy_(0U),
       adopt_checks_(0U),
@@ -2375,7 +2376,7 @@ void AlpsSppManager::handleAdvertTimer(uint32_t timer_id) {
         return;
     }
     if (timer_id == advert_timer_id_ && started_ && config_.music_return) {
-        music_return_.tick(link_->musicLink(), link_->isLinkUp());
+        music_return_.tick(link_->musicLink(), link_->isLinkUp(), phone_playing_);
     }
     if (timer_id != advert_timer_id_ || !started_ || !borrowed_ || link_->isLinkUp()) {
         return;

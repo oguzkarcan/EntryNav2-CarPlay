@@ -1387,7 +1387,9 @@ static carplay::iap2::Frame nowPlayingFrame(const char* title, int status, long 
 TEST_CASE(nowPlayingLogShowsTrackChangesAndRestarts) {
     carplay::platform::NowPlayingLog log;
     std::string line;
+    CHECK(!log.playing());
     CHECK(log.feed(nowPlayingFrame("First song", 1, 0), line));
+    CHECK(log.playing());
     CHECK(line.find("track ") != std::string::npos);
     CHECK(line.find("First song") == std::string::npos);  // titles stay out of a log people post
     const std::string first = line;
@@ -1399,7 +1401,9 @@ TEST_CASE(nowPlayingLogShowsTrackChangesAndRestarts) {
     // Pause and play are.
     CHECK(log.feed(nowPlayingFrame(NULL, 2, 61000), line));
     CHECK(line.find("status 2") != std::string::npos);
+    CHECK(!log.playing());
     CHECK(log.feed(nowPlayingFrame(NULL, 1, 61000), line));
+    CHECK(log.playing());
 
     // "Next" that starts the same song again: same track, clock back at the start. At a real
     // skip the iPhone also sends the clock first and the new title a moment later (car log of

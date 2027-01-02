@@ -1352,7 +1352,12 @@ void CarPlayDaemon::onTimer(uint32_t /*timer_id*/) {
         }
     } else {
         session_active_since_ms_ = -1;
-        now_playing_log_.reset();
+        // The iPhone says what it plays some seconds before the session is active, and then only what
+        // changes: forget it between two sessions, not while one starts.
+        if (st == static_cast<int>(kConnWaiting) || st == static_cast<int>(kConnStopped)) {
+            now_playing_log_.reset();
+            connectivity_.setPhonePlaying(false);
+        }
     }
     stepGuidanceAsk(now_ms);
     stepDdp(now_ms);
@@ -2012,6 +2017,7 @@ void CarPlayDaemon::onIap2Frame(const iap2::Frame& frame) {
         if (now_playing_log_.feed(frame, line)) {
             CARPLAY_LOG_INFO("iap2", "%s", line.c_str());
         }
+        connectivity_.setPhonePlaying(now_playing_log_.playing());
     }
     if (!config_.kombi_config.enabled) {
         return;

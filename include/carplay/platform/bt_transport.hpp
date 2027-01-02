@@ -68,6 +68,8 @@ public:
     virtual void setCallsPaused(bool /*paused*/, bool /*fresh_calls*/) {}
     /// The phone's Bluetooth went away in the middle of a session: call it once it is back in the car.
     virtual void callWhenPhoneReturns() {}
+    /// The iPhone says whether it plays; see `AlpsSppManager::setPhonePlaying`.
+    virtual void setPhonePlaying(bool /*playing*/) {}
 
     /// Read-only probe of ALPS BMW Apps slot 0 (`kAlpsBmwAppsSlot`) for WL18xx coex logging.
     virtual bool readBmwAppsSlot(AppsSlot& /*out*/) { return false; }
@@ -115,6 +117,7 @@ public:
         manager_.setCallsPaused(paused, fresh_calls);
     }
     virtual void callWhenPhoneReturns() { manager_.callWhenPhoneReturns(); }
+    virtual void setPhonePlaying(bool playing) { manager_.setPhonePlaying(playing); }
 
     const AlpsSppManager& manager() const { return manager_; }
 
