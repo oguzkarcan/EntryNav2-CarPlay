@@ -237,6 +237,10 @@ struct CarPlayDaemonConfig {
           ddp_handoff_config() {}
 };
 
+/// `bt_music_return` asks the car for the phone's Bluetooth music. With the car's own speakers
+/// (menu "Car speakers") that is the wrong source, whatever the setting says.
+bool btMusicReturnWanted(const CarPlayDaemonConfig& config);
+
 /// The iPhone's "modesChanged": true while it has an answered call. F20 log of 2026-12-22: it owns
 /// the phone call (2) from the first ring, and speech (1) with speechMode 1 only once answered.
 bool callAnswered(const bplist::Value& modes);

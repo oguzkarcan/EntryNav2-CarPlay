@@ -39,6 +39,7 @@ struct DaemonFileConfig {
     bool wired_firewall_ipv4;         // `wired_firewall_ipv4` (default 0): also iptables
     bool wireless_firewall;           // `wireless_firewall` (default 1, alpha.9; only when wireless=1)
     bool wireless_firewall_ipv4;      // `wireless_firewall_ipv4` (default 1, alpha.9)
+    bool bt_music_return;             // `bt_music_return` (default 0): sound again after coming back
     bool bt_dial;                     // `bt_dial` (default 1; wireless only): call the phone for CarPlay
     bool bt_dial_takeover;            // `bt_dial_takeover` (default 1): drop BMW Apps' link first
     std::string wired_firewall_ip6tables;  // `wired_firewall_ip6tables` absolute path override
@@ -108,6 +109,7 @@ struct DaemonFileConfig {
           wired_firewall_ipv4(false),
           wireless_firewall(true),
           wireless_firewall_ipv4(true),
+          bt_music_return(false),
           bt_dial(true),
           bt_dial_takeover(true),
           wired_firewall_ip6tables(),

@@ -208,7 +208,7 @@ TEST_CASE(settingsOfTestVersionsAreIgnored) {
     const std::string path = plat::joinPath(dir, "carplay.conf");
     const std::string text =
         "wired=1\ncluster_title=1\nwifi_backend=usb\nwifi_interface=wlan0\nwifi_channel=36\n"
-        "wifi_country=TR\nwifi_dhcp=1\nbt_music_return=1\nvoice_key_idrive=1\nport=7001\n";
+        "wifi_country=TR\nwifi_dhcp=1\nvoice_key_idrive=1\nport=7001\n";
     REQUIRE(plat::writeFileAtomic(path, reinterpret_cast<const uint8_t*>(text.data()), text.size()));
     plat::DaemonFileConfig cfg;
     std::string err;
@@ -547,6 +547,32 @@ TEST_CASE(parsesLogLevelKey) {
     std::string err;
     CHECK(!plat::loadDaemonConfigFile(conf, fcfg, err));
     CHECK(err.find("log_level") != std::string::npos);
+    removeTempDir(dir);
+}
+
+TEST_CASE(musicReturnIsOffByDefault) {
+    const std::string dir = makeTempDir("safe_mode_music");
+    REQUIRE(!dir.empty());
+    const std::string conf = plat::joinPath(dir, "carplay.conf");
+    const struct { const char* text; bool ok; bool music; } cases[] = {
+        {"wireless=1\n", true, false},
+        {"wireless=1\nbt_music_return=1\n", true, true},
+        {"bt_music_return=x\n", false, false}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        REQUIRE(plat::writeFileAtomic(conf, reinterpret_cast<const uint8_t*>(cases[i].text),
+                                      strlen(cases[i].text)));
+        plat::DaemonFileConfig f;
+        std::string err;
+        CHECK_EQ(cases[i].ok, plat::loadDaemonConfigFile(conf, f, err));
+        if (cases[i].ok) {
+            plat::CarPlayDaemonConfig d;
+            plat::applyDaemonFileConfig(f, d);
+            CHECK_EQ(cases[i].music, d.connectivity_config.alps_config.music_return);
+            CHECK_EQ(cases[i].music, plat::btMusicReturnWanted(d));
+            d.audio_over_bluetooth = false;  // "Car speakers", or audio_output=carplay
+            CHECK(!plat::btMusicReturnWanted(d));
+        }
+    }
     removeTempDir(dir);
 }
 

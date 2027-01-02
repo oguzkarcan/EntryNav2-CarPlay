@@ -91,9 +91,9 @@ bool parsePcmList(const std::string& val, std::vector<std::string>& out) {
 
 /// Settings that only test versions had. An update keeps carplay.conf, so they can still be in it.
 static bool isTestVersionKey(const std::string& key) {
-    static const char* const kKeys[] = {"bt_music_return", "cluster_title", "voice_key_idrive",
-                                        "wifi_backend",    "wifi_channel",  "wifi_country",
-                                        "wifi_dhcp",       "wifi_interface"};
+    static const char* const kKeys[] = {"cluster_title", "voice_key_idrive", "wifi_backend",
+                                        "wifi_channel",  "wifi_country",     "wifi_dhcp",
+                                        "wifi_interface"};
     for (size_t i = 0; i < sizeof(kKeys) / sizeof(kKeys[0]); ++i) {
         if (key == kKeys[i]) {
             return true;
@@ -467,6 +467,12 @@ bool loadDaemonConfigFile(const std::string& path,
                 return false;
             }
             out.kombi_nav = b;
+        } else if (key == "bt_music_return") {
+            if (!parseBoolValue(val, b)) {
+                error_out = path + ": invalid boolean for bt_music_return";
+                return false;
+            }
+            out.bt_music_return = b;
         } else if (key == "bt_dial") {
             if (!parseBoolValue(val, b)) {
                 error_out = path + ": invalid boolean for bt_dial";
@@ -569,6 +575,7 @@ void applyDaemonFileConfig(const DaemonFileConfig& file_cfg, CarPlayDaemonConfig
         file_cfg.wired_firewall_ip6tables;
     daemon_cfg.connectivity_config.wireless_firewall_config.enabled = file_cfg.wireless_firewall;
     daemon_cfg.connectivity_config.wireless_firewall_config.ipv4 = file_cfg.wireless_firewall_ipv4;
+    daemon_cfg.connectivity_config.alps_config.music_return = file_cfg.bt_music_return;
     daemon_cfg.connectivity_config.alps_config.dial_phone = file_cfg.bt_dial;
     daemon_cfg.connectivity_config.alps_config.dial_takeover = file_cfg.bt_dial_takeover;
     daemon_cfg.connectivity_config.wireless_firewall_config.ip6tables_path =

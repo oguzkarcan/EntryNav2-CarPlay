@@ -21,6 +21,7 @@
 
 #include "carplay/platform/audio_route.hpp"
 #include "carplay/platform/audio_source_helper.hpp"
+#include "carplay/platform/bt_music_return.hpp"
 #include "carplay/platform/carplay_daemon.hpp"
 #include "carplay/platform/compat_check.hpp"
 #include "carplay/platform/evo_audio.hpp"
@@ -436,6 +437,10 @@ int main(int argc, char** argv) {
     // Menu "Car speakers": long-lived audio source 24.70 (audio_source_helper.hpp).
     if (argc == 3 && strcmp(argv[1], carplay::platform::audio_source::kHelperFlag) == 0) {
         return carplay::platform::audioSourceHelperMain(argv[2]);
+    }
+    // The iPhone's Bluetooth music after coming back (bt_music_return.hpp).
+    if (argc == 3 && strcmp(argv[1], "--bt-music") == 0) {
+        return carplay::platform::btMusicHelperMain(argv[2]);
     }
 #ifndef _WIN32
     if (argc == 2 && strcmp(argv[1], "--sem-guard-check") == 0) {

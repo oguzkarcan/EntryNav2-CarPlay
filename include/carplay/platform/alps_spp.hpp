@@ -30,6 +30,7 @@
 #include <string>
 #include <vector>
 
+#include "carplay/platform/bt_music_return.hpp"
 #include "carplay/platform/bt_rfcomm.hpp"
 #include "carplay/platform/reactor.hpp"
 #include "carplay/platform/spp_snapshot.hpp"
@@ -229,6 +230,8 @@ public:
     virtual uint32_t phoneGeneration() { return 0U; }
     /// Takes over a phone that was connected before we listened. Ignored when one is known already.
     virtual bool adoptPhone(const uint8_t /*address*/[6]) { return false; }
+    /// The phone's Bluetooth music link: 1 up, 0 down, -1 nothing seen yet.
+    virtual int musicLink() { return -1; }
     /// Drops one of BMW's own SPP links (function 1, instance 0 or 1; anything else is refused).
     /// Only with `bt_dial_takeover`.
     virtual bool requestAppsDisconnect(uint8_t /*instance*/) { return false; }
@@ -264,6 +267,7 @@ public:
     virtual bool requestSppConnect();
     virtual uint32_t phoneGeneration();
     virtual bool adoptPhone(const uint8_t address[6]);
+    virtual int musicLink();
     virtual bool requestAppsDisconnect(uint8_t instance);
     virtual uint8_t takeCallFailure();
     virtual void disconnectLink(const std::string& reason = "local disconnect");
@@ -302,6 +306,8 @@ struct AlpsSppManagerConfig {
     unsigned dial_max_attempts;
     uint32_t dial_again_delay_ms;  // after a session, or when the car or our own slot is busy
     unsigned dial_max_busy;        // "busy" answers that are not counted as attempts
+    /// `bt_music_return`: see bt_music_return.hpp. Default off.
+    bool music_return;
     /// `bt_dial_takeover`: the iPhone seems to give its iAP2 link to BMW Apps (slot 0) first, so drop
     /// that link just before each call. Slot 0 is never touched otherwise. Default as above.
     bool dial_takeover;
@@ -329,6 +335,7 @@ struct AlpsSppManagerConfig {
           dial_max_attempts(5U),
           dial_again_delay_ms(5000U),
           dial_max_busy(120U),
+          music_return(false),
           dial_takeover(false),
           takeover_first_delay_ms(15000U),
           takeover_poll_ms(100U),
@@ -444,6 +451,7 @@ private:
     uint32_t dial_generation_;
     unsigned dial_attempts_;
     bool dial_paused_;
+    BtMusicReturn music_return_;
     int64_t dial_next_ns_;
     enum TakeoverPhase { kTakeoverIdle, kTakeoverDropping, kTakeoverRedial, kTakeoverCalling };
     unsigned dial_busy_;

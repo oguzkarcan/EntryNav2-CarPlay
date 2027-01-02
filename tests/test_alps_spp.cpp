@@ -2151,6 +2151,7 @@ TEST_CASE(dbusAlpsSppLinkWithFakeDbusTable) {
         reactor.runOnce(20);
     }
     CHECK_EQ(1U, link.phoneGeneration());
+    CHECK_EQ(0, link.musicLink());  // calls only so far
     CHECK(!link.isLinkUp());
     REQUIRE(link.requestSppConnect());
     {
@@ -2190,6 +2191,7 @@ TEST_CASE(dbusAlpsSppLinkWithFakeDbusTable) {
             reactor.runOnce(20);
         }
         CHECK_EQ(static_cast<uint32_t>(steps[s][2]), link.phoneGeneration());
+        CHECK_EQ(s == 2U ? 0 : 1, link.musicLink());
     }
     // Adopted while none is known: gone again with its calls link.
     for (int up = 0; up < 2; ++up) {

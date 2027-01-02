@@ -496,6 +496,7 @@ bool DbusAlpsSppLink::requestSppDisconnect() { return false; }
 bool DbusAlpsSppLink::requestSppConnect() { return false; }
 uint32_t DbusAlpsSppLink::phoneGeneration() { return 0U; }
 bool DbusAlpsSppLink::adoptPhone(const uint8_t /*address*/[6]) { return false; }
+int DbusAlpsSppLink::musicLink() { return -1; }
 bool DbusAlpsSppLink::requestAppsDisconnect(uint8_t) { return false; }
 uint8_t DbusAlpsSppLink::takeCallFailure() { return 0U; }
 void DbusAlpsSppLink::disconnectLink(const std::string&) {}
@@ -558,6 +559,7 @@ struct DbusAlpsSppLink::Impl {
           car_phone_generation(0U),
           car_phone_seen(0U),
           car_phone_links(0U),
+          music_link(-1),
           call_waiting(false),
           call_failure(0U),
           dispatch_gen(0) {
@@ -632,6 +634,7 @@ struct DbusAlpsSppLink::Impl {
     uint32_t car_phone_generation;   // 0 = none known
     uint32_t car_phone_seen;         // counts connections, never reset
     uint64_t car_phone_links;        // functions (calls, music) that phone has open
+    int music_link;                  // 1 up, 0 down, -1 not seen yet
     bool call_waiting;               // our connect request has no answer yet
     uint8_t call_failure;
     uint32_t dispatch_gen;
@@ -863,6 +866,9 @@ struct DbusAlpsSppLink::Impl {
                 (status & 0x7fU) != 0U) {
                 call_failure = status;
             }
+            if (function == kAlpsDmFunctionMusic && (!connecting || (status & 0x7fU) == 0U)) {
+                music_link = connecting ? 1 : 0;
+            }
             if (function == kAlpsDmFunctionCalls || function == kAlpsDmFunctionMusic) {
                 if (connecting && (status & 0x7fU) == 0U) {
                     if (car_phone_generation == 0U || memcmp(car_phone, addr, 6) != 0) {
@@ -872,6 +878,9 @@ struct DbusAlpsSppLink::Impl {
                         }
                         car_phone_generation = car_phone_seen;
                         car_phone_links = 0U;
+                        if (music_link < 0) {
+                            music_link = 0;  // it has just connected: its music link comes later
+                        }
                     }
                     car_phone_links |= function;
                 } else if (!connecting && memcmp(car_phone, addr, 6) == 0) {
@@ -1542,6 +1551,13 @@ bool DbusAlpsSppLink::adoptPhone(const uint8_t address[6]) {
     return take;
 }
 
+int DbusAlpsSppLink::musicLink() {
+    pthread_mutex_lock(&impl_->mu);
+    const int up = impl_->music_link;
+    pthread_mutex_unlock(&impl_->mu);
+    return up;
+}
+
 uint8_t DbusAlpsSppLink::takeCallFailure() {
     pthread_mutex_lock(&impl_->mu);
     const uint8_t failure = impl_->call_failure;
@@ -1800,6 +1816,9 @@ bool AlpsSppManager::start(std::string* error_out) {
         adopt_checks_ = 5U;
         adopted_ = false;
         advert_timer_id_ = reactor_.startTimer(1000, 1000, &advert_handler_);
+        if (config_.music_return) {
+            music_return_.start();
+        }
     }
     CARPLAY_LOG_INFO("alps", "borrowed ALPS SPP slot %u (%s); restoration armed",
                      static_cast<unsigned>(active_slot_), carPlaySlotDecisionName(slot_decision_));
@@ -2005,6 +2024,7 @@ bool AlpsSppManager::restoreBorrowedSlot(std::string* error_out) {
 
 bool AlpsSppManager::stop(std::string* error_out) {
     endTakeover();
+    music_return_.stop();
     if (advert_timer_id_ != Reactor::kNoTimer) {
         reactor_.cancelTimer(advert_timer_id_);
         advert_timer_id_ = Reactor::kNoTimer;
@@ -2353,6 +2373,9 @@ void AlpsSppManager::handleAdvertTimer(uint32_t timer_id) {
     if (takeover_timer_id_ != Reactor::kNoTimer && timer_id == takeover_timer_id_) {
         handleTakeoverTimer();
         return;
+    }
+    if (timer_id == advert_timer_id_ && started_ && config_.music_return) {
+        music_return_.tick(link_->musicLink(), link_->isLinkUp());
     }
     if (timer_id != advert_timer_id_ || !started_ || !borrowed_ || link_->isLinkUp()) {
         return;
