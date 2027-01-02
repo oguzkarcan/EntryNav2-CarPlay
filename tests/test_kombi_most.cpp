@@ -40,9 +40,12 @@ public:
     unsigned flushes;
     int pumped_ms;
     bool deregistered_before_first_pump;
+    bool can_flush;
 
     MockVmostPort()
-        : flushes(0U), pumped_ms(0), deregistered_before_first_pump(false) {}
+        : flushes(0U), pumped_ms(0), deregistered_before_first_pump(false), can_flush(true) {}
+
+    virtual bool canFlush() const { return can_flush; }
 
     virtual bool shadowRegister(uint8_t fblock_id, uint8_t inst) {
         shadowed.push_back(static_cast<uint16_t>((static_cast<uint16_t>(fblock_id) << 8) | inst));
@@ -770,6 +773,226 @@ TEST_CASE(kombiMostKeepsToTheUsualCallAfterAnotherRefusal) {
     CHECK_EQ(6U, full);
     CHECK_EQ(0U, bare);
     CHECK_EQ(static_cast<size_t>(0U), countSent(port, 0U, plat::kMostHudShow));
+}
+
+/// A MINI's cluster: refuses each size call sent by itself with `code` and answers those sent in packets when
+/// `packets`. Counts the size calls of both kinds.
+void runPacketCluster(plat::KombiMostHud& hud, MockVmostPort& port, uint32_t& now, uint32_t ms, uint8_t code,
+                      bool packets, unsigned& single, unsigned& packed) {
+    const uint32_t end = now + ms;
+    while (now < end) {
+        now += 25U;
+        const size_t before = port.sent.size();
+        hud.tick(now, port);
+        for (size_t i = before; i < port.sent.size(); ++i) {
+            const SentVmostMsg sent = port.sent[i];
+            if (sent.fblock == plat::kMostRegistryFblock) {
+                const uint8_t reg[] = {0x01U, 0x01U, 0x82U, 0x00U, 0x01U, 0x00U, 0x52U, 0x00U};
+                plat::VmostMsgView rm;
+                rm.fblock = plat::kMostRegistryFblock;
+                rm.inst = plat::kMostRegistryInst;
+                rm.fkt = plat::kMostRegistryFkt;
+                rm.op = plat::kMostOpStatus;
+                rm.data = reg;
+                rm.len = sizeof(reg);
+                hud.onMessage(rm);
+            } else if (sent.fblock == plat::kMostHudFblock && sent.fkt == plat::kMostHudSize) {
+                const bool in_packet = sent.channel == 2U;
+                ++(in_packet ? packed : single);
+                const bool ok = in_packet && packets;
+                plat::VmostMsgView m = hudAnswer(plat::kMostHudSize);
+                const uint8_t sz[6] = {sent.data[0], sent.data[1], 0x00U, 120U, 0x00U, 72U};
+                const uint8_t no[3] = {sent.data[0], sent.data[1], code};
+                m.op = ok ? plat::kMostOpResultAck : plat::kMostOpErrorAck;
+                m.data = ok ? sz : no;
+                m.len = ok ? sizeof(sz) : sizeof(no);
+                hud.onMessage(m);
+            } else if (sent.fblock == plat::kMostHudFblock) {
+                hud.onMessage(hudAnswer(sent.fkt));
+            }
+        }
+    }
+}
+
+// A MINI Cooper SE refused all six size calls with 0x41 and answered them in packets (Android Auto project, #431).
+TEST_CASE(kombiMostAsksAMiniClusterInPackets) {
+    plat::KombiMostHud hud(plainConfig());
+    MockVmostPort port;
+    unsigned single = 0U, packed = 0U;
+    uint32_t now = 1000U;
+    hud.updateGuidance(viewSnapshot(iap2::kKombiDirLeft, "300"));
+    runPacketCluster(hud, port, now, 5000U, 0x41U, true, single, packed);
+    CHECK_EQ(6U, single);
+    CHECK_EQ(6U, packed);
+    CHECK(hud.isShowing());
+    size_t in_packets = 0U;
+    for (size_t i = 0U; i < port.sent.size(); ++i) {
+        if (port.sent[i].fblock != plat::kMostHudFblock) {
+            CHECK_EQ(0U, port.sent[i].channel);  // no packet connection of our own: it is the navigation's
+            continue;
+        }
+        if (port.sent[i].channel == 2U) {
+            ++in_packets;
+        } else {
+            CHECK_EQ(static_cast<uint16_t>(plat::kMostHudSize), port.sent[i].fkt);
+        }
+    }
+    CHECK(in_packets > 6U);
+    CHECK_EQ(in_packets, static_cast<size_t>(port.flushes));
+    CHECK_EQ(static_cast<size_t>(0U), countSent(port, 0U, plat::kMostHudCreate));
+    CHECK(port.fblocks.empty());
+
+    // The frame is hidden in packets too when the service stops.
+    const size_t from = port.sent.size();
+    hud.finish(port);
+    REQUIRE(port.sent.size() > from);
+    for (size_t i = from; i < port.sent.size(); ++i) {
+        CHECK_EQ(2U, port.sent[i].channel);
+    }
+}
+
+TEST_CASE(kombiMostStopsWhenPacketsAreRefusedToo) {
+    plat::KombiMostHud hud(plainConfig());
+    MockVmostPort port;
+    unsigned single = 0U, packed = 0U;
+    uint32_t now = 1000U;
+    hud.updateGuidance(viewSnapshot(iap2::kKombiDirLeft, "300"));
+    runPacketCluster(hud, port, now, 5000U, 0x41U, false, single, packed);
+    CHECK_EQ(6U, single);
+    CHECK_EQ(6U, packed);
+    CHECK_EQ(static_cast<int>(plat::KombiMostHud::kPhaseStopped), static_cast<int>(hud.phase()));
+    CHECK_EQ(static_cast<size_t>(0U), countSent(port, 0U, plat::kMostHudShow));
+
+    // The next try starts with single calls again.
+    single = packed = 0U;
+    runPacketCluster(hud, port, now, 32000U, 0x41U, true, single, packed);
+    CHECK_EQ(6U, single);
+    CHECK_EQ(6U, packed);
+    CHECK(hud.isShowing());
+}
+
+TEST_CASE(kombiMostSendsNoPacketsWithoutNeed) {
+    for (int i = 0; i < 3; ++i) {
+        plat::KombiMostConfig cfg = plainConfig();
+        const std::string nav = "/tmp/test-kombi-most-packets-nav";
+        if (i == 2) {  // coded without BMW navigation: nobody has opened a packet connection
+            const uint8_t none[2] = {'0', '\n'};
+            REQUIRE(plat::writeFileAtomic(nav, none, sizeof(none)));
+            cfg.navigation_file = nav;
+        }
+        plat::KombiMostHud hud(cfg);
+        MockVmostPort port;
+        port.can_flush = i != 1;  // a library without the packetizer
+        unsigned single = 0U, packed = 0U;
+        uint32_t now = 1000U;
+        hud.updateGuidance(viewSnapshot(iap2::kKombiDirLeft, "300"));
+        runPacketCluster(hud, port, now, 5000U, i == 0 ? 0x20U : 0x41U, true, single, packed);
+        CHECK_EQ(6U, single);
+        CHECK_EQ(0U, packed);
+        CHECK(!hud.isShowing());
+        plat::removeFile(nav);
+    }
+}
+
+plat::VmostMsgView showAnswer(const uint8_t (&d)[3]) {
+    plat::VmostMsgView m = hudAnswer(plat::kMostHudShow);
+    m.data = d;
+    m.len = sizeof(d);
+    return m;
+}
+
+/// Like runHud, but a SetVisibility answer repeats the call's parameters, as the cluster's do.
+void runEchoHud(plat::KombiMostHud& hud, MockVmostPort& port, uint32_t& now, uint32_t ms) {
+    const uint32_t end = now + ms;
+    while (now < end) {
+        now += 25U;
+        const size_t before = port.sent.size();
+        hud.tick(now, port);
+        for (size_t i = before; i < port.sent.size(); ++i) {
+            plat::VmostMsgView m = hudAnswer(port.sent[i].fkt);
+            const std::vector<uint8_t> d = port.sent[i].data;
+            if (port.sent[i].fkt == plat::kMostHudShow) {
+                m.data = &d[0];
+                m.len = static_cast<uint16_t>(d.size());
+            }
+            hud.onMessage(m);
+        }
+    }
+}
+
+const uint8_t kFrameHidden[3] = {0x00U, 0x01U, 0x00U};
+
+// An F45's head-up display lost the arrows when the car switched to night mode: another program had hidden the frame
+// (Android Auto project, #79).
+TEST_CASE(kombiMostDrawsAgainAfterAnotherProgramHidTheFrame) {
+    plat::KombiMostHud hud(plainConfig());
+    MockVmostPort port;
+    uint32_t now = 1000U;
+    showGuidance(hud, port, now, viewSnapshot(iap2::kKombiDirLeft, "300"));
+    REQUIRE(hud.isShowing());
+
+    size_t from = port.sent.size();
+    hud.onMessage(showAnswer(kFrameHidden));
+    runEchoHud(hud, port, now, 900U);
+    CHECK_EQ(from, port.sent.size());  // the other program first finishes what it does
+    runEchoHud(hud, port, now, 2000U);
+    CHECK(countSent(port, from, plat::kMostHudPolygon) > 0U);
+    CHECK_EQ(static_cast<size_t>(3U), countSent(port, from, plat::kMostHudText));
+    bool frame_shown = false;
+    for (size_t i = from; i < port.sent.size(); ++i) {
+        const SentVmostMsg& c = port.sent[i];
+        frame_shown = frame_shown || (c.fkt == plat::kMostHudShow && c.data.size() == 3U && c.data[1] == 1U &&
+                                      c.data[2] == 1U);
+    }
+    CHECK(frame_shown);
+
+    // Once is enough.
+    from = port.sent.size();
+    runEchoHud(hud, port, now, 30000U);
+    CHECK_EQ(from, port.sent.size());
+}
+
+TEST_CASE(kombiMostGivesWayToAProgramThatKeepsHidingTheFrame) {
+    plat::KombiMostHud hud(plainConfig());
+    MockVmostPort port;
+    uint32_t now = 1000U;
+    showGuidance(hud, port, now, viewSnapshot(iap2::kKombiDirLeft, "300"));
+    size_t redraws = 0U;
+    for (unsigned s = 0U; s < 120U; ++s) {
+        const size_t from = port.sent.size();
+        runEchoHud(hud, port, now, 1000U);
+        if (countSent(port, from, plat::kMostHudSwap) > 0U) {
+            ++redraws;
+            hud.onMessage(showAnswer(kFrameHidden));  // hidden again at once
+        } else if (s == 0U) {
+            hud.onMessage(showAnswer(kFrameHidden));
+        }
+    }
+    CHECK(redraws >= 3U);
+    CHECK(redraws <= 9U);
+}
+
+TEST_CASE(kombiMostKnowsItsOwnHiding) {
+    plat::KombiMostHud hud(plainConfig());
+    MockVmostPort port;
+    uint32_t now = 1000U;
+    showGuidance(hud, port, now, viewSnapshot(iap2::kKombiDirLeft, "300"));
+
+    // A text field hidden by us because it became empty: nothing is drawn again.
+    hud.updateGuidance(viewSnapshot(iap2::kKombiDirLeft, ""));
+    size_t from = port.sent.size();
+    runEchoHud(hud, port, now, 10000U);
+    CHECK_EQ(static_cast<size_t>(1U), countSent(port, from, plat::kMostHudShow));
+    CHECK_EQ(static_cast<size_t>(0U), countSent(port, from, plat::kMostHudSwap));
+
+    // The end of the route, and an answer about the hidden frame after it.
+    hud.updateGuidance(gapSnapshot(0U));
+    runEchoHud(hud, port, now, 15000U);
+    CHECK(!hud.isShowing());
+    from = port.sent.size();
+    hud.onMessage(showAnswer(kFrameHidden));
+    runEchoHud(hud, port, now, 10000U);
+    CHECK_EQ(from, port.sent.size());
 }
 
 TEST_CASE(kombiMostAsksAgainWhenTheClusterOffersItsDisplay) {

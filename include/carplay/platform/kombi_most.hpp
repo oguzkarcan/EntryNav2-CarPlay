@@ -10,12 +10,15 @@
 //   - Respects `/var/local/data/CarPlay/kombi-off` opt-out file.
 //   - On cars coded WITH BMW navigation (or unknown coding), never creates fields; verifies all 6
 //     existing field sizes via 0xC04 first. A cluster that refuses all six as a wrong parameter is asked again
-//     with the field's handle alone (#91).
+//     with the field's handle alone (#91). One that refuses all six with 0x41 (MINIs) is asked again in packets, as
+//     BMW's navigation sends its calls, and is drawn on that way; the packet connection is that navigation's.
 //   - On cars coded WITHOUT BMW navigation (coding/NAVIGATION) and with no 0x52 entry in the MOST
 //     registry, creates the 6 cluster guidance fields (or adopts fields left on the cluster by a
 //     previous run), keeps FBlock 52/00 registered while drawing, and releases/deregisters cleanly
 //     on stop (N1 bounded stop: 52/00 given back first, max 2 s answer wait).
 //   - Yields immediately without clearing if BMW OEM navigation draws on HUD_Terminal.
+//   - Draws everything again when another program hid the frame or a text (head-up display in night mode), less and
+//     less often if it insists.
 //   - Handles cold-boot slow cluster latency (10 s answer wait, 20 ms pacing, max 8 in flight).
 //   - Monitors FBlock 0x52 Inst 0x00 Fkt 0xCFF to re-read picture sizes on cluster/HUD switch.
 
@@ -240,6 +243,9 @@ private:
     void askAllSizes();
     void askNextBareSize();
     void onSizesComplete(uint32_t now_ms);
+    bool mayAskInPackets() const;
+    bool hidesOurs(const VmostMsgView& m) const;
+    void noteHidden();
     void stopWithReason(const char* why);
     void pauseForTimeouts(const char* why, uint32_t now_ms);
     void resumeAfterPause(uint32_t now_ms, bool want_guidance);
@@ -293,7 +299,9 @@ private:
     bool sizes_received_[6];
     unsigned sizes_refused_;
     unsigned sizes_wrong_parameter_;  // of those: the cluster did not like the request itself
+    unsigned sizes_unavailable_;      // of those: the cluster wants its calls in packets
     bool bare_sizes_;                 // asking with the handle alone, one field at a time
+    bool can_flush_;
     MostHudFieldSize sizes_[6];
     uint32_t phase_since_ms_;
     uint32_t last_tick_ms_;
@@ -307,6 +315,11 @@ private:
     bool has_shown_view_;
     MostHudView shown_view_;
     uint16_t visible_pic_;
+    bool hidden_;                 // another program hid what we show
+    uint32_t hidden_at_ms_;       // its last call
+    uint32_t hidden_wait_ms_;     // quiet time before drawing again
+    bool restored_;
+    uint32_t restored_at_ms_;
     std::vector<uint8_t> last_moved_payload_;
 
     // Status log (once a minute while guidance is shown)

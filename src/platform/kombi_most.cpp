@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <algorithm>
 #include <sstream>
 
 #include "carplay/byte_order.hpp"
@@ -30,6 +31,10 @@ static const uint32_t kOfferRetryMs = 1000U;   // fields may come right after th
 static const unsigned kMaxSizeRetries = 40U;   // per CarPlay session
 static const unsigned kSizeRefusalsLogged = 12U;
 static const uint8_t kMostWrongParameter = 0x05U;  // MOST error code
+static const uint8_t kMostUnavailable = 0x41U;     // a MINI cluster's, for a call not sent in a packet
+static const uint32_t kHiddenMs = 1000U;     // another program hid the frame: drawn again after its last call
+static const uint32_t kInsistsMs = 5000U;    // hidden again this soon after that: twice the wait
+static const uint32_t kHiddenMaxMs = 60000U;
 // The phone reports "no route" (0) for a moment within a route, and "loading" / "locating" (3, 4) for
 // longer. Hiding and showing the frame again at each of them would bring the navigation page back
 // over the page the driver picked, so the display stays through such a gap.
@@ -707,7 +712,9 @@ KombiMostHud::KombiMostHud(const KombiMostConfig& cfg)
       layout_(),
       sizes_refused_(0U),
       sizes_wrong_parameter_(0U),
+      sizes_unavailable_(0U),
       bare_sizes_(false),
+      can_flush_(false),
       phase_since_ms_(0U),
       last_tick_ms_(0U),
       last_send_ms_(0U),
@@ -720,6 +727,11 @@ KombiMostHud::KombiMostHud(const KombiMostConfig& cfg)
       has_shown_view_(false),
       shown_view_(),
       visible_pic_(layout_.pic_b),
+      hidden_(false),
+      hidden_at_ms_(0U),
+      hidden_wait_ms_(kHiddenMs),
+      restored_(false),
+      restored_at_ms_(0U),
       last_moved_payload_(),
       status_since_ms_(0U),
       status_guidance_base_(0U),
@@ -945,6 +957,12 @@ void KombiMostHud::onMessage(const VmostMsgView& m) {
     const bool is_answer =
         (m.op == kMostOpResultAck || m.op == kMostOpErrorAck || m.op == kMostOpError);
 
+    if (hidesOurs(m)) {
+        logClusterMessage("another program hid the guidance", m);
+        noteHidden();
+        return;
+    }
+
     // Creation answers (0x200): also processed after undo started so late arrivals get released.
     if (m.fkt == kMostHudCreate && is_answer && create_sent_) {
         const uint16_t handle = (m.data != NULL && m.len >= 2U) ? readU16Be(m.data) : 0U;
@@ -1026,6 +1044,11 @@ void KombiMostHud::onMessage(const VmostMsgView& m) {
                     m.data[0] == kMostWrongParameter) {
                     ++sizes_wrong_parameter_;
                 }
+                // The code comes after the field's handle, or alone.
+                if (m.data != NULL && ((m.len == 3U && m.data[2] == kMostUnavailable) ||
+                                       (m.len == 1U && m.data[0] == kMostUnavailable))) {
+                    ++sizes_unavailable_;
+                }
                 if (size_refusals_logged_ < kSizeRefusalsLogged) {
                     ++size_refusals_logged_;
                     CARPLAY_LOG_INFO("kombi", "HUD_Terminal refused a field size: op=0x%x data=[%s]",
@@ -1050,6 +1073,11 @@ void KombiMostHud::onMessage(const VmostMsgView& m) {
                 sizes_refused_ = 0U;
                 phase_since_ms_ = last_tick_ms_;
                 askNextBareSize();
+            } else if (mayAskInPackets()) {
+                CARPLAY_LOG_INFO("kombi", "HUD_Terminal: asking for the field sizes in packets");
+                channel_ = kPacketChannel;
+                phase_since_ms_ = last_tick_ms_;
+                askAllSizes();
             } else if (received + sizes_refused_ >= 6U) {
                 onSizesComplete(last_tick_ms_);
             }
@@ -1180,6 +1208,7 @@ void KombiMostHud::askAllSizes() {
     }
     sizes_refused_ = 0U;
     sizes_wrong_parameter_ = 0U;
+    sizes_unavailable_ = 0U;
     bare_sizes_ = false;
     const uint16_t ids[6] = {
         layout_.frame, layout_.street, layout_.distance,
@@ -1204,6 +1233,43 @@ void KombiMostHud::askNextBareSize() {
             return;
         }
     }
+}
+
+/// Only where BMW's navigation is not known to be missing: the packet connection to the cluster is its own.
+bool KombiMostHud::mayAskInPackets() const {
+    return sizes_unavailable_ >= 6U && channel_ == 0U && can_flush_ && !fields_created_ && !withoutNavigation();
+}
+
+/// The cluster's answer to a call that hides the frame or a text we show, and no such call of ours waits for one. It
+/// repeats the call's parameters. The other program's calls themselves are not passed on to us.
+bool KombiMostHud::hidesOurs(const VmostMsgView& m) const {
+    if (phase_ != kPhaseReady || !showing_ || m.fkt != kMostHudShow || m.op != kMostOpResultAck ||
+        m.data == NULL || m.len < 3U || m.data[2] != 0U) {
+        return false;
+    }
+    const uint16_t field = readU16Be(m.data);
+    if (field != layout_.frame && !(field == layout_.street && !shown_view_.street.empty()) &&
+        !(field == layout_.distance && !shown_view_.distance.empty()) &&
+        !(field == layout_.unit && !shown_view_.unit.empty())) {
+        return false;
+    }
+    for (std::deque<PendingCall>::const_iterator it = in_flight_.begin(); it != in_flight_.end(); ++it) {
+        const MostHudCall& c = it->call;
+        if (c.fkt == kMostHudShow && c.data.size() >= 3U && readU16Be(&c.data[0]) == field && c.data[2] == 0U) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void KombiMostHud::noteHidden() {
+    if (!hidden_) {
+        const bool insists =
+            restored_ && static_cast<uint32_t>(last_tick_ms_ - restored_at_ms_) < kInsistsMs;
+        hidden_wait_ms_ = insists ? std::min(2U * hidden_wait_ms_, kHiddenMaxMs) : kHiddenMs;
+    }
+    hidden_ = true;
+    hidden_at_ms_ = last_tick_ms_;
 }
 
 void KombiMostHud::onSizesComplete(uint32_t now_ms) {
@@ -1251,6 +1317,10 @@ void KombiMostHud::onSizesComplete(uint32_t now_ms) {
 
 void KombiMostHud::startLookup(uint32_t now_ms, VmostPort& port) {
     loadNavigationVariant();
+    can_flush_ = port.canFlush();
+    if (!fields_created_) {
+        channel_ = 0U;
+    }
     if (!reg_shadowed_) {
         reg_shadowed_ = port.shadowRegister(kMostRegistryFblock, kMostRegistryInst);
     }
@@ -1890,8 +1960,21 @@ void KombiMostHud::tick(uint32_t now_ms, VmostPort& port) {
         return;
     }
 
+    if (hidden_ && (!showing_ || !has_shown_view_)) {
+        hidden_ = false;  // taken down since, or about to be drawn as a whole anyway
+    }
     if (phase_ == kPhaseReady) {
-        if (want_guidance) {
+        if (want_guidance && hidden_ &&
+            static_cast<uint32_t>(now_ms - hidden_at_ms_) < hidden_wait_ms_) {
+            // The other program may not be done yet.
+        } else if (want_guidance) {
+            if (hidden_) {
+                CARPLAY_LOG_INFO("kombi", "cluster: drawn again, another program had hidden it");
+                hidden_ = false;
+                has_shown_view_ = false;
+                restored_ = true;
+                restored_at_ms_ = now_ms;
+            }
             if (!has_shown_view_ || shown_view_ != want_view) {
                 const bool first = !has_shown_view_;
                 const bool picture = first || !shown_view_.samePicture(want_view);

@@ -1755,6 +1755,7 @@ void EvoKnob::run() {
                 }
                 return client_.packetizerFlush(addr, fblock_id, inst, 0x300U, 0);
             }
+            virtual bool canFlush() const { return client_.packetizerFlush != NULL; }
             virtual void pump(int ms) {
                 if (ms <= 0 || !connected_ || fd_ < 0) {
                     return;

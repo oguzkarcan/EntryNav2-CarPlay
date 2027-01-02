@@ -118,6 +118,8 @@ public:
         (void)inst;
         return -1;
     }
+    // Whether the head unit's library can flush the packetizer.
+    virtual bool canFlush() const { return false; }
     // Pump incoming vMOST messages for up to `ms` milliseconds (only during finish()).
     virtual void pump(int ms) { (void)ms; }
 };
